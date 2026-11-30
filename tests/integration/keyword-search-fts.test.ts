@@ -101,6 +101,31 @@ describe("SqliteSessionStore.keywordSearch", () => {
     await expect(store.keywordSearch("team_local", query, 10)).resolves.toEqual([]);
   });
 
+  it("respects the workstream filter and returns positive scores best-first (T1770 native rank)", async () => {
+    store.insertSessionForTest(
+      makeSession({ id: "s_ws_a", label: "graphql gateway", body: "federation rollout" }),
+    );
+    store.insertSessionForTest(
+      makeSession({ id: "s_ws_b", label: "graphql gateway", body: "federation rollout" }),
+    );
+    store.rawDb().prepare(
+      "INSERT INTO workstreams (id, label, status, created_at) VALUES ('ws_a', 'WS A', 'active', datetime('now')), ('ws_b', 'WS B', 'active', datetime('now'))",
+    ).run();
+    await store.setWorkstreamBinding("team_local", "s_ws_a", "ws_a", "operator", 1);
+    await store.setWorkstreamBinding("team_local", "s_ws_b", "ws_b", "operator", 1);
+
+    const hits = await store.keywordSearch("team_local", "graphql federation", 10, {
+      workstreamIds: ["ws_a"],
+    });
+    expect(hits.map((h) => h.sessionId)).toEqual(["s_ws_a"]);
+    expect(hits[0]?.score).toBeGreaterThan(0);
+
+    const empty = await store.keywordSearch("team_local", "graphql federation", 10, {
+      workstreamIds: [],
+    });
+    expect(empty).toEqual([]);
+  });
+
   it("filters out superseded sessions", async () => {
     // Insert a superseded session with distinctive text
     store.insertSessionForTest(
