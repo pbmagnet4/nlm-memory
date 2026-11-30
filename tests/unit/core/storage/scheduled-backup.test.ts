@@ -14,6 +14,7 @@ import {
   backupKeep,
   backupStampUTC,
   INTEGRITY_STATE_FILENAME,
+  nextScheduledBackupDelayMs,
   runScheduledBackup,
   scheduledBackupEnabled,
   scheduledBackupsToPrune,
@@ -43,6 +44,23 @@ describe("backupStampUTC", () => {
   it("formats yyyyMMddHHMM in UTC, zero-padded", () => {
     expect(backupStampUTC(new Date("2026-11-11T05:07:33Z"))).toBe("202611110507");
     expect(backupStampUTC(new Date("2026-01-02T00:00:00Z"))).toBe("202601020000");
+  });
+});
+
+describe("nextScheduledBackupDelayMs", () => {
+  const interval = 24 * 3_600_000;
+
+  it("runs when a verified snapshot becomes due after a late restart", () => {
+    const now = Date.parse("2026-11-30T02:41:15Z");
+    const result = { status: "skipped-fresh", file: "canonical-202611290333.sqlite" } as const;
+    expect(nextScheduledBackupDelayMs(interval, result, now)).toBe(51 * 60_000 + 45_000);
+  });
+
+  it("uses the snapshot timestamp after success and retries errors soon", () => {
+    const now = Date.parse("2026-11-30T03:33:45Z");
+    const result = { status: "ok", file: "/tmp/backups/canonical-202611300333.sqlite" } as const;
+    expect(nextScheduledBackupDelayMs(interval, result, now)).toBe(interval - 45_000);
+    expect(nextScheduledBackupDelayMs(interval, { status: "failed" }, now)).toBe(5 * 60_000);
   });
 });
 

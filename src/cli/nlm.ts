@@ -59,7 +59,7 @@ import {
 } from "../core/facts/reconcile-facts.js";
 import { listBackupDates, resolveBackup, runRollingBackup } from "../core/storage/backup-rotation.js";
 import { backupDir } from "../core/storage/backup-rotation.js";
-import { backupIntervalMs, runScheduledBackup, scheduledBackupEnabled } from "../core/storage/scheduled-backup.js";
+import { backupIntervalMs, nextScheduledBackupDelayMs, runScheduledBackup, scheduledBackupEnabled } from "../core/storage/scheduled-backup.js";
 import { pickNewestBackup, runRestoreDrill } from "../core/storage/restore-drill.js";
 import { createDiskGuard } from "../core/health/disk-guard.js";
 import { relevanceJudgeEnabled, runRelevanceNightly } from "../core/health/relevance-judge.js";
@@ -1016,35 +1016,31 @@ program
       console.error("  exemplar-backfill: enabled, repair sweep every 24h");
     }
 
-    // Scheduled online backup (T1772): unattended snapshots so the RPO stays
-    // <= 24h without anybody babysitting the machine. The first pass runs 60s
-    // after boot and self-cancels while the newest snapshot is still inside
-    // the interval — that is what keeps daily-restarting daemons both covered
-    // and non-duplicating — then it reruns every interval. SQLite only (the
-    // backup API needs the better-sqlite3 handle; Postgres operators use
-    // pg_dump, same as `nlm backup`). NLM_BACKUP=off turns it off.
+    // Schedule the next online backup from the verified snapshot's age.
+    // Restarting shortly before it is due must not defer it another full interval.
     if (!(storage instanceof PgStorage) && scheduledBackupEnabled(process.env)) {
       const BACKUP_INITIAL_DELAY_MS = 60_000;
       const BACKUP_INTERVAL_MS = backupIntervalMs(process.env);
       const runBackup = async () => {
+        let nextDelayMs = nextScheduledBackupDelayMs(BACKUP_INTERVAL_MS);
         try {
           if (await diskGuard.shouldSkip("db-backup")) return;
-          await runScheduledBackup({
+          const result = await runScheduledBackup({
             db: (storage as SqliteStorage).rawDb(),
             dbPath: dbPath(),
             logger: (m) => console.error(m),
           });
+          nextDelayMs = nextScheduledBackupDelayMs(BACKUP_INTERVAL_MS, result);
         } catch (e) {
           console.error(`[backup] error: ${e instanceof Error ? e.message : String(e)}`);
+        } finally {
+          if (workTracker.isAccepting()) {
+            managedTimers.timeout(queueBackup, nextDelayMs).unref();
+          }
         }
       };
-      const backupTimer = managedTimers.interval(() => {
-        void timedJob("db-backup", runBackup);
-      }, BACKUP_INTERVAL_MS);
-      backupTimer.unref();
-      managedTimers.timeout(() => {
-        void timedJob("db-backup", runBackup);
-      }, BACKUP_INITIAL_DELAY_MS).unref();
+      const queueBackup = () => { void timedJob("db-backup", runBackup); };
+      managedTimers.timeout(queueBackup, BACKUP_INITIAL_DELAY_MS).unref();
       console.error(
         `  backup: online snapshot every ${Math.round(BACKUP_INTERVAL_MS / 3_600_000)}h to ${backupDir(dbPath())}`,
       );
