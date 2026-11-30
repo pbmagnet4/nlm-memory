@@ -22,7 +22,7 @@
  *  - Empty completion content is a FAILED CALL, never a verdict: the model
  *    answered nothing, which is not the same as "unverifiable". It throws
  *    `DreamJudgeError` so the caller can retry or leave the fact alone.
- *  - Model selection: explicit `model` dep > NLM_DREAM_MODEL env > DEFAULT_DREAM_MODEL.
+ *  - Model selection: explicit `model` dep > NLM_DREAM_MODEL env > NLM_CLASSIFIER_MODEL env > DEFAULT_DREAM_MODEL.
  *  - No hostnames, IPs or URLs live here — endpoint choice belongs to the
  *    wired client, not this module.
  */
@@ -36,10 +36,20 @@ export const DEFAULT_DREAM_MODEL = "gemma-4-12B-it-oQ4e-mtp";
 
 export const DREAM_MODEL_ENV = "NLM_DREAM_MODEL";
 
-/** NLM_DREAM_MODEL when set to a non-blank value, else the default. */
+/** Classifier model env: the configured LiteLLM/OpenAI-compatible slot
+ *  (e.g. `litellm-classifier`). A fresh LiteLLM install sets this; the dream
+ *  lane follows it when no explicit dream model is configured so a fresh
+ *  daemon talks to a real slot instead of the built-in direct-oMLX id. */
+export const CLASSIFIER_MODEL_ENV = "NLM_CLASSIFIER_MODEL";
+
+/** NLM_DREAM_MODEL when set to a non-blank value, else NLM_CLASSIFIER_MODEL
+ *  when set to a non-blank value, else the default. */
 export function dreamModelFromEnv(env: NodeJS.ProcessEnv = process.env): string {
   const raw = (env[DREAM_MODEL_ENV] ?? "").trim();
-  return raw.length > 0 ? raw : DEFAULT_DREAM_MODEL;
+  if (raw.length > 0) return raw;
+  const classifier = (env[CLASSIFIER_MODEL_ENV] ?? "").trim();
+  if (classifier.length > 0) return classifier;
+  return DEFAULT_DREAM_MODEL;
 }
 
 export type DreamVerdict = "still-true" | "contradicted" | "unverifiable";
@@ -78,7 +88,7 @@ export interface DreamJudgeChatOptions {
 
 export interface DreamJudgeDeps {
   readonly llm: LLMClient;
-  /** Overrides NLM_DREAM_MODEL; both override DEFAULT_DREAM_MODEL. */
+  /** Overrides NLM_DREAM_MODEL and NLM_CLASSIFIER_MODEL; all override DEFAULT_DREAM_MODEL. */
   readonly model?: string;
   /** Env source for the override, injectable for tests (default process.env). */
   readonly env?: Readonly<Record<string, string | undefined>>;
