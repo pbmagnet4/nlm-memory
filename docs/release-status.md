@@ -6,6 +6,7 @@ Status recorded 2026-10-27. The npm version badge and GitHub Releases show the c
 |---|---|---|
 | Published stable | 0.21.20 | `npm install -g nlm-memory`; [release](https://github.com/pbmagnet4/nlm-memory/releases/tag/v0.21.20). |
 | Public prerelease (`next`) | 0.21.21-rc.1 | `npm install -g nlm-memory@next`; [prerelease notes](https://github.com/pbmagnet4/nlm-memory/releases/tag/v0.21.21-rc.1). Not a stable-channel upgrade. |
+| Source candidate | 0.21.21-rc.2 | Build from source. Publication to the opt-in `next` channel is pending. This is not a stable-channel upgrade. |
 
 ## Changes in the prerelease
 
