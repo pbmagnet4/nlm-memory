@@ -207,3 +207,90 @@ describe("CodexAdapter.detect", () => {
     expect(typeof result.enabled).toBe("boolean");
   });
 });
+
+describe("CodexAdapter.parseSession — paced large-file parse (T1770)", () => {
+  const PAIRS = 1000;
+  const BATCH = 200;
+
+  function syntheticLines(): string[] {
+    const lines = [
+      '{"timestamp":"2026-05-27T13:41:01Z","type":"session_meta","payload":{"id":"paced-id","cwd":"/tmp/proj-paced"}}',
+    ];
+    for (let i = 0; i < PAIRS; i++) {
+      lines.push(
+        `{"timestamp":"2026-05-27T13:42:01Z","type":"event_msg","payload":{"type":"user_message","message":"paced question ${i}"}}`,
+        `{"timestamp":"2026-05-27T13:42:02Z","type":"event_msg","payload":{"type":"agent_message","phase":"final_answer","message":"paced answer ${i}"}}`,
+      );
+    }
+    return lines;
+  }
+
+  it("parses the full output and yields cooperatively, with the preserved byte total", async () => {
+    const tmp = mkdtempSync(join(tmpdir(), "codex-paced-"));
+    try {
+      const lines = syntheticLines();
+      const raw = `${lines.join("\n")}\n`;
+      const f = join(tmp, "paced.jsonl");
+      writeFileSync(f, raw);
+      let yields = 0;
+      const adapter = new CodexAdapter({ sessionsPath: tmp });
+      const chunk = await adapter.parseSession(f, {
+        yieldEveryLines: BATCH,
+        yieldFn: async () => void yields++,
+      });
+      expect(chunk).not.toBeNull();
+      if (!chunk) return;
+      expect(chunk.turnCount).toBe(PAIRS * 2);
+      expect(chunk.text).toContain("[user] paced question 0");
+      expect(chunk.text).toContain("[assistant] paced answer 999");
+      expect(chunk.label).toBe("paced question 0");
+      expect(chunk.runtimeSessionId).toBe("paced-id");
+      expect(chunk.projectDir).toBe("/tmp/proj-paced");
+      expect(chunk.byteRange).toEqual([0, Buffer.byteLength(raw, "utf8") + 1]);
+      expect(yields).toBe(Math.floor(lines.length / BATCH));
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("parses CRLF bytes to the same turns, text and label as LF", async () => {
+    const tmp = mkdtempSync(join(tmpdir(), "codex-crlf-"));
+    try {
+      const lines = syntheticLines().slice(0, 11);
+      const lf = `${lines.join("\n")}\n`;
+      const crlf = lf.replaceAll("\n", "\r\n");
+      const lfFile = join(tmp, "lf.jsonl");
+      const crlfFile = join(tmp, "crlf.jsonl");
+      writeFileSync(lfFile, lf);
+      writeFileSync(crlfFile, crlf);
+      const adapter = new CodexAdapter({ sessionsPath: tmp });
+      const lfChunk = await adapter.parseSession(lfFile);
+      const crlfChunk = await adapter.parseSession(crlfFile);
+      expect(crlfChunk?.turnCount).toBe(lfChunk?.turnCount);
+      expect(crlfChunk?.text).toBe(lfChunk?.text);
+      expect(crlfChunk?.label).toBe(lfChunk?.label);
+      expect(crlfChunk?.byteRange).toEqual([0, Buffer.byteLength(crlf, "utf8") + 1]);
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("preserves UTF8 text through the paced path", async () => {
+    const tmp = mkdtempSync(join(tmpdir(), "codex-utf8-"));
+    try {
+      const raw =
+        '{"timestamp":"2026-05-27T13:41:01Z","type":"session_meta","payload":{"id":"u8","cwd":"/x"}}\n' +
+        '{"timestamp":"2026-05-27T13:42:01Z","type":"event_msg","payload":{"type":"user_message","message":"héllo ✓ 😀 日本語"}}\n' +
+        '{"timestamp":"2026-05-27T13:42:02Z","type":"event_msg","payload":{"type":"agent_message","phase":"final_answer","message":"réponse ✓ 🎉 世界"}}\n';
+      const f = join(tmp, "u8.jsonl");
+      writeFileSync(f, raw);
+      const adapter = new CodexAdapter({ sessionsPath: tmp });
+      const chunk = await adapter.parseSession(f);
+      expect(chunk?.text).toContain("héllo ✓ 😀 日本語");
+      expect(chunk?.text).toContain("réponse ✓ 🎉 世界");
+      expect(chunk?.byteRange).toEqual([0, Buffer.byteLength(raw, "utf8") + 1]);
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+});

@@ -103,3 +103,90 @@ describe("museRuntimeSessionId", () => {
     expect(deriveSubagentMeta(id, "")).toEqual({ persona: null, parentSessionId: "01a0-top" });
   });
 });
+
+describe("MuseAdapter.parseSession — paced large-file parse (T1770)", () => {
+  const PAIRS = 1000;
+  const BATCH = 200;
+
+  function syntheticLines(): string[] {
+    const lines = [
+      '{"recorded_at":1750000000000000,"payload_type":"runtime.session.metadata","payload":{"record":{"workspace_root":"/tmp/proj-paced","model":"paced-model"}}}',
+    ];
+    for (let i = 0; i < PAIRS; i++) {
+      const ts = 1750000000000000 + i * 2000;
+      lines.push(
+        `{"recorded_at":${ts},"payload_type":"runtime.user_intent.accepted","payload":{"surface":"main","refill_blocks":[{"kind":"text","text":"paced question ${i}"}]}}`,
+        `{"recorded_at":${ts + 1000},"payload_type":"runtime.session","payload":{"event":{"kind":"assistant_message_committed","text":"paced answer ${i}"}}}`,
+      );
+    }
+    return lines;
+  }
+
+  it("parses the full output and yields cooperatively, with the preserved byte total", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "muse-paced-"));
+    try {
+      const lines = syntheticLines();
+      const raw = `${lines.join("\n")}\n`;
+      const file = join(dir, "session.jsonl");
+      writeFileSync(file, raw);
+      let yields = 0;
+      const adapter = new MuseAdapter({ sessionsPath: dir });
+      const chunk = await adapter.parseSession(file, {
+        yieldEveryLines: BATCH,
+        yieldFn: async () => void yields++,
+      });
+      expect(chunk).not.toBeNull();
+      if (!chunk) return;
+      expect(chunk.turnCount).toBe(PAIRS * 2);
+      expect(chunk.text).toContain("[user] paced question 0");
+      expect(chunk.text).toContain("[assistant] paced answer 999");
+      expect(chunk.label).toBe("paced question 0");
+      expect(chunk.projectDir).toBe("/tmp/proj-paced");
+      expect(chunk.model).toBe("paced-model");
+      expect(chunk.byteRange).toEqual([0, Buffer.byteLength(raw, "utf8") + 1]);
+      expect(yields).toBe(Math.floor(lines.length / BATCH));
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("parses CRLF bytes to the same turns, text and label as LF", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "muse-crlf-"));
+    try {
+      const lines = syntheticLines().slice(0, 11);
+      const lf = `${lines.join("\n")}\n`;
+      const crlf = lf.replaceAll("\n", "\r\n");
+      const lfFile = join(dir, "lf.jsonl");
+      const crlfFile = join(dir, "crlf.jsonl");
+      writeFileSync(lfFile, lf);
+      writeFileSync(crlfFile, crlf);
+      const adapter = new MuseAdapter({ sessionsPath: dir });
+      const lfChunk = await adapter.parseSession(lfFile);
+      const crlfChunk = await adapter.parseSession(crlfFile);
+      expect(lfChunk?.turnCount).toBe(crlfChunk?.turnCount);
+      expect(crlfChunk?.text).toBe(lfChunk?.text);
+      expect(crlfChunk?.label).toBe(lfChunk?.label);
+      expect(crlfChunk?.byteRange).toEqual([0, Buffer.byteLength(crlf, "utf8") + 1]);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("preserves UTF8 text through the paced path", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "muse-utf8-"));
+    try {
+      const raw =
+        '{"recorded_at":1750000000000000,"payload_type":"runtime.user_intent.accepted","payload":{"surface":"main","refill_blocks":[{"kind":"text","text":"héllo ✓ 😀 日本語"}]}}\n' +
+        '{"recorded_at":1750000001000000,"payload_type":"runtime.session","payload":{"event":{"kind":"assistant_message_committed","text":"réponse ✓ 🎉 世界"}}}\n';
+      const file = join(dir, "session.jsonl");
+      writeFileSync(file, raw);
+      const adapter = new MuseAdapter({ sessionsPath: dir });
+      const chunk = await adapter.parseSession(file);
+      expect(chunk?.text).toContain("héllo ✓ 😀 日本語");
+      expect(chunk?.text).toContain("réponse ✓ 🎉 世界");
+      expect(chunk?.byteRange).toEqual([0, Buffer.byteLength(raw, "utf8") + 1]);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
