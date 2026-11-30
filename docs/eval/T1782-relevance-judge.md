@@ -179,6 +179,14 @@ shape — against a hook day of a few hundred records. Report the kept share as
 "relevance-precision", with the fitted threshold pinned in the config so the number is
 comparable night to night.
 
+Nightly cohort (T1785): only fires that prove a true prompt hook — nonblank
+`recallQuery` present — with a genuine user preview (leading Paseo envelopes,
+truncated or whole, and the session titler's "Generate a title" opener are
+excluded). Session-start generated queries have no `recallQuery` and never
+enter. This changes what the number measures, so nights before the filter are
+not comparable to nights after it; the threshold stays exactly as fitted until
+a fresh heldout cohort is hand-checked.
+
 Two honest corrections the report needs:
 
 1. **It reads low.** At the tune threshold flash says 25.4% of injections were relevant
