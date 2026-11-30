@@ -52,6 +52,7 @@ import { classifyAdaptive } from "@core/classifier/hierarchical-classify.js";
 import { isTransientLLMError } from "@core/classifier/transient-error.js";
 import { appendShadowLine, gatedClassification, type GateVerdict, type IngestGateMode } from "@core/classifier/ingest-gate.js";
 import { recordClassifyFailure, recordClassifySuccess, recordIngestProgress } from "@core/health/classify-outcomes.js";
+import { classifyInflightEnd, classifyInflightStart } from "./classify-inflight.js";
 import { TimeoutError } from "@core/util/with-timeout.js";
 import {
   timeJob,
@@ -521,6 +522,11 @@ export class ScanScheduler {
           classification = gatedClassification(chunk.label);
           this.opts.logger(`[scheduler] clef gate skipped classifier for ${chunk.id} (P(stored) ${gated.score?.toFixed(3)})`);
         } else {
+          // In-flight age (T1769): tracked at the scheduler boundary only —
+          // one-shot classifyAdaptive callers (reprocess, reclassify-oversized)
+          // are untracked and unchanged. The finally always clears, success or
+          // failure, so a dead call can never wedge the snapshot.
+          const inflight = classifyInflightStart();
           try {
             classification = await classifyAdaptive(chunk.text, this.opts.classifier, {
               perCallTimeoutMs: this.opts.classifyTimeoutMs(),
@@ -555,6 +561,8 @@ export class ScanScheduler {
             const ceiling = count >= MAX_CLASSIFY_FAILURES ? ` (failure ${count}/${MAX_CLASSIFY_FAILURES} — will skip until file grows)` : ` (failure ${count}/${MAX_CLASSIFY_FAILURES})`;
             this.opts.logger(`[scheduler] classifier ${reason} for ${chunk.id}${ceiling}`);
             continue;
+          } finally {
+            classifyInflightEnd(inflight);
           }
         }
 

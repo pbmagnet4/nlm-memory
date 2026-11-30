@@ -17,6 +17,7 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import {
   checkClassifierBacklogAndAlert,
   checkEmbeddingBacklogAndAlert,
+  type ClassifierActive,
   type ClassifierProgress,
 } from "../../../../src/core/alerts/check-and-alert.js";
 import type { IngestLagReport } from "../../../../src/core/health/ingest-lag.js";
@@ -45,6 +46,9 @@ function ingestReport(pending: number): IngestLagReport {
 function progress(lastProgressAt: number | null, startedAt: number = NOW.getTime() - 60 * MIN): ClassifierProgress {
   return { startedAt, lastProgressAt };
 }
+
+const quietActive: ClassifierActive = { count: 0, oldestStartedAt: null };
+const activeSince = (startedAt: number, count = 1): ClassifierActive => ({ count, oldestStartedAt: startedAt });
 
 function setup() {
   const tmp = mkdtempSync(join(tmpdir(), "nlm-alert-bl-"));
@@ -87,9 +91,9 @@ describe("checkClassifierBacklogAndAlert", () => {
 
   it("fires on the 2nd consecutive stalled check and persists the episode", async () => {
     const stalled = progress(NOW.getTime() - 30 * MIN);
-    await checkClassifierBacklogAndAlert(async () => ingestReport(3), async () => stalled, ctx.deps());
+    await checkClassifierBacklogAndAlert(async () => ingestReport(3), async () => stalled, async () => quietActive, ctx.deps());
     expect(ctx.counts()).toBe(0);
-    await checkClassifierBacklogAndAlert(async () => ingestReport(3), async () => stalled, ctx.deps());
+    await checkClassifierBacklogAndAlert(async () => ingestReport(3), async () => stalled, async () => quietActive, ctx.deps());
     expect(ctx.counts()).toBe(1);
     expect(ctx.last().type).toBe("nlm.health.classifier_backlog");
     expect(ctx.last().summary).toContain("3 pending");
@@ -98,8 +102,8 @@ describe("checkClassifierBacklogAndAlert", () => {
   });
 
   it("stays quiet while idle even with zero progress (quiet period never trips)", async () => {
-    await checkClassifierBacklogAndAlert(async () => ingestReport(0), async () => progress(null), ctx.deps());
-    await checkClassifierBacklogAndAlert(async () => ingestReport(0), async () => progress(null), ctx.deps());
+    await checkClassifierBacklogAndAlert(async () => ingestReport(0), async () => progress(null), async () => quietActive, ctx.deps());
+    await checkClassifierBacklogAndAlert(async () => ingestReport(0), async () => progress(null), async () => quietActive, ctx.deps());
     expect(ctx.counts()).toBe(0);
   });
 
@@ -109,11 +113,13 @@ describe("checkClassifierBacklogAndAlert", () => {
     await checkClassifierBacklogAndAlert(
       async () => ingestReport(3),
       async () => progress(NOW.getTime() - MIN),
+      async () => quietActive,
       ctx.deps(),
     );
     await checkClassifierBacklogAndAlert(
       async () => ingestReport(3),
       async () => progress(NOW.getTime() - MIN),
+      async () => quietActive,
       ctx.deps(),
     );
     expect(ctx.counts()).toBe(0);
@@ -121,8 +127,8 @@ describe("checkClassifierBacklogAndAlert", () => {
 
   it("treats a fresh daemon with no progress as unknown, not idle and not over-age", async () => {
     const boot = NOW.getTime() - 5 * MIN;
-    await checkClassifierBacklogAndAlert(async () => ingestReport(2), async () => progress(null, boot), ctx.deps());
-    await checkClassifierBacklogAndAlert(async () => ingestReport(2), async () => progress(null, boot), ctx.deps());
+    await checkClassifierBacklogAndAlert(async () => ingestReport(2), async () => progress(null, boot), async () => quietActive, ctx.deps());
+    await checkClassifierBacklogAndAlert(async () => ingestReport(2), async () => progress(null, boot), async () => quietActive, ctx.deps());
     expect(ctx.counts()).toBe(0);
     expect(existsSync(ctx.statePath)).toBe(true);
     const persisted = JSON.parse(readFileSync(ctx.statePath, "utf8")) as AlertState;
@@ -131,13 +137,14 @@ describe("checkClassifierBacklogAndAlert", () => {
 
   it("recovers when progress resumes after an alert", async () => {
     const stalled = progress(NOW.getTime() - 30 * MIN);
-    await checkClassifierBacklogAndAlert(async () => ingestReport(1), async () => stalled, ctx.deps());
-    await checkClassifierBacklogAndAlert(async () => ingestReport(1), async () => stalled, ctx.deps());
+    await checkClassifierBacklogAndAlert(async () => ingestReport(1), async () => stalled, async () => quietActive, ctx.deps());
+    await checkClassifierBacklogAndAlert(async () => ingestReport(1), async () => stalled, async () => quietActive, ctx.deps());
     expect(ctx.counts()).toBe(1);
 
     await checkClassifierBacklogAndAlert(
       async () => ingestReport(1),
       async () => progress(NOW.getTime() - MIN),
+      async () => quietActive,
       ctx.deps(),
     );
     expect(ctx.counts()).toBe(2);
@@ -149,10 +156,89 @@ describe("checkClassifierBacklogAndAlert", () => {
       checkClassifierBacklogAndAlert(
         async () => { throw new Error("store down"); },
         async () => progress(NOW.getTime()),
+        async () => quietActive,
         ctx.deps(),
       ),
     ).rejects.toThrow("store down");
     expect(existsSync(ctx.statePath)).toBe(false);
+  });
+
+  it("pages an in-flight call past the target with nothing else waiting", async () => {
+    const hung = activeSince(NOW.getTime() - 30 * MIN);
+    await checkClassifierBacklogAndAlert(
+      async () => ingestReport(0),
+      async () => progress(NOW.getTime() - MIN),
+      async () => hung,
+      ctx.deps(),
+    );
+    expect(ctx.counts()).toBe(0);
+    await checkClassifierBacklogAndAlert(
+      async () => ingestReport(0),
+      async () => progress(NOW.getTime() - MIN),
+      async () => hung,
+      ctx.deps(),
+    );
+    expect(ctx.counts()).toBe(1);
+    expect(ctx.last().type).toBe("nlm.health.classifier_backlog");
+    expect(ctx.last().summary).toContain("in-flight");
+    // No session ids, paths, or text in the payload — counts and ages only.
+    expect(ctx.last().summary).not.toContain("cc_test");
+  });
+
+  it("stays quiet while the in-flight call is young", async () => {
+    const fresh = activeSince(NOW.getTime() - MIN);
+    await checkClassifierBacklogAndAlert(
+      async () => ingestReport(0),
+      async () => progress(null),
+      async () => fresh,
+      ctx.deps(),
+    );
+    await checkClassifierBacklogAndAlert(
+      async () => ingestReport(0),
+      async () => progress(null),
+      async () => fresh,
+      ctx.deps(),
+    );
+    expect(ctx.counts()).toBe(0);
+  });
+
+  it("names both facets when progress stalls and a call hangs", async () => {
+    const stalled = progress(NOW.getTime() - 30 * MIN);
+    const hung = activeSince(NOW.getTime() - 45 * MIN, 2);
+    await checkClassifierBacklogAndAlert(
+      async () => ingestReport(3),
+      async () => stalled,
+      async () => hung,
+      ctx.deps(),
+    );
+    await checkClassifierBacklogAndAlert(
+      async () => ingestReport(3),
+      async () => stalled,
+      async () => hung,
+      ctx.deps(),
+    );
+    expect(ctx.counts()).toBe(1);
+    expect(ctx.last().summary).toContain("3 pending");
+    expect(ctx.last().summary).toContain("2 classifications in-flight");
+  });
+
+  it("treats timestamp-less active as unknown, never idle", async () => {
+    const noTime: ClassifierActive = { count: 1, oldestStartedAt: null };
+    await checkClassifierBacklogAndAlert(
+      async () => ingestReport(0),
+      async () => progress(null),
+      async () => noTime,
+      ctx.deps(),
+    );
+    await checkClassifierBacklogAndAlert(
+      async () => ingestReport(0),
+      async () => progress(null),
+      async () => noTime,
+      ctx.deps(),
+    );
+    expect(ctx.counts()).toBe(0);
+    const persisted = JSON.parse(readFileSync(ctx.statePath, "utf8")) as AlertState;
+    expect(persisted.classifierBacklog).toEqual({ overAgeStreak: 0, since: null, alerted: false });
   });
 });
 

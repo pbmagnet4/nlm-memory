@@ -118,52 +118,80 @@ export interface ClassifierProgress {
   readonly lastProgressAt: number | null;
 }
 
+/** Live classification calls at the scheduler boundary (in-process). */
+export interface ClassifierActive {
+  readonly count: number;
+  readonly oldestStartedAt: number | null;
+}
+
 /**
- * Classifier-backlog observation (T1769) — a PROXY over the shared ingest
- * backlog, labeled as such. There is no durable classifier queue: the
- * waiting-work half comes from the ingest report (pending transcripts per
- * scan-once.ts; parked failures excluded, so a parked file cannot page) and
- * the phase half from classifier progress recency. The alert means "work is
- * waiting while the classifier makes no progress" — the classifier-phase
- * facet, separated from the ingest report's own file-age/6h signal, which
- * this check reuses read-only and leaves untouched.
+ * Classifier-backlog observation (T1769): the labeled proxy — pending
+ * transcripts per the ingest report (scan-once.ts; parked failures excluded,
+ * so a parked file cannot page) plus classifier progress recency —
+ * supplemented by actual in-flight age from the scheduler boundary
+ * (classify-inflight.ts). There is no durable classifier queue, so the proxy
+ * half means "work is waiting while the classifier makes no progress" and
+ * the active half means "a classification call itself has run past the
+ * target". Either pages; both are named in the summary with no session ids,
+ * paths, or text. The ingest report's own file-age/6h signal is reused
+ * read-only and left untouched, and file mtime is never an input: a source
+ * modified long ago but discovered recently must not page as classifier
+ * slowness.
  *
- * File mtime is never used: a source modified long ago but discovered
- * recently must not page as classifier slowness. Quiet periods (pending 0)
- * are idle even with zero progress. A fresh daemon that has never progressed
- * is unknown until it outlives the target — then the wait itself is the
- * observation. A failing report sampler is unknown, not idle: the throw
- * propagates (runAlertChecks swallows it) and state is left untouched.
- * Zero new queries on the daemon loop (cached report + in-process counters).
+ * Quiet means quiet: no pending and no active call is idle even with zero
+ * progress. A fresh daemon that has never progressed is unknown until it
+ * outlives the target — then the wait itself is the observation — unless a
+ * live call already timestamps the wait. A failing sampler is unknown, not
+ * idle: the throw propagates (runAlertChecks swallows it) and state is left
+ * untouched. Zero new queries on the daemon loop (cached report +
+ * in-process counters).
  */
 function classifierObservation(
   report: IngestLagReport,
   progress: ClassifierProgress,
+  active: ClassifierActive,
   nowMs: number,
 ): BacklogAgeObservation {
   let pending = 0;
   for (const lag of Object.values(report.adapters)) pending += lag.pending;
-  if (pending === 0) return { status: "idle" };
-  const last = progress.lastProgressAt;
-  if (last === null) {
-    if (nowMs - progress.startedAt <= BACKLOG_AGE_ALERT_MINUTES * 60_000) return { status: "unknown" };
-    return {
-      status: "waiting",
-      oldestAt: new Date(progress.startedAt).toISOString(),
-      summary: `${pending} pending, no classifier progress since boot ${formatBacklogAge((nowMs - progress.startedAt) / 60_000)} ago`,
-    };
+  if (pending === 0 && active.count === 0) return { status: "idle" };
+  // Active without a timestamp cannot be judged — unknown, never idle.
+  if (active.count > 0 && active.oldestStartedAt === null) return { status: "unknown" };
+  const facets: Array<{ at: number; label: string }> = [];
+  if (active.count > 0 && active.oldestStartedAt !== null) {
+    facets.push({
+      at: active.oldestStartedAt,
+      label: `${active.count} classification${active.count === 1 ? "" : "s"} in-flight for ${formatBacklogAge((nowMs - active.oldestStartedAt) / 60_000)}`,
+    });
   }
-  const ageMinutes = (nowMs - last) / 60_000;
+  if (pending > 0) {
+    const last = progress.lastProgressAt;
+    if (last !== null) {
+      facets.push({
+        at: last,
+        label: `${pending} pending, no classifier progress for ${formatBacklogAge((nowMs - last) / 60_000)}`,
+      });
+    } else if (nowMs - progress.startedAt > BACKLOG_AGE_ALERT_MINUTES * 60_000) {
+      facets.push({
+        at: progress.startedAt,
+        label: `${pending} pending, no classifier progress since boot ${formatBacklogAge((nowMs - progress.startedAt) / 60_000)} ago`,
+      });
+    }
+  }
+  if (facets.length === 0) return { status: "unknown" };
+  facets.sort((a, b) => a.at - b.at);
+  const oldest = facets[0]!;
   return {
     status: "waiting",
-    oldestAt: new Date(last).toISOString(),
-    summary: `${pending} pending, no classifier progress for ${formatBacklogAge(ageMinutes)}`,
+    oldestAt: new Date(oldest.at).toISOString(),
+    summary: facets.map((f) => f.label).join("; "),
   };
 }
 
 export async function checkClassifierBacklogAndAlert(
   getReport: () => Promise<IngestLagReport>,
   getProgress: () => ClassifierProgress | Promise<ClassifierProgress>,
+  getActive: () => ClassifierActive | Promise<ClassifierActive>,
   deps: CheckBacklogAgeDeps = {},
 ): Promise<void> {
   const now = deps.now ?? (() => new Date());
@@ -172,7 +200,8 @@ export async function checkClassifierBacklogAndAlert(
 
   const report = await getReport();
   const progress = await getProgress();
-  const observation = classifierObservation(report, progress, now().getTime());
+  const active = await getActive();
+  const observation = classifierObservation(report, progress, active, now().getTime());
   const result = evaluateClassifierBacklogTransition(state.classifierBacklog, observation, now());
   if (result.event) {
     await fireAlert(result.event, {

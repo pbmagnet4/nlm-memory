@@ -138,6 +138,7 @@ import { sweepVoiceEmbeddings } from "../core/voice/embed-sweep.js";
 import { computeFactEmbedStatsChunked, computeFactEmbedStatsOnPg, oldestFactEmbedPending, oldestFactEmbedPendingOnPg } from "../core/facts/embed-missing.js";
 import { oldestChunkEmbedPending, oldestChunkEmbedPendingOnPg } from "../core/embedding/chunk-retry.js";
 import { classifyOutcomesSnapshot } from "../core/health/classify-outcomes.js";
+import { classifyInflightSnapshot } from "../core/scheduler/classify-inflight.js";
 import { warmCodeEmbedder } from "../core/exemplars/warm-embedder.js";
 import { markWarm, markWarmFailure } from "../core/health/warmup-state.js";
 import { setLaneHealth } from "../core/health/embedding-lane-state.js";
@@ -855,7 +856,7 @@ program
           // report plus in-process progress (zero new queries); embedding
           // samples the two small pending tables (one aggregate each, async
           // on PG) — bounded by the failure count, never by the corpus.
-          () => checkClassifierBacklogAndAlert(() => ingestLag.get(), () => classifyOutcomesSnapshot()),
+          () => checkClassifierBacklogAndAlert(() => ingestLag.get(), () => classifyOutcomesSnapshot(), () => classifyInflightSnapshot()),
           () => checkEmbeddingBacklogAndAlert(
             () => storage instanceof PgStorage
               ? oldestFactEmbedPendingOnPg(storage.pgPool())
