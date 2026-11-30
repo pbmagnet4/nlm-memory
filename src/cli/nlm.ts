@@ -111,7 +111,7 @@ import { runScopeBackfill, formatBackfillResult } from "./scope-backfill.js";
 import { runScopeCoverage, formatCoverageResult } from "./scope-coverage.js";
 import { loadAliasMap } from "../core/scope/alias-map.js";
 import { getUpdateStatus } from "../core/update-check/check.js";
-import { checkDriftAndAlert, checkEmbedderAndAlert, checkIngestLagAndAlert, runAlertChecks } from "../core/alerts/check-and-alert.js";
+import { checkDriftAndAlert, checkEmbedderAndAlert, checkIngestLagAndAlert, checkClassifierBacklogAndAlert, checkEmbeddingBacklogAndAlert, runAlertChecks } from "../core/alerts/check-and-alert.js";
 import { fireAlert } from "../core/alerts/fire-alert.js";
 import { buildJobAlertEvent } from "../core/alerts/job-alert.js";
 import { buildWikiDriftEvent, buildWikiFailureEvent } from "../core/alerts/wiki-alert.js";
@@ -135,7 +135,9 @@ import { backfillFactEmbeddings } from "../core/facts/embed-backfill.js";
 import { MAX_CHUNK_EMBED_ATTEMPTS, stuckChunksOnPg, stuckChunksOnSqlite, sweepChunkEmbeddings, requeueExhaustedChunks, CHUNK_REQUEUE_DEFAULT_LIMIT, type StuckChunk, type ChunkRequeueReport } from "../core/embedding/chunk-retry.js";
 import { runFactEmbedTick } from "../core/facts/embed-sweep-tick.js";
 import { sweepVoiceEmbeddings } from "../core/voice/embed-sweep.js";
-import { computeFactEmbedStatsChunked, computeFactEmbedStatsOnPg } from "../core/facts/embed-missing.js";
+import { computeFactEmbedStatsChunked, computeFactEmbedStatsOnPg, oldestFactEmbedPending, oldestFactEmbedPendingOnPg } from "../core/facts/embed-missing.js";
+import { oldestChunkEmbedPending, oldestChunkEmbedPendingOnPg } from "../core/embedding/chunk-retry.js";
+import { classifyOutcomesSnapshot } from "../core/health/classify-outcomes.js";
 import { warmCodeEmbedder } from "../core/exemplars/warm-embedder.js";
 import { markWarm, markWarmFailure } from "../core/health/warmup-state.js";
 import { setLaneHealth } from "../core/health/embedding-lane-state.js";
@@ -848,6 +850,20 @@ program
         runAlertChecks([
           () => checkEmbedderAndAlert(),
           () => checkIngestLagAndAlert(() => ingestLag.get()),
+          // T1769 backlog-age coverage, same 5-minute cadence, best-effort
+          // like every other check here. Classifier reuses the cached ingest
+          // report plus in-process progress (zero new queries); embedding
+          // samples the two small pending tables (one aggregate each, async
+          // on PG) — bounded by the failure count, never by the corpus.
+          () => checkClassifierBacklogAndAlert(() => ingestLag.get(), () => classifyOutcomesSnapshot()),
+          () => checkEmbeddingBacklogAndAlert(
+            () => storage instanceof PgStorage
+              ? oldestFactEmbedPendingOnPg(storage.pgPool())
+              : oldestFactEmbedPending((storage as SqliteStorage).rawDb()),
+            () => storage instanceof PgStorage
+              ? oldestChunkEmbedPendingOnPg(storage.pgPool())
+              : oldestChunkEmbedPending((storage as SqliteStorage).rawDb()),
+          ),
           ...(alertRound % ALERT_DRIFT_EVERY_N_ROUNDS === 0
             ? [() => checkDriftAndAlert({ currentVersion: pkg.version })]
             : []),

@@ -125,6 +125,76 @@ export async function computeFactEmbedStatsOnPg(pool: Pool): Promise<FactEmbedSt
   return { active, missing, pending, missingShare: active === 0 ? 0 : missing / active };
 }
 
+/**
+ * Pending fact-embedding backlog age for the embedding-backlog alert (T1769).
+ *
+ * Age source is `fact_embed_pending.created_at` — the durable entry time of
+ * the first failed embed for that fact (first insert wins; ON CONFLICT
+ * preserves it on both backends). It reads as queue wait: the fact row and
+ * its first embed attempt happen inline at ingest, so a pending row's age is
+ * how long the fact has gone without a vector *since the embedder first
+ * failed on it*.
+ *
+ * Deliberately NOT `facts.created_at`: that column carries the source
+ * session/transcript time (`extractFacts(classification, chunk.id,
+ * chunk.startedAt, ...)`), so it is often historical and must never be
+ * alerted on as queue age.
+ *
+ * Partial scope, stated plainly: this covers recorded failures (rows in
+ * `fact_embed_pending`). Unrecorded drops — a crash between fact commit and
+ * the inline embed, or a pre-T732 drop never recorded — have no enqueue
+ * timestamp and are invisible to this sampler (the fact sweep still repairs
+ * them via vector absence, since listFactsDueForEmbedding includes
+ * never-recorded rows; only the age is unknown. The chunk sweep has no such
+ * fallback — see oldestChunkEmbedPending).
+ *
+ * Shape: `{ pending, oldestAt }`. `pending: 0` is idle (nothing waiting —
+ * the alert clears). `pending > 0` with `oldestAt: null` is unknown, not
+ * idle (cannot happen for facts today — the column is NOT NULL on both
+ * backends — but the contract distinguishes it anyway). A throw is also
+ * unknown. Both unknowns skip the transition without touching state.
+ * Returned timestamps are strict ISO (`…T…Z`); the SQLite
+ * `datetime('now')` default has no designator and is normalized here.
+ */
+export interface PendingBacklogAge {
+  readonly pending: number;
+  readonly oldestAt: string | null;
+}
+
+/** Normalize a DB timestamp to strict ISO, or null when it carries no time. */
+export function normalizeDbTimestamp(value: string | Date | null | undefined): string | null {
+  if (value === null || value === undefined) return null;
+  const raw = value instanceof Date ? value.toISOString() : value;
+  // SQLite `datetime('now')`: UTC, space separator, no designator.
+  const bare = /^(\d{4}-\d{2}-\d{2}) (\d{2}:\d{2}:\d{2}(?:\.\d+)?)$/.exec(raw);
+  if (bare) return `${bare[1]}T${bare[2]}Z`;
+  return Number.isFinite(Date.parse(raw)) ? raw : null;
+}
+
+const STILL_MISSING_SQLITE =
+  "NOT EXISTS (SELECT 1 FROM fact_embeddings_rowids r WHERE r.id = p.fact_id)";
+
+export function oldestFactEmbedPending(db: Database.Database): PendingBacklogAge {
+  const row = db
+    .prepare<[], { n: number; oldest: string | null }>(
+      `SELECT COUNT(*) AS n, MIN(p.created_at) AS oldest
+       FROM fact_embed_pending p WHERE ${STILL_MISSING_SQLITE}`,
+    )
+    .get();
+  return { pending: row?.n ?? 0, oldestAt: normalizeDbTimestamp(row?.oldest ?? null) };
+}
+
+/** Postgres counterpart: async, so the aggregate never blocks the loop. */
+export async function oldestFactEmbedPendingOnPg(pool: Pool): Promise<PendingBacklogAge> {
+  const res = await pool.query<{ n: string; oldest: string | Date | null }>(
+    `SELECT COUNT(*) AS n, MIN(p.created_at) AS oldest
+     FROM fact_embed_pending p
+     WHERE NOT EXISTS (SELECT 1 FROM fact_embeddings e WHERE e.fact_id = p.fact_id)`,
+  );
+  const row = res.rows[0];
+  return { pending: Number(row?.n ?? 0), oldestAt: normalizeDbTimestamp(row?.oldest ?? null) };
+}
+
 export function missingFactEmbeddingSamples(db: Database.Database, limit = 6): string[] {
   return db
     .prepare<[number], { id: string }>(`SELECT f.id FROM facts f WHERE ${MISSING} LIMIT ?`)

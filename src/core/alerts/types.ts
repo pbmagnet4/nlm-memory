@@ -15,7 +15,9 @@ export type AlertEventType =
   | "nlm.job.stalled"
   | "nlm.wiki.projection_failed"
   | "nlm.wiki.coverage_drift"
-  | "nlm.facts.embedding_drop";
+  | "nlm.facts.embedding_drop"
+  | "nlm.health.classifier_backlog"
+  | "nlm.health.embedding_backlog";
 
 /**
  * Generic across the transition-based event types: `current` is the
@@ -111,7 +113,9 @@ export type AlertEvent =
   | { readonly type: "nlm.job.stalled"; readonly data: JobAlertEventData }
   | { readonly type: "nlm.wiki.projection_failed"; readonly data: WikiAlertEventData }
   | { readonly type: "nlm.wiki.coverage_drift"; readonly data: WikiAlertEventData }
-  | { readonly type: "nlm.facts.embedding_drop"; readonly data: FactEmbedAlertEventData };
+  | { readonly type: "nlm.facts.embedding_drop"; readonly data: FactEmbedAlertEventData }
+  | { readonly type: "nlm.health.classifier_backlog"; readonly data: AlertEventData }
+  | { readonly type: "nlm.health.embedding_backlog"; readonly data: AlertEventData };
 
 /**
  * Per-producer narrowings of `AlertEvent`. Each transition/builder module
@@ -126,3 +130,5 @@ export type DriftAlertEvent = Extract<AlertEvent, { type: "nlm.drift.version_beh
 export type EmbedderAlertEvent = Extract<AlertEvent, { type: "nlm.health.embedder_cold" }>;
 export type IngestLagAlertEvent = Extract<AlertEvent, { type: "nlm.health.ingest_lagging" }>;
 export type JobAlertEvent = Extract<AlertEvent, { type: "nlm.job.stalled" }>;
+export type ClassifierBacklogAlertEvent = Extract<AlertEvent, { type: "nlm.health.classifier_backlog" }>;
+export type EmbeddingBacklogAlertEvent = Extract<AlertEvent, { type: "nlm.health.embedding_backlog" }>;
