@@ -22,9 +22,9 @@ describe("extractFromGitSha (params object)", () => {
   });
   afterEach(() => rmSync(repo, { recursive: true, force: true }));
 
-  it("extracts the committed hunk for a sha", () => {
+  it("extracts the committed hunk for a sha", async () => {
     const sha = git(repo, "rev-parse", "HEAD");
-    const ex = extractFromGitSha({ repo, sha, installScope: "s", outcome: "pass" });
+    const ex = await extractFromGitSha({ repo, sha, installScope: "s", outcome: "pass" });
     expect(ex).not.toBeNull();
     expect(ex!.code).toContain("const total = a + b");
     expect(ex!.lang).toBe("ts");
@@ -36,21 +36,21 @@ describe("extractFromGitSha (params object)", () => {
   it("returns null without writing git's error to stderr for an unknown sha", () => {
     const mod = join(process.cwd(), "src/core/exemplars/extract-exemplar.ts");
     const script = `const { extractFromGitSha } = await import(${JSON.stringify(mod)});
-      const ex = extractFromGitSha({ repo: ${JSON.stringify(repo)}, sha: "1048576", installScope: "s", outcome: "pass" });
+      const ex = await extractFromGitSha({ repo: ${JSON.stringify(repo)}, sha: "1048576", installScope: "s", outcome: "pass" });
       process.stdout.write(String(ex));`;
     const r = spawnSync(process.execPath, ["--import", "tsx", "--input-type=module", "-e", script], { encoding: "utf8" });
     expect(r.stdout).toBe("null");
     expect(r.stderr).toBe("");
   });
 
-  it("uses a provided taskContext override", () => {
+  it("uses a provided taskContext override", async () => {
     const sha = git(repo, "rev-parse", "HEAD");
-    const ex = extractFromGitSha({ repo, sha, installScope: "s", outcome: "pass", taskContext: "implement the adder" });
+    const ex = await extractFromGitSha({ repo, sha, installScope: "s", outcome: "pass", taskContext: "implement the adder" });
     expect(ex!.taskContext).toBe("implement the adder");
   });
 
-  it("returns null for an unknown sha", () => {
-    const ex = extractFromGitSha({ repo, sha: "deadbeef", installScope: "s", outcome: "pass" });
+  it("returns null for an unknown sha", async () => {
+    const ex = await extractFromGitSha({ repo, sha: "deadbeef", installScope: "s", outcome: "pass" });
     expect(ex).toBeNull();
   });
 });

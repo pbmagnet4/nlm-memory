@@ -31,8 +31,8 @@ describe("captureExemplarsFromSession model passthrough", () => {
 
   afterEach(() => rmSync(repo, { recursive: true, force: true }));
 
-  it("passes chunk model through to the extracted exemplar", () => {
-    const exemplars = captureExemplarsFromSession({
+  it("passes chunk model through to the extracted exemplar", async () => {
+    const exemplars = await captureExemplarsFromSession({
       sessionId: "sess-001",
       projectDir: repo,
       text: transcriptText,
@@ -47,8 +47,8 @@ describe("captureExemplarsFromSession model passthrough", () => {
     expect(exemplars[0]!.model).toBe("m-test");
   });
 
-  it("exemplar has model=unknown when no model provided", () => {
-    const exemplars = captureExemplarsFromSession({
+  it("exemplar has model=unknown when no model provided", async () => {
+    const exemplars = await captureExemplarsFromSession({
       sessionId: "sess-002",
       projectDir: repo,
       text: transcriptText,

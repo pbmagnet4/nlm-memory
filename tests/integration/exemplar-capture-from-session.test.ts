@@ -29,10 +29,10 @@ describe("captureExemplarsFromSession", () => {
   });
   afterEach(() => rmSync(repo, { recursive: true, force: true }));
 
-  it("captures one exemplar from a session that committed", () => {
+  it("captures one exemplar from a session that committed", async () => {
     const sha = git(repo, "rev-parse", "--short", "HEAD");
     const text = `assistant ran git commit\n[main ${sha}] add throttle helper\n 1 file changed`;
-    const out = captureExemplarsFromSession({
+    const out = await captureExemplarsFromSession({
       sessionId: "sess1",
       projectDir: repo,
       text,
@@ -49,9 +49,9 @@ describe("captureExemplarsFromSession", () => {
     expect(out[0]!.taskContext).toContain("throttle");
   });
 
-  it("stores repo as a logical basename, never the absolute projectDir path", () => {
+  it("stores repo as a logical basename, never the absolute projectDir path", async () => {
     const sha = git(repo, "rev-parse", "--short", "HEAD");
-    const out = captureExemplarsFromSession({
+    const out = await captureExemplarsFromSession({
       sessionId: "sess-repo",
       projectDir: repo,
       text: `[main ${sha}] add throttle helper`,
@@ -66,18 +66,18 @@ describe("captureExemplarsFromSession", () => {
     expect(out[0]!.repo.startsWith("/")).toBe(false);
   });
 
-  it("returns nothing when the session shows no commit", () => {
-    const out = captureExemplarsFromSession({
+  it("returns nothing when the session shows no commit", async () => {
+    const out = await captureExemplarsFromSession({
       sessionId: "sess2", projectDir: repo, text: "no commit here",
       startedAt: "2026-06-19T12:00:00.000Z", summary: "chat", decisions: [], installScope: "install-test", scope: null,
     });
     expect(out).toEqual([]);
   });
 
-  it("returns nothing when projectDir is not a git repo", () => {
+  it("returns nothing when projectDir is not a git repo", async () => {
     const notRepo = mkdtempSync(join(tmpdir(), "nlm-norepo-"));
     try {
-      const out = captureExemplarsFromSession({
+      const out = await captureExemplarsFromSession({
         sessionId: "sess3", projectDir: notRepo, text: "[main 1a2b3c4] x",
         startedAt: "2026-06-19T12:00:00.000Z", summary: "s", decisions: [], installScope: "install-test", scope: null,
       });

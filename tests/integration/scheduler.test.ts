@@ -317,7 +317,10 @@ describe("ScanScheduler.tick", () => {
     expect(statuses.every((s) => s.status === "closed")).toBe(true);
   });
 
-  it("does not wire a 'continues' edge when entity-sets differ", async () => {
+  it.each([
+    { description: "are disjoint", first: ["NLM"] },
+    { description: "overlap without matching", first: ["OtherTopic", "NLM"] },
+  ])("does not wire a 'continues' edge when entity-sets $description", async ({ first }) => {
     mkdirSync(join(projects, "project_b"), { recursive: true });
     const second = join(projects, "project_b", "fixture.jsonl");
     const lines = [
@@ -329,10 +332,9 @@ describe("ScanScheduler.tick", () => {
     ageFiles(projects, 60 * 60 * 1000);
 
     const adapter = new ClaudeCodeAdapter({ projectsPath: projects, idleMinutes: 15 });
-    // Classify the two files with disjoint entity-sets by path.
     const classify = async (text: string) => ({
       label: "L", summary: "S",
-      entities: text.includes("unrelated") ? ["OtherTopic"] : ["NLM"],
+      entities: text.includes("unrelated") ? ["OtherTopic"] : first,
       decisions: [], open: [], confidence: 0.9, facts: [],
     });
     const proxy: import("../../src/ports/llm-client.js").LLMClient = {
