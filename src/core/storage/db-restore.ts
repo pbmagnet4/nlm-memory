@@ -13,6 +13,7 @@
  */
 
 import Database from "better-sqlite3";
+import { randomBytes } from "node:crypto";
 import { chmodSync, existsSync, renameSync, rmSync, statSync } from "node:fs";
 import { dirname, join } from "node:path";
 
@@ -129,7 +130,25 @@ export function vacuumSnapshot(db: Database.Database, destPath: string): number 
   return statSync(destPath).size;
 }
 
-/** Scratch path for a backup snapshot, alongside the DB so rename stays atomic. */
+/**
+ * Write a live-consistent snapshot of `db` to a fresh file via the online
+ * backup API (`db.backup()`), which copies page-by-page and yields to the
+ * event loop between steps — unlike the synchronous `VACUUM INTO` above,
+ * the loop stays responsive throughout, even on multi-GB stores. Returns
+ * the snapshot's size in bytes.
+ */
+export async function onlineBackupSnapshot(db: Database.Database, destPath: string): Promise<number> {
+  rmSync(destPath, { force: true });
+  await db.backup(destPath);
+  chmodSync(destPath, 0o600);
+  return statSync(destPath).size;
+}
+
+/**
+ * Scratch path for a backup snapshot, alongside the DB so rename stays
+ * atomic. Includes a random suffix so concurrent per-request snapshots
+ * never share a path (pid + timestamp alone collide within one process).
+ */
 export function snapshotScratchPath(dbPath: string): string {
-  return join(dirname(dbPath), `.backup-${process.pid}-${Date.now()}.sqlite`);
+  return join(dirname(dbPath), `.backup-${process.pid}-${Date.now()}-${randomBytes(4).toString("hex")}.sqlite`);
 }

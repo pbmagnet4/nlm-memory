@@ -21,17 +21,18 @@ import type { PropertyStore } from "@ports/property-store.js";
  * function defined below. Route handlers themselves are unchanged.
  */
 
-import { appendFileSync, existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { appendFileSync, createReadStream, existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { timingSafeEqual } from "node:crypto";
+import { Readable } from "node:stream";
 import { dirname, extname, join, normalize, sep } from "node:path";
 import { Hono } from "hono";
 import pkg from "../../package.json" with { type: "json" };
 import { WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js";
 import { createMcpServer } from "../mcp/server.js";
 import {
+  onlineBackupSnapshot,
   snapshotScratchPath,
   stageRestore,
-  vacuumSnapshot,
 } from "@core/storage/db-restore.js";
 import type { RecallService } from "@core/recall/recall-service.js";
 import { logQuery, recallStats } from "@core/recall/query-log.js";
@@ -1431,7 +1432,7 @@ function registerDataManagementRoutes(app: Hono<AppEnv>, deps: HttpDeps): void {
     return c.json(stats);
   });
 
-  app.get("/api/data/backup", (c) => {
+  app.get("/api/data/backup", async (c) => {
     const adminToken = process.env["NLM_MCP_TOKEN"];
     if (adminToken) {
       const auth = c.req.header("authorization") ?? "";
@@ -1445,27 +1446,48 @@ function registerDataManagementRoutes(app: Hono<AppEnv>, deps: HttpDeps): void {
     if (!deps.liveStore || !deps.dbPath) {
       return c.json({ error: "backup requires liveStore + dbPath" }, 503);
     }
-    // VACUUM INTO is a SQLite-only mechanism. PostgreSQL backups are delegated
-    // to the database layer (pg_dump / managed-PG snapshots / WAL archiving),
-    // not produced in-process by the daemon.
+    // Online backup is a SQLite-only mechanism. PostgreSQL backups are
+    // delegated to the database layer (pg_dump / managed-PG snapshots /
+    // WAL archiving), not produced in-process by the daemon.
     if (deps.liveStore instanceof PgSessionStore) {
       return c.json({
         error: "daemon backup is SQLite-only; for PostgreSQL use pg_dump or your managed-PG snapshot facility",
       }, 501);
     }
+    // Per-request scratch (snapshotScratchPath carries a random suffix, so
+    // concurrent downloads never share a file). The online backup API
+    // copies page-by-page while yielding to the event loop, so unlike the
+    // previous synchronous VACUUM INTO the heartbeat stays responsive even
+    // on multi-GB stores — and the file is streamed with a bounded
+    // highWaterMark instead of being buffered whole into memory.
     const scratch = snapshotScratchPath(deps.dbPath);
+    let size: number;
     try {
-      vacuumSnapshot((deps.liveStore as import("@core/storage/sqlite-session-store.js").SqliteSessionStore).rawDb(), scratch);
-      const bytes = readFileSync(scratch);
-      const stamp = new Date().toISOString().slice(0, 10);
-      c.header("Content-Type", "application/x-sqlite3");
-      c.header("Content-Disposition", `attachment; filename="nlm-memory-backup-${stamp}.sqlite"`);
-      return c.body(bytes);
+      size = await onlineBackupSnapshot(
+        (deps.liveStore as import("@core/storage/sqlite-session-store.js").SqliteSessionStore).rawDb(),
+        scratch,
+      );
     } catch (e) {
-      return c.json({ error: e instanceof Error ? e.message : String(e) }, 500);
-    } finally {
       rmSync(scratch, { force: true });
+      return c.json({ error: e instanceof Error ? e.message : String(e) }, 500);
     }
+    // Remove the scratch only after the body has fully drained, the client
+    // cancelled, or the stream errored — never before, so a slow reader
+    // still gets a complete, live-consistent download.
+    const fileStream = createReadStream(scratch);
+    let cleaned = false;
+    const cleanupScratch = () => {
+      if (cleaned) return;
+      cleaned = true;
+      rmSync(scratch, { force: true });
+    };
+    fileStream.once("close", cleanupScratch);
+    fileStream.once("error", cleanupScratch);
+    const stamp = new Date().toISOString().slice(0, 10);
+    c.header("Content-Type", "application/x-sqlite3");
+    c.header("Content-Disposition", `attachment; filename="nlm-memory-backup-${stamp}.sqlite"`);
+    c.header("Content-Length", String(size));
+    return c.body(Readable.toWeb(fileStream) as ReadableStream);
   });
 
   app.post("/api/data/restore", async (c) => {
