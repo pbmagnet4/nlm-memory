@@ -132,6 +132,26 @@ describe("sqliteCorpusStatsDeps + computeCorpusStats", () => {
     expect(stats.cappedBodies).toBe(1);
   });
 
+  it("scans across multiple 100-row windows with exact bounds", async () => {
+    const insert = db.prepare("INSERT INTO sessions (id, label, summary, body) VALUES (?, '', '', ?)");
+    let wantBytes = 0;
+    let wantCapped = 0;
+    for (let i = 1; i <= 250; i++) {
+      // NULL bodies skipped; exactly-200000 counts (inclusive cap); over-cap counts.
+      const body = i % 5 === 0 ? null : i % 5 === 1 ? "a".repeat(200000) : i % 5 === 2 ? "b".repeat(200001) : "c".repeat(i);
+      insert.run(`w${i}`, body);
+      if (body !== null) {
+        wantBytes += body.length;
+        if (body.length >= 200000) wantCapped += 1;
+      }
+    }
+    const stats = await computeCorpusStats(sqliteCorpusStatsDeps(db, dbPath));
+    expect(stats.sessions).toBe(250);
+    expect(stats.bodyBytes).toBe(wantBytes);
+    expect(stats.cappedBodies).toBe(wantCapped);
+    expect(wantCapped).toBe(100);
+  });
+
   it("counts entities and hapax entities (session_count = 1)", async () => {
     db.exec(`
       INSERT INTO entities (canonical, session_count) VALUES ('qdrant', 1);

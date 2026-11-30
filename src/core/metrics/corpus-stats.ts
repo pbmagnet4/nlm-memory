@@ -65,25 +65,25 @@ export function sqliteCorpusStatsDeps(db: SqliteLike, dbPath: string): CorpusSta
     },
     async getBodyStats() {
       // better-sqlite3 is synchronous, and one SUM(LENGTH(body)) over the whole
-      // table scans every overflow page (~600ms at 463MB, seconds at the alert
-      // threshold) on the serving event loop. Chunk by rowid windows and yield
-      // between chunks so each stall stays ~tens of ms.
-      const CHUNK_ROWS = 500;
+      // table scans every overflow page on the serving event loop. Chunk by
+      // rowid windows and yield between chunks so each synchronous slice is a
+      // single window's scan; smaller windows bound the worst slice. The
+      // statement is prepared once outside the loop.
+      const CHUNK_ROWS = 100;
       const maxRow = db.prepare("SELECT COALESCE(MAX(rowid), 0) AS m FROM sessions").get() as {
         m: number;
       };
+      const windowStmt = db.prepare(
+        `SELECT
+           COALESCE(SUM(LENGTH(body)), 0) AS bodyBytes,
+           COUNT(CASE WHEN LENGTH(body) >= 200000 THEN 1 END) AS cappedBodies
+         FROM sessions
+         WHERE rowid > ? AND rowid <= ? AND body IS NOT NULL`,
+      );
       let bodyBytes = 0;
       let cappedBodies = 0;
       for (let lo = 0; lo < maxRow.m; lo += CHUNK_ROWS) {
-        const row = db
-          .prepare(
-            `SELECT
-               COALESCE(SUM(LENGTH(body)), 0) AS bodyBytes,
-               COUNT(CASE WHEN LENGTH(body) >= 200000 THEN 1 END) AS cappedBodies
-             FROM sessions
-             WHERE rowid > ? AND rowid <= ? AND body IS NOT NULL`,
-          )
-          .get(lo, lo + CHUNK_ROWS) as { bodyBytes: number; cappedBodies: number };
+        const row = windowStmt.get(lo, lo + CHUNK_ROWS) as { bodyBytes: number; cappedBodies: number };
         bodyBytes += row.bodyBytes;
         cappedBodies += row.cappedBodies;
         await yieldToEventLoop();
