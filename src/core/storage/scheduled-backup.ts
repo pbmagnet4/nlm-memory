@@ -33,7 +33,7 @@
 import Database from "better-sqlite3";
 import { statfs } from "node:fs";
 import { chmodSync, mkdirSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { backupDir } from "./backup-rotation.js";
 import { runQuickCheckOnFile, type BackupCheckResult } from "./backup-check.js";
 
@@ -111,6 +111,17 @@ export interface BackupRunResult {
   readonly pruned?: ReadonlyArray<string>;
   readonly integrityOk?: boolean;
   readonly reason?: string;
+}
+
+/** Schedule from the verified snapshot's UTC stamp, even when the boot pass skipped it. */
+export function nextScheduledBackupDelayMs(
+  intervalMs: number,
+  result?: BackupRunResult,
+  nowMs: number = Date.now(),
+): number {
+  const stamp = result?.file ? SCHEDULED_RE.exec(basename(result.file))?.[1] : undefined;
+  if (!stamp) return Math.min(intervalMs, 5 * 60_000);
+  return Math.max(1_000, Math.min(stampToMs(stamp) + intervalMs - nowMs, 2_147_483_647));
 }
 
 export interface BackupRunDeps {
