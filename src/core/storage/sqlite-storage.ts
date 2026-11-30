@@ -1,4 +1,5 @@
 import { SqlitePropertyStore } from "./sqlite-property-store.js";
+import { SqliteNxtosSessionStartStore } from "./sqlite-nxtos-session-start-store.js";
 import { SqliteSemanticReader } from "./sqlite-semantic-reader.js";
 /**
  * SqliteStorage — canonical Storage adapter for better-sqlite3 + sqlite-vec.
@@ -42,6 +43,7 @@ export interface SqliteStorageOptions {
 }
 
 export class SqliteStorage implements Storage {
+  readonly nxtosSessionStarts: SqliteNxtosSessionStartStore;
   readonly sessions: SqliteSessionStore;
   readonly facts: SqliteFactStore;
   readonly properties: SqlitePropertyStore;
@@ -77,6 +79,7 @@ export class SqliteStorage implements Storage {
     teamTokens: TeamTokenStore,
   ) {
     this.sessions = sessions;
+    this.nxtosSessionStarts = new SqliteNxtosSessionStartStore(sessions.rawDb());
     this.facts = facts;
     this.properties = new SqlitePropertyStore(sessions.rawDb());
     this.signals = signals;
