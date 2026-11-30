@@ -17,6 +17,7 @@ import type Database from "better-sqlite3";
 import type { Pool } from "pg";
 import type { LLMClient } from "@ports/llm-client.js";
 import { tryAcquire, release } from "@core/health/embed-inflight.js";
+import { normalizeDbTimestamp, type PendingBacklogAge } from "@core/facts/embed-missing.js";
 
 export const MAX_CHUNK_EMBED_ATTEMPTS = 5;
 
@@ -125,6 +126,54 @@ const toStuck = (r: StuckRow): StuckChunk => ({
 
 export function stuckChunksOnSqlite(db: Database.Database): StuckChunk[] {
   return db.prepare<[], StuckRow>(STUCK_SQL).all().map(toStuck);
+}
+
+/**
+ * Pending chunk-embedding backlog age for the embedding-backlog alert (T1769).
+ *
+ * Age source is `chunk_embed_pending.created_at` — the durable enqueue time
+ * of the first failed embed for that chunk (migration 053 / pg 049;
+ * writers pass it explicitly on first insert and ON CONFLICT preserves it).
+ * Chunk vectors are attempted inline right after the session insert, so a
+ * pending row's age is how long the chunk has gone without a vector *since
+ * the embedder first failed on it*. `next_attempt_at` is retry scheduling
+ * (now + backoff), never queue age, and must not be read as one.
+ *
+ * Legacy rows (queued before the migration) carry NULL and read as unknown:
+ * `pending > 0` with `oldestAt: null` skips the transition without touching
+ * state — never as idle, never as new. Unrecorded drops (a crash between the
+ * session commit and the inline embed, before the retry row is recorded) have
+ * no row at all: the sweep only selects due rows FROM chunk_embed_pending, so
+ * it cannot repair them — they wait for explicit reconciliation/backfill, and
+ * only the age is unknown here.
+ *
+ * Both queries touch only the (small) pending table — bounded by the failure
+ * count, never by the corpus — so the 5-minute alert cadence adds no
+ * main-loop scan.
+ */
+const STILL_UNMAPPED_SQLITE =
+  "NOT EXISTS (SELECT 1 FROM session_chunk_map m WHERE m.session_id = p.session_id AND m.chunk_idx = p.chunk_idx)";
+
+export function oldestChunkEmbedPending(db: Database.Database): PendingBacklogAge {
+  const row = db
+    .prepare<[], { n: number; oldest: string | null }>(
+      `SELECT COUNT(*) AS n, MIN(p.created_at) AS oldest
+       FROM chunk_embed_pending p WHERE ${STILL_UNMAPPED_SQLITE}`,
+    )
+    .get();
+  return { pending: row?.n ?? 0, oldestAt: normalizeDbTimestamp(row?.oldest ?? null) };
+}
+
+/** Postgres counterpart: async, so the aggregate never blocks the loop. */
+export async function oldestChunkEmbedPendingOnPg(pool: Pool): Promise<PendingBacklogAge> {
+  const res = await pool.query<{ n: string; oldest: string | Date | null }>(
+    `SELECT COUNT(*) AS n, MIN(p.created_at) AS oldest
+     FROM chunk_embed_pending p
+     WHERE NOT EXISTS (SELECT 1 FROM session_chunk_map m
+                       WHERE m.session_id = p.session_id AND m.chunk_idx = p.chunk_idx)`,
+  );
+  const row = res.rows[0];
+  return { pending: Number(row?.n ?? 0), oldestAt: normalizeDbTimestamp(row?.oldest ?? null) };
 }
 
 export async function stuckChunksOnPg(pool: Pool): Promise<StuckChunk[]> {

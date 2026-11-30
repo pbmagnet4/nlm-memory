@@ -1,0 +1,150 @@
+/**
+ * T1769 — pending-table backlog age sampling: durable first-enqueue times
+ * for the embedding-backlog alert. Facts and chunks, SQLite.
+ *
+ * Seeds a disposable temp-dir corpus, pins created_at values with UPDATEs
+ * (writers stamp real time), and checks the sampler contract: idle shape,
+ * oldest-wins, first-enqueue preservation across retries, SQLite datetime
+ * normalization, legacy-NULL chunks as unknown, and mapped-chunk exclusion.
+ * No live data, no network, no notifications.
+ */
+
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { SqliteStorage } from "../../../../src/core/storage/sqlite-storage.js";
+import {
+  normalizeDbTimestamp,
+  oldestFactEmbedPending,
+} from "../../../../src/core/facts/embed-missing.js";
+import { oldestChunkEmbedPending } from "../../../../src/core/embedding/chunk-retry.js";
+import { DEFAULT_TEAM_ID } from "../../../../src/core/tenancy/default-team.js";
+import { makeSession } from "../../../fixtures/sessions.js";
+
+const MIGRATIONS = resolve(__dirname, "../../../../migrations");
+
+function vector(): Float32Array {
+  const v = new Float32Array(768);
+  v[1] = 1;
+  return v;
+}
+
+describe("normalizeDbTimestamp", () => {
+  it("normalizes SQLite datetime('now') to strict ISO UTC", () => {
+    expect(normalizeDbTimestamp("2026-11-29 11:00:00")).toBe("2026-11-29T11:00:00Z");
+  });
+  it("passes strict ISO through and maps Date objects", () => {
+    expect(normalizeDbTimestamp("2026-11-29T11:00:00Z")).toBe("2026-11-29T11:00:00Z");
+    expect(normalizeDbTimestamp(new Date("2026-11-29T11:00:00Z"))).toBe("2026-11-29T11:00:00.000Z");
+  });
+  it("returns null for missing or unparseable input", () => {
+    expect(normalizeDbTimestamp(null)).toBeNull();
+    expect(normalizeDbTimestamp(undefined)).toBeNull();
+    expect(normalizeDbTimestamp("not-a-date")).toBeNull();
+  });
+});
+
+describe("oldestFactEmbedPending", () => {
+  let dir: string;
+  let storage: SqliteStorage;
+
+  beforeEach(async () => {
+    dir = mkdtempSync(join(tmpdir(), "nlm-pending-age-"));
+    storage = SqliteStorage.create({ dbPath: join(dir, "t.sqlite"), migrationsDir: MIGRATIONS });
+    await storage.init();
+    storage.sessions.insertSessionForTest(makeSession({ id: "cc_test_1" }));
+    const db = storage.rawDb();
+    for (const id of ["f0", "f1"]) {
+      db.prepare(
+        `INSERT INTO facts (id, kind, subject, predicate, value, source_session_id, confidence)
+         VALUES (?, 'decision', ?, 'uses', 'v', 'cc_test_1', 0.9)`,
+      ).run(id, `subj-${id}`);
+    }
+  });
+
+  afterEach(async () => {
+    await storage.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  it("is idle on an empty pending table", () => {
+    expect(oldestFactEmbedPending(storage.rawDb())).toEqual({ pending: 0, oldestAt: null });
+  });
+
+  it("returns the oldest first-enqueue time and preserves it across retries", () => {
+    storage.facts.markEmbedPending("f0", "boom");
+    storage.facts.markEmbedPending("f1", "boom");
+    const db = storage.rawDb();
+    db.prepare("UPDATE fact_embed_pending SET created_at = '2026-11-29T11:30:00Z' WHERE fact_id = 'f0'").run();
+    db.prepare("UPDATE fact_embed_pending SET created_at = '2026-11-29T11:00:00Z' WHERE fact_id = 'f1'").run();
+
+    // A retry must never rejuvenate the row: re-mark f1 and the oldest stays put.
+    storage.facts.markEmbedPending("f1", "boom again");
+    expect(oldestFactEmbedPending(db)).toEqual({ pending: 2, oldestAt: "2026-11-29T11:00:00Z" });
+  });
+
+  it("normalizes writer-stamped SQLite datetimes to strict ISO", () => {
+    storage.facts.markEmbedPending("f0", "boom");
+    const got = oldestFactEmbedPending(storage.rawDb());
+    expect(got.pending).toBe(1);
+    expect(got.oldestAt).toMatch(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$/);
+  });
+
+  it("excludes facts whose vector has since been written", async () => {
+    storage.facts.markEmbedPending("f0", "boom");
+    storage.facts.markEmbedPending("f1", "boom");
+    const db = storage.rawDb();
+    db.prepare("UPDATE fact_embed_pending SET created_at = '2026-11-29T11:00:00Z' WHERE fact_id = 'f0'").run();
+    db.prepare("UPDATE fact_embed_pending SET created_at = '2026-11-29T12:00:00Z' WHERE fact_id = 'f1'").run();
+    await storage.facts.upsertEmbedding(DEFAULT_TEAM_ID, "f0", vector());
+    expect(oldestFactEmbedPending(db)).toEqual({ pending: 1, oldestAt: "2026-11-29T12:00:00Z" });
+  });
+});
+
+describe("oldestChunkEmbedPending", () => {
+  let dir: string;
+  let storage: SqliteStorage;
+
+  beforeEach(async () => {
+    dir = mkdtempSync(join(tmpdir(), "nlm-chunk-age-"));
+    storage = SqliteStorage.create({ dbPath: join(dir, "t.sqlite"), migrationsDir: MIGRATIONS });
+    await storage.init();
+    storage.sessions.insertSessionForTest(makeSession({ id: "cc_test_1" }));
+  });
+
+  afterEach(async () => {
+    await storage.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  it("is idle on an empty pending table", () => {
+    expect(oldestChunkEmbedPending(storage.rawDb())).toEqual({ pending: 0, oldestAt: null });
+  });
+
+  it("returns the oldest first-enqueue time and preserves it across retries", () => {
+    const sessions = storage.sessions;
+    sessions.markChunkEmbedPending("cc_test_1", 0, "boom", new Date("2026-11-29T11:30:00Z"));
+    sessions.markChunkEmbedPending("cc_test_1", 1, "boom", new Date("2026-11-29T11:00:00Z"));
+    // Retry of chunk 1 with a later clock must not rejuvenate the row.
+    sessions.markChunkEmbedPending("cc_test_1", 1, "boom again", new Date("2026-11-29T12:00:00Z"));
+    expect(oldestChunkEmbedPending(storage.rawDb())).toEqual({
+      pending: 2,
+      oldestAt: "2026-11-29T11:00:00.000Z",
+    });
+  });
+
+  it("reads legacy NULL rows as unknown, never as idle or new", () => {
+    storage.sessions.markChunkEmbedPending("cc_test_1", 0, "boom");
+    storage.rawDb().prepare("UPDATE chunk_embed_pending SET created_at = NULL").run();
+    expect(oldestChunkEmbedPending(storage.rawDb())).toEqual({ pending: 1, oldestAt: null });
+  });
+
+  it("excludes chunks that have since been mapped to a vector", () => {
+    const db = storage.rawDb();
+    storage.sessions.markChunkEmbedPending("cc_test_1", 0, "boom", new Date("2026-11-29T11:00:00Z"));
+    storage.sessions.markChunkEmbedPending("cc_test_1", 1, "boom", new Date("2026-11-29T12:00:00Z"));
+    db.prepare("INSERT INTO session_chunk_map (chunk_id, session_id, chunk_idx) VALUES (7, 'cc_test_1', 0)").run();
+    expect(oldestChunkEmbedPending(db)).toEqual({ pending: 1, oldestAt: "2026-11-29T12:00:00.000Z" });
+  });
+});

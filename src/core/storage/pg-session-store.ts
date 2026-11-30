@@ -794,9 +794,12 @@ export class PgSessionStore implements SessionStore {
 
   /** See SqliteSessionStore.markChunkEmbedPending: 1 min backoff doubling to a 6 h cap. */
   async markChunkEmbedPending(sessionId: string, chunkIdx: number, error: string, now: Date = new Date()): Promise<void> {
+    // created_at is first-enqueue time: passed on insert, preserved by the
+    // conflict clause (a retry never rejuvenates the row). Pre-migration
+    // rows keep NULL and read as unknown (T1769).
     await this.pool.query(
-      `INSERT INTO chunk_embed_pending (session_id, chunk_idx, attempts, last_error, next_attempt_at)
-       SELECT $1, $2, 1, $3, $4::timestamptz + interval '1 minute' WHERE EXISTS (SELECT 1 FROM sessions WHERE id = $1)
+      `INSERT INTO chunk_embed_pending (session_id, chunk_idx, attempts, last_error, next_attempt_at, created_at)
+       SELECT $1, $2, 1, $3, $4::timestamptz + interval '1 minute', $4::timestamptz WHERE EXISTS (SELECT 1 FROM sessions WHERE id = $1)
        ON CONFLICT (session_id, chunk_idx) DO UPDATE SET
          attempts = chunk_embed_pending.attempts + 1,
          last_error = EXCLUDED.last_error,

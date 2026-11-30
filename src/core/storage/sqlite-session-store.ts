@@ -675,13 +675,16 @@ export class SqliteSessionStore implements SessionStore {
     const delayMs = Math.min(60_000 * 2 ** (attempts - 1), 6 * 3_600_000);
     this.db
       .prepare(
-        `INSERT INTO chunk_embed_pending (session_id, chunk_idx, attempts, last_error, next_attempt_at)
-         SELECT ?, ?, ?, ?, ? WHERE EXISTS (SELECT 1 FROM sessions WHERE id = ?)
+        `INSERT INTO chunk_embed_pending (session_id, chunk_idx, attempts, last_error, next_attempt_at, created_at)
+         SELECT ?, ?, ?, ?, ?, ? WHERE EXISTS (SELECT 1 FROM sessions WHERE id = ?)
          ON CONFLICT(session_id, chunk_idx) DO UPDATE SET
            attempts = excluded.attempts, last_error = excluded.last_error,
            next_attempt_at = excluded.next_attempt_at`,
       )
-      .run(sessionId, chunkIdx, attempts, error.slice(0, 300), new Date(now.getTime() + delayMs).toISOString(), sessionId);
+      // created_at is first-enqueue time: passed on insert, preserved by the
+      // conflict clause (a retry never rejuvenates the row). Pre-migration
+      // rows keep NULL and read as unknown (T1769).
+      .run(sessionId, chunkIdx, attempts, error.slice(0, 300), new Date(now.getTime() + delayMs).toISOString(), now.toISOString(), sessionId);
   }
 
   /** Pending chunks whose backoff elapsed, under the attempt cap, still unmapped. Oldest first. */
