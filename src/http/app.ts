@@ -30,6 +30,7 @@ import pkg from "../../package.json" with { type: "json" };
 import { WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js";
 import { createMcpServer } from "../mcp/server.js";
 import {
+  makeOwnerOnlyBackupScratchDir,
   onlineBackupSnapshot,
   snapshotScratchPath,
   stageRestore,
@@ -1454,13 +1455,16 @@ function registerDataManagementRoutes(app: Hono<AppEnv>, deps: HttpDeps): void {
         error: "daemon backup is SQLite-only; for PostgreSQL use pg_dump or your managed-PG snapshot facility",
       }, 501);
     }
-    // Per-request scratch (snapshotScratchPath carries a random suffix, so
-    // concurrent downloads never share a file). The online backup API
-    // copies page-by-page while yielding to the event loop, so unlike the
-    // previous synchronous VACUUM INTO the heartbeat stays responsive even
-    // on multi-GB stores — and the file is streamed with a bounded
-    // highWaterMark instead of being buffered whole into memory.
-    const scratch = snapshotScratchPath(deps.dbPath);
+    // Per-request scratch: a unique owner-only (0700) directory holding the
+    // backup file. The directory — not a post-hoc chmod — is what closes
+    // the pre-chmod umask window, since nobody but the owner can traverse
+    // it at any point. The online backup API copies page-by-page while
+    // yielding to the event loop, so unlike the previous synchronous
+    // VACUUM INTO the heartbeat stays responsive even on multi-GB stores —
+    // and the file is streamed with a bounded highWaterMark instead of
+    // being buffered whole into memory.
+    const scratchDir = makeOwnerOnlyBackupScratchDir(deps.dbPath);
+    const scratch = join(scratchDir, "backup.sqlite");
     let size: number;
     try {
       size = await onlineBackupSnapshot(
@@ -1468,21 +1472,24 @@ function registerDataManagementRoutes(app: Hono<AppEnv>, deps: HttpDeps): void {
         scratch,
       );
     } catch (e) {
-      rmSync(scratch, { force: true });
+      rmSync(scratchDir, { recursive: true, force: true });
       return c.json({ error: e instanceof Error ? e.message : String(e) }, 500);
     }
-    // Remove the scratch only after the body has fully drained, the client
-    // cancelled, or the stream errored — never before, so a slow reader
-    // still gets a complete, live-consistent download.
+    // Remove the whole scratch directory only after the body has fully
+    // drained, the client cancelled, or the stream errored — never before,
+    // so a slow reader still gets a complete, live-consistent download.
     const fileStream = createReadStream(scratch);
     let cleaned = false;
     const cleanupScratch = () => {
       if (cleaned) return;
       cleaned = true;
-      rmSync(scratch, { force: true });
+      rmSync(scratchDir, { recursive: true, force: true });
     };
     fileStream.once("close", cleanupScratch);
     fileStream.once("error", cleanupScratch);
+    // Belt-and-braces: if the socket dies, tear the file stream down even
+    // if the framework hasn't propagated cancellation to the body yet.
+    c.req.raw.signal.addEventListener("abort", () => fileStream.destroy(), { once: true });
     const stamp = new Date().toISOString().slice(0, 10);
     c.header("Content-Type", "application/x-sqlite3");
     c.header("Content-Disposition", `attachment; filename="nlm-memory-backup-${stamp}.sqlite"`);

@@ -3,7 +3,7 @@
  * a real SqliteSessionStore + RecallService. No network, no port binding.
  */
 
-import { mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -26,7 +26,7 @@ import { makeSession } from "../fixtures/sessions.js";
 import { FixedEmbedder, StubClassifier, StubEmbedder } from "../fixtures/llm-stubs.js";
 import { DEFAULT_TEAM_ID } from "../../src/core/tenancy/default-team.js";
 import { hashTeamToken } from "../../src/core/tenancy/team-auth.js";
-import { snapshotScratchPath } from "../../src/core/storage/db-restore.js";
+import { makeOwnerOnlyBackupScratchDir } from "../../src/core/storage/db-restore.js";
 
 const MIGRATIONS_DIR = resolve(__dirname, "../../migrations");
 
@@ -685,9 +685,43 @@ describe("HTTP adapter — data management", () => {
     expect(listScratchFiles(tmp)).toEqual([]);
   });
 
-  it("snapshotScratchPath is collision-proof across rapid per-request calls", () => {
-    const paths = new Set(Array.from({ length: 25 }, () => snapshotScratchPath(dbPath)));
-    expect(paths.size).toBe(25);
+  it("makeOwnerOnlyBackupScratchDir is unique per call and owner-only", () => {
+    const a = makeOwnerOnlyBackupScratchDir(dbPath);
+    const b = makeOwnerOnlyBackupScratchDir(dbPath);
+    try {
+      expect(a).not.toBe(b);
+      expect(statSync(a).mode & 0o777).toBe(0o700);
+      expect(statSync(b).mode & 0o777).toBe(0o700);
+    } finally {
+      rmSync(a, { recursive: true, force: true });
+      rmSync(b, { recursive: true, force: true });
+    }
+  });
+
+  it("network disconnect aborts the download and removes the scratch dir", async () => {
+    // Bloat the store so the download cannot finish before we kill it:
+    // with the body held unread, backpressure stalls the server mid-stream
+    // and the scratch dir stays observable while the download is in flight.
+    store.insertSessionForTest(makeSession({ id: "sess_big", summary: "y".repeat(10 * 1024 * 1024) }));
+    const { serve } = await import("@hono/node-server");
+    const server = serve({ fetch: app.fetch, port: 0, hostname: "127.0.0.1" });
+    await new Promise<void>((resolve) => server.once("listening", resolve));
+    try {
+      const address = server.address();
+      const port = typeof address === "object" && address !== null ? address.port : 0;
+      const ctl = new AbortController();
+      const res = await fetch(`http://127.0.0.1:${port}/api/data/backup`, { signal: ctl.signal });
+      expect(res.status).toBe(200);
+      expect(listScratchFiles(tmp).length).toBe(1);
+      // A real socket teardown (not app.request cancellation) must tear the
+      // file stream down and remove the scratch dir.
+      ctl.abort();
+      await res.body?.cancel().catch(() => undefined);
+      await waitForScratchCleanup(tmp);
+      expect(listScratchFiles(tmp)).toEqual([]);
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
   });
 
   it("POST /api/data/restore stages a valid backup and reports restartRequired", async () => {

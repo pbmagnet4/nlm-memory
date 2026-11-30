@@ -13,8 +13,7 @@
  */
 
 import Database from "better-sqlite3";
-import { randomBytes } from "node:crypto";
-import { chmodSync, existsSync, renameSync, rmSync, statSync } from "node:fs";
+import { chmodSync, existsSync, mkdtempSync, renameSync, rmSync, statSync } from "node:fs";
 import { dirname, join } from "node:path";
 
 export const PENDING_SUFFIX = ".restore-pending";
@@ -144,11 +143,23 @@ export async function onlineBackupSnapshot(db: Database.Database, destPath: stri
   return statSync(destPath).size;
 }
 
-/**
- * Scratch path for a backup snapshot, alongside the DB so rename stays
- * atomic. Includes a random suffix so concurrent per-request snapshots
- * never share a path (pid + timestamp alone collide within one process).
- */
+/** Scratch path for a backup snapshot, alongside the DB so rename stays atomic. */
 export function snapshotScratchPath(dbPath: string): string {
-  return join(dirname(dbPath), `.backup-${process.pid}-${Date.now()}-${randomBytes(4).toString("hex")}.sqlite`);
+  return join(dirname(dbPath), `.backup-${process.pid}-${Date.now()}.sqlite`);
+}
+
+/**
+ * Create a unique, owner-only scratch directory for a single HTTP backup
+ * download, alongside the DB. `mkdtemp` yields a unique name (so concurrent
+ * downloads never share it) and creates it mode 0700; the explicit chmod
+ * pins that down regardless of platform defaults. The backup file lives
+ * *inside* this directory, so even though SQLite creates it with
+ * process-umask permissions before our chmod runs, nobody but the owner
+ * can traverse the directory at any point — the pre-chmod exposure window
+ * is closed. Callers remove the whole directory when done.
+ */
+export function makeOwnerOnlyBackupScratchDir(dbPath: string): string {
+  const dir = mkdtempSync(join(dirname(dbPath), `.backup-${process.pid}-`));
+  chmodSync(dir, 0o700);
+  return dir;
 }
