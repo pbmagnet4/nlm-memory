@@ -167,10 +167,11 @@ describe("sampleActiveFactsOffLoop", () => {
   it("bounds a wedged worker and stays usable afterwards", async () => {
     expect(DEDUP_SAMPLE_WORKER_TIMEOUT_MS).toBe(30_000);
     // Deterministic deadline coverage through the shared one-shot runner:
-    // the fixture never replies, so the timeout — not a racing native
-    // boot or SQLite close — is the only settlement. (The previous 1 ms
-    // boot-kill stress was load-flaky for exactly that reason and took
-    // down the gate's forks worker with an unhandled exit.)
+    // the fixture never replies, so the timeout is the only settlement —
+    // no native boot or SQLite close in the path. (The previous 1 ms
+    // boot-kill stress was load-sensitive and coincided with the gate's
+    // forks-worker teardown failure, so it is not kept as the regression
+    // shape.)
     await expect(
       runOneShotWorker<never, never>(import.meta.url, {
         entryFile: "./never-replies-worker.js",
@@ -182,7 +183,7 @@ describe("sampleActiveFactsOffLoop", () => {
         },
       }),
     ).rejects.toThrow(/deadline fixture worker timed out after 300ms/);
-    // Terminated cleanly: a normal read right after still resolves.
+    // A subsequent real read resolves.
     const storage = SqliteStorage.create({ dbPath: join(tmp, "c.sqlite"), migrationsDir: MIGRATIONS_DIR });
     await storage.init();
     try {

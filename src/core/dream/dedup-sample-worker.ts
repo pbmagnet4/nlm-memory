@@ -16,7 +16,7 @@ import Database from "better-sqlite3";
 import { sampleActiveFactsSqlite } from "./dedup-pass.js";
 
 let db: Database.Database | null = null;
-let reply: { facts: unknown } | { error: string };
+let reply: { facts: ReturnType<typeof sampleActiveFactsSqlite> } | { error: string };
 try {
   const opened = new Database(workerData.dbPath, { readonly: true, fileMustExist: true });
   db = opened;
@@ -33,7 +33,7 @@ try {
     // Close is best-effort: the reply below already carries the outcome.
   }
 }
-// Reply only after the close: the parent terminates on reply, and a
-// terminate racing an in-progress close is what took down the gate's
-// forks worker. A wedged close still resolves via the caller's deadline.
+// Reply only after the close: the parent terminates upon reply, so a
+// close still in progress at reply time races that terminate. A stuck
+// close is bounded by the caller's deadline, which settles the run.
 parentPort!.postMessage(reply);
