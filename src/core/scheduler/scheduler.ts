@@ -479,9 +479,9 @@ export class ScanScheduler {
       if (classifierDown) break;
       let results;
       try {
-        results = _pgPool
-          ? await scanOncePg(adapter, this.opts.idleMinutes, _pgPool, Date.now(), this.opts.logger, this.scanPacing)
-          : await scanOnce(adapter, this.opts.idleMinutes, sqliteDb!, Date.now(), this.opts.logger, this.scanPacing);
+        results = await this.timed(`scan:${adapter.name}`, () => _pgPool
+          ? scanOncePg(adapter, this.opts.idleMinutes, _pgPool, Date.now(), this.opts.logger, this.scanPacing)
+          : scanOnce(adapter, this.opts.idleMinutes, sqliteDb!, Date.now(), this.opts.logger, this.scanPacing));
       } catch (e) {
         this.opts.logger(
           `[scheduler] scanOnce error for ${adapter.name}: ${e instanceof Error ? e.message : String(e)}`,
