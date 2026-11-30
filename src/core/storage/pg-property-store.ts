@@ -1,4 +1,4 @@
-import { repositoryProperty } from "@core/properties/repository.js";
+import { repositoryPropertyAsync } from "@core/properties/repository.js";
 import { validateSourceAnchor } from "@core/facts/source-anchor.js";
 import { Pool, type PoolClient } from "pg";
 import type { Fact } from "@shared/types.js";
@@ -70,7 +70,7 @@ export class PgPropertyStore implements PropertyStore {
     const session = owned.rows[0]; if (!session) throw new Error("Source session not found");
     await this.db.query(`DELETE FROM session_properties WHERE session_id = $1 AND source IN ('entity', 'repository') AND ${tc.sql}`, [record.id, tc.param]);
     if (!propertyAssociationsEnabled()) return;
-    const origin = repositoryProperty(record.projectDir, await this.list(tenantId));
+    const origin = await repositoryPropertyAsync(record.projectDir, await this.list(tenantId));
     if (origin) await this.db.query("INSERT INTO session_properties (tenant_id, session_id, property_slug, source, evidence) VALUES ($1, $2, $3, 'repository', $4) ON CONFLICT DO NOTHING", [tenantId, record.id, origin, record.projectDir!]);
     for (const p of sessionPropertyReferences(sessionPropertyInferenceEnabled() ? record.entities : [], await this.list(tenantId), session.body)) {
       await this.db.query("INSERT INTO session_properties (tenant_id, session_id, property_slug, source, evidence) VALUES ($1, $2, $3, 'entity', $4) ON CONFLICT DO NOTHING", [tenantId, record.id, p.slug, p.evidence]);

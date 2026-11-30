@@ -1,5 +1,6 @@
-import { repositoryProperty } from "@core/properties/repository.js";
+import { repositoryPropertyAsync, type RepositoryLookupDeps } from "@core/properties/repository.js";
 import { validateSourceAnchor } from "@core/facts/source-anchor.js";
+import { isAbsolute } from "node:path";
 import type Database from "better-sqlite3";
 import type { Fact } from "@shared/types.js";
 import type { PropertyBackfillRow, PropertyStore } from "@ports/property-store.js";
@@ -15,6 +16,16 @@ function toFact(r: StoredFact): Fact {
   return { id: r.id, kind: r.kind, subject: r.subject, predicate: r.predicate, value: r.value, sourceSessionId: r.source_session_id,
     sourceQuote: r.source_quote, createdAt: r.created_at, supersededBy: r.superseded_by, confidence: r.confidence,
     property: propertyFromRow(r), sourceAnchor: anchorFromRow(r, r.source_quote) };
+}
+/** Pre-resolved repository origin plus the ordered catalog snapshot it was
+ *  matched against. Resolved outside the write transaction; the write half
+ *  re-checks the snapshot inside it. */
+export interface ResolvedRepositoryOrigin {
+  readonly origin: string | null;
+  /** Ordered snapshot for the in-transaction race check, or null when no
+   *  check applies (associations disabled or no project directory): the
+   *  disabled path must still clear stale associations, never throw. */
+  readonly catalog: readonly MemoryProperty[] | null;
 }
 export class SqlitePropertyStore implements PropertyStore {
   constructor(private readonly db: Database.Database) {}
@@ -54,16 +65,64 @@ export class SqlitePropertyStore implements PropertyStore {
     const restored = facts.map((f) => ({ ...f, sourceAnchor: validateSourceAnchor(f.sourceAnchor, session.body_version), property: f.property ?? prior.get(assertionKey(f, session.body_version)) }));
     return attributeFacts(restored, this.listSync(tenantId), overrides, propertyAssociationsEnabled() && propertyInferenceEnabled(), session.body_version, session.body);
   }
-  attributeSession(tenantId: string, record: { id: string; entities: readonly string[]; projectDir?: string }): void {
+  /**
+   * Async repository-origin resolution, run BEFORE the caller's write
+   * transaction: the git spawn and path resolution never execute inside it.
+   * Returns the origin alongside the ordered catalog snapshot it was
+   * matched against, so the write half can reject a stale match.
+   */
+  async resolveRepositoryOrigin(
+    tenantId: string,
+    projectDir: string | undefined,
+    deps?: RepositoryLookupDeps,
+  ): Promise<ResolvedRepositoryOrigin> {
+    if (!propertyAssociationsEnabled() || !projectDir || !isAbsolute(projectDir)) return { origin: null, catalog: null };
+    const catalog = this.listSync(tenantId);
+    const origin = await repositoryPropertyAsync(projectDir, catalog, deps);
+    return { origin, catalog };
+  }
+  /**
+   * Synchronous write half: runs inside the caller's transaction. The full
+   * ordered registration is re-read in this transaction and compared to
+   * the pre-resolution snapshot — any drift throws, rolling back the
+   * DELETE and the session/fact writes instead of committing stale
+   * auto-association. The entity path is unaffected.
+   */
+  attributeSession(
+    tenantId: string,
+    record: { id: string; entities: readonly string[]; projectDir?: string },
+    resolved: ResolvedRepositoryOrigin,
+  ): void {
     const tc = tenantClause(tenantId);
     const session = this.db.prepare<[string, string], { body: string | null }>(`SELECT body FROM sessions WHERE id = ? AND ${tc.sql}`).get(record.id, tc.param);
     if (!session) throw new Error("Source session not found");
+    if (resolved.catalog !== null) this.assertCatalogUnchanged(tenantId, resolved.catalog);
     this.db.prepare(`DELETE FROM session_properties WHERE session_id = ? AND source IN ('entity', 'repository') AND ${tc.sql}`).run(record.id, tc.param);
     if (!propertyAssociationsEnabled()) return;
-    const origin = repositoryProperty(record.projectDir, this.listSync(tenantId));
-    if (origin) this.db.prepare("INSERT INTO session_properties (tenant_id, session_id, property_slug, source, evidence) VALUES (?, ?, ?, 'repository', ?)").run(tenantId, record.id, origin, record.projectDir!);
+    if (resolved.origin) {
+      this.db.prepare("INSERT INTO session_properties (tenant_id, session_id, property_slug, source, evidence) VALUES (?, ?, ?, 'repository', ?)").run(tenantId, record.id, resolved.origin, record.projectDir!);
+    }
     for (const p of sessionPropertyReferences(sessionPropertyInferenceEnabled() ? record.entities : [], this.listSync(tenantId), session.body)) {
       this.db.prepare("INSERT INTO session_properties (tenant_id, session_id, property_slug, source, evidence) VALUES (?, ?, ?, 'entity', ?)").run(tenantId, record.id, p.slug, p.evidence);
+    }
+  }
+  /**
+   * Throws unless the live registrations still equal the snapshot: same
+   * ordered slugs with the same repositories. Any drift — removed or
+   * rewritten property, newly competing registration, or a match that has
+   * become resolvable since — rejects before anything is written, so the
+   * caller's transaction rolls back instead of committing a stale
+   * auto-association.
+   */
+  private assertCatalogUnchanged(tenantId: string, snapshot: readonly MemoryProperty[]): void {
+    const tc = tenantClause(tenantId);
+    const live = this.db.prepare<[string], { slug: string; label: string; aliases: string; repositories: string }>(
+      `SELECT slug, label, aliases, repositories FROM memory_properties WHERE ${tc.sql} ORDER BY slug`,
+    ).all(tc.param).map((r) => ({ slug: r.slug, label: r.label, aliases: JSON.parse(r.aliases) as string[], repositories: JSON.parse(r.repositories) as string[] }));
+    const snapshotted = [...snapshot].sort((a, b) => (a.slug < b.slug ? -1 : a.slug > b.slug ? 1 : 0))
+      .map((p) => ({ slug: p.slug, label: p.label, aliases: p.aliases, repositories: p.repositories }));
+    if (JSON.stringify(live) !== JSON.stringify(snapshotted)) {
+      throw new Error("Property catalog changed during ingest; retrying");
     }
   }
   async associateSession(tenantId: string, sessionId: string, slugs: readonly string[]): Promise<void> {

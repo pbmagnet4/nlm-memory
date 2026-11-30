@@ -1,4 +1,6 @@
-import { SqlitePropertyStore } from "./sqlite-property-store.js";
+import { SqlitePropertyStore, type ResolvedRepositoryOrigin } from "./sqlite-property-store.js";
+import { propertyAssociationsEnabled } from "@core/properties/model.js";
+import { isAbsolute } from "node:path";
 /**
  * SqliteSessionStore — the canonical SessionStore implementation backed by
  * better-sqlite3 with the sqlite-vec extension loaded for KNN search.
@@ -245,6 +247,7 @@ export class SqliteSessionStore implements SessionStore {
   // traffic to one daemon instance.
   private overlayCache = new Map<string, { overlay: ActionOverlay; at: number }>();
   private factJudge: FactJudge | null = null;
+  private insertChains = new Map<string, Promise<void>>();
 
   /**
    * @internal. Construct via SqliteStorage.create(...) instead. Direct
@@ -374,7 +377,12 @@ export class SqliteSessionStore implements SessionStore {
   ): Promise<void> {
     record = { ...record, body: record.body === null ? null : persistedText(record.body) };
     const db = this.db;
-    const txn = db.transaction(() => {
+    // The transaction body takes the pre-resolved origin as a parameter so
+    // the disabled/no-directory lane commits synchronously with zero
+    // awaits before it — exactly the old ordering. The enabled lane
+    // serializes preflight+commit per session below.
+    const runTxn = (propertyOrigin: ResolvedRepositoryOrigin) => db.transaction(() => {
+
       db.prepare(`
         INSERT INTO sessions (
           id, runtime, runtime_session_id, started_at, ended_at, duration_min,
@@ -538,7 +546,7 @@ export class SqliteSessionStore implements SessionStore {
       // earlier ingest of this session superseded a fact from another
       // session, deleting our prior fact unlinks the chain; the loop below
       // re-establishes it with the freshly-inserted row.
-      new SqlitePropertyStore(this.db).attributeSession(tenantId, record);
+      new SqlitePropertyStore(this.db).attributeSession(tenantId, record, propertyOrigin);
       if (factSink !== null) {
         // Delegate to the canonical sync ingest so this LIVE path (scheduler ->
         // insertSession) shares the replace + deterministic-collapse +
@@ -548,8 +556,27 @@ export class SqliteSessionStore implements SessionStore {
         // cycles). Runs inside this session txn.
         factSink.factStore.ingestSessionFactsInTxn(tenantId, record.id, factSink.facts, record.scope);
       }
-    });
-    txn();
+    })();
+    const needsAsync = propertyAssociationsEnabled() && !!record.projectDir && isAbsolute(record.projectDir);
+    const key = JSON.stringify([tenantId, record.id]);
+    const pending = this.insertChains.get(key);
+    if (!needsAsync && !pending) {
+      runTxn({ origin: null, catalog: null });
+    } else {
+      const prev = pending ?? Promise.resolve();
+      let release!: () => void;
+      const turn = new Promise<void>((resolve) => { release = resolve; });
+      this.insertChains.set(key, turn);
+      try {
+        await prev;
+        runTxn(needsAsync
+          ? await new SqlitePropertyStore(this.db).resolveRepositoryOrigin(tenantId, record.projectDir)
+          : { origin: null, catalog: null });
+      } finally {
+        if (this.insertChains.get(key) === turn) this.insertChains.delete(key);
+        release();
+      }
+    }
 
     // Embedding is best-effort and lives outside the txn so a slow Ollama
     // doesn't block the row commit. Body is chunked into ≤MAX_CHUNK_CHARS
