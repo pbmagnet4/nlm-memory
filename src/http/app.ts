@@ -2250,7 +2250,7 @@ function registerSignalRoutes(app: Hono<AppEnv>, deps: HttpDeps): void {
     ) {
       const exemplarStore = deps.exemplarStore;
       try {
-        const exemplar = extractExemplar(signal, { installScope: deps.installScope });
+        const exemplar = await extractExemplar(signal, { installScope: deps.installScope });
         if (exemplar) {
           const { id, skipped } = await exemplarStore.insert(tenantId, exemplar);
           if (!skipped && deps.codeEmbedder) {

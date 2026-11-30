@@ -41,12 +41,12 @@ export function composeTaskContext(summary: string, decisions: ReadonlyArray<str
   return text.slice(0, TASK_CONTEXT_CAP);
 }
 
-export function captureExemplarsFromSession(ctx: SessionExemplarContext): CodeExemplarInput[] {
+export async function captureExemplarsFromSession(ctx: SessionExemplarContext): Promise<CodeExemplarInput[]> {
   if (!ctx.projectDir) return [];
   const taskContext = composeTaskContext(ctx.summary, ctx.decisions);
   const out: CodeExemplarInput[] = [];
   for (const sha of detectCommitShas(ctx.text)) {
-    const exemplar = extractFromGitSha({
+    const exemplar = await extractFromGitSha({
       repo: basename(ctx.projectDir),
       repoPath: ctx.projectDir,
       sha,
@@ -76,7 +76,7 @@ export async function drainSessionExemplars(
   if (process.env["NLM_CODE_EXEMPLARS_ENABLED"] !== "1") return 0;
   let count = 0;
   try {
-    for (const input of captureExemplarsFromSession(ctx)) {
+    for (const input of await captureExemplarsFromSession(ctx)) {
       const { id, skipped } = await deps.exemplarStore.insert(tenantId, input);
       if (skipped) continue;
       count += 1;
