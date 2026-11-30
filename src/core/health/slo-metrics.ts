@@ -37,6 +37,7 @@ import {
   readFileSync,
   readSync,
   closeSync,
+  fstatSync,
   renameSync,
   statSync,
   writeFileSync,
@@ -366,9 +367,21 @@ export function computeIngestSample(report: IngestLagReport, nowMs: number): Slo
 // ── persistence (epoch in memory, ISO in the file) ───────────────────
 
 interface PersistedEvent { ts: string; outcome?: string; latencyMs?: number; ms?: number }
+/** Byte offset into hook-log.jsonl plus the file identity it belongs to
+ *  (T1769). `dev`/`ino` bind the offset to one file: a new inode means the
+ *  log rotated and the offset restarts at zero; `size < offset` on the same
+ *  file means truncation and likewise restarts. Absent in files written
+ *  before T1769; read back as "no cursor" and handled by the legacy
+ *  one-shot dedupe in pollHookLog. */
+export interface HookCursor {
+  readonly dev: number;
+  readonly ino: number;
+  readonly offset: number;
+}
 interface PersistedState {
   schemaVersion: 1;
   savedAt: string;
+  hookCursor?: HookCursor | null;
   recall: PersistedEvent[];
   stalls: PersistedEvent[];
   /** Absent in files written before T1770; read back as empty. Additive, so
@@ -394,10 +407,11 @@ interface PersistedState {
   } | null;
 }
 
-function serialize(state: SloState): string {
+function serialize(state: SloState, hookCursor: HookCursor | null): string {
   const out: PersistedState = {
     schemaVersion: 1,
     savedAt: new Date(state.savedAt).toISOString(),
+    ...(hookCursor ? { hookCursor } : {}),
     recall: state.recall.map((e) => ({
       ts: new Date(e.ts).toISOString(),
       outcome: e.outcome,
@@ -428,7 +442,15 @@ function serialize(state: SloState): string {
   return JSON.stringify(out);
 }
 
-function deserialize(raw: string): SloState | null {
+function isValidHookCursor(v: unknown): v is HookCursor {
+  if (typeof v !== "object" || v === null) return false;
+  const c = v as Partial<HookCursor>;
+  return Number.isInteger(c.dev) && (c.dev as number) >= 0
+    && Number.isInteger(c.ino) && (c.ino as number) >= 0
+    && Number.isInteger(c.offset) && (c.offset as number) >= 0;
+}
+
+function deserialize(raw: string): { state: SloState; hookCursor: HookCursor | null } | null {
   let obj: unknown;
   try {
     obj = JSON.parse(raw);
@@ -491,12 +513,15 @@ function deserialize(raw: string): SloState | null {
     }
   }
   return {
-    savedAt: Number.isFinite(savedAt) ? savedAt : 0,
-    recall,
-    stalls,
-    stageSamples,
-    ingest,
-    relevance,
+    state: {
+      savedAt: Number.isFinite(savedAt) ? savedAt : 0,
+      recall,
+      stalls,
+      stageSamples,
+      ingest,
+      relevance,
+    },
+    hookCursor: isValidHookCursor(p.hookCursor) ? { dev: p.hookCursor.dev, ino: p.hookCursor.ino, offset: p.hookCursor.offset } : null,
   };
 }
 
@@ -610,7 +635,18 @@ export function createSloMetricsStore(deps: SloMetricsDeps = {}): SloMetricsStor
     deps.statePath ?? process.env["NLM_SLO_STATE"] ?? tenantStatePath(DEFAULT_TEAM_ID, "slo-metrics.json");
 
   let state: SloState = { ...EMPTY_STATE };
-  let offset = 0;
+  let hookCursor: HookCursor | null = null;
+  // One-shot exact-tuple normalization armed by load() when the persisted
+  // file carries no valid cursor (pre-T1769 state, which reread the log from
+  // byte zero on every restart and stored each reread). load() collapses the
+  // restored tuples to one per key immediately, so an empty/removed log (or
+  // only a partial trailing line) can never persist a cursor over
+  // still-duplicated state; the first poll that sees complete lines then
+  // replaces restored copies of tuples present in the raw reread with the
+  // true raw lines (canonical raw occurrence counts, so two genuinely
+  // identical raw lines stay two). Cleared after that first poll; a poll
+  // held back on a partial trailing line keeps it armed.
+  let legacyNormalize = false;
   // null until the first poll: query_log.jsonl is tens of MB, and reading it
   // whole on daemon start is a multi-second synchronous stall. Stage samples
   // already persist in the state file, so the tail starts at the current end.
@@ -620,42 +656,70 @@ export function createSloMetricsStore(deps: SloMetricsDeps = {}): SloMetricsStor
     load(): void {
       try {
         const parsed = deserialize(readFileSyncSafe(statePath()));
-        if (parsed) state = pruneSloState(parsed, now());
+        if (parsed) {
+          state = pruneSloState(parsed.state, now());
+          hookCursor = parsed.hookCursor;
+          legacyNormalize = !hookCursor && state.recall.length > 0;
+          // Collapse here as well: an empty/removed log (or only a partial
+          // trailing line) may bind offset 0 or see no complete lines, which
+          // would otherwise persist a cursor over still-duplicated state and
+          // make a restart treat it as reconciled.
+          if (legacyNormalize) state = { ...state, recall: collapseRecallToOnePerKey(state.recall) };
+        }
       } catch {
         // missing/unreadable starts empty — telemetry must never break the daemon
       }
     },
 
     pollHookLog(): number {
-      let size: number;
+      let fd: number;
       try {
-        size = statSync(logPath()).size;
+        fd = openSync(logPath(), "r");
       } catch {
         return 0;
       }
-      if (size < offset) {
-        // truncated or rotated: re-read from the start
-        offset = 0;
-      }
-      if (size === offset) return 0;
-      let chunk: string;
-      const fd = openSync(logPath(), "r");
       try {
-        const buf = Buffer.alloc(size - offset);
-        const read = readSync(fd, buf, 0, buf.length, offset);
-        const text = buf.toString("utf8", 0, read);
+        // fstat on the opened fd binds this read to one file identity: the
+        // cursor only applies when dev/ino still match, otherwise the log
+        // rotated and the read restarts at zero.
+        const st = fstatSync(fd);
+        const size = st.size;
+        let start = 0;
+        if (hookCursor && hookCursor.dev === st.dev && hookCursor.ino === st.ino) {
+          start = hookCursor.offset;
+          // Same file shrank: truncated, re-read from the start.
+          if (size < start) start = 0;
+        }
+        if (size === start) {
+          hookCursor = { dev: st.dev, ino: st.ino, offset: start };
+          // No new bytes: bind the cursor and resolve any legacy one-shot
+          // normalization so later distinct events are never skipped.
+          legacyNormalize = false;
+          return 0;
+        }
+        const buf = Buffer.alloc(size - start);
+        const read = readSync(fd, buf, 0, buf.length, start);
+        // Byte-exact newline scan on the read portion, before decoding: the
+        // offset advances by raw bytes through the last newline, so malformed
+        // UTF-8 can never desync it via re-encoding. 0x0a never appears
+        // inside a multi-byte UTF-8 sequence, so the split is byte-safe.
+        const lastNl = read === 0 ? -1 : buf.lastIndexOf(0x0a, read - 1);
+        const end = lastNl === -1 ? 0 : lastNl + 1;
         // A trailing line without a newline may be mid-append in another
         // process. The byte offset stays on it and the next poll re-reads it
-        // once the writer completes the line — no carry buffer needed, since
-        // offset only advances over newline-terminated bytes (`\n` is never
-        // part of a multi-byte UTF-8 sequence, so the split is byte-safe).
-        const lastNl = text.lastIndexOf("\n");
-        chunk = lastNl === -1 ? "" : text.slice(0, lastNl + 1);
-        offset += Buffer.byteLength(chunk, "utf8");
+        // once the writer completes the line — no carry buffer needed.
+        const chunk = end === 0 ? "" : buf.toString("utf8", 0, end);
+        hookCursor = { dev: st.dev, ino: st.ino, offset: start + end };
+        return consumeLines(chunk);
+      } catch {
+        return 0;
       } finally {
-        closeSync(fd);
+        try {
+          closeSync(fd!);
+        } catch {
+          // ignore close failures: the poll result stands on its own
+        }
       }
-      return consumeLines(chunk);
     },
 
     pollQueryLog(): number {
@@ -681,11 +745,11 @@ export function createSloMetricsStore(deps: SloMetricsDeps = {}): SloMetricsStor
         // the rest is picked up on the next refresh.
         const buf = Buffer.alloc(Math.min(size - queryOffset, QUERY_LOG_MAX_READ_BYTES));
         const read = readSync(fd, buf, 0, buf.length, queryOffset);
-        const text = buf.toString("utf8", 0, read);
-        // Same newline-anchored offset contract as pollHookLog.
-        const lastNl = text.lastIndexOf("\n");
-        chunk = lastNl === -1 ? "" : text.slice(0, lastNl + 1);
-        queryOffset += Buffer.byteLength(chunk, "utf8");
+        // Same byte-exact newline-anchored offset contract as pollHookLog.
+        const lastNl = read === 0 ? -1 : buf.lastIndexOf(0x0a, read - 1);
+        const end = lastNl === -1 ? 0 : lastNl + 1;
+        chunk = end === 0 ? "" : buf.toString("utf8", 0, end);
+        queryOffset += end;
       } finally {
         closeSync(fd);
       }
@@ -717,7 +781,11 @@ export function createSloMetricsStore(deps: SloMetricsDeps = {}): SloMetricsStor
       try {
         mkdirSync(dirname(path), { recursive: true });
         const tmp = join(dirname(path), `.slo-metrics.${process.pid}.tmp`);
-        writeFileSync(tmp, serialize(snapshot), "utf8");
+        // While the one-shot legacy reconciliation is still pending (no
+        // complete lines seen since load), persist no cursor: a restart must
+        // re-arm normalization rather than trust a bound-but-unreconciled
+        // offset.
+        writeFileSync(tmp, serialize(snapshot, legacyNormalize ? null : hookCursor), "utf8");
         renameSync(tmp, path);
       } catch {
         // same contract as appendHookLog: telemetry writes never break callers
@@ -738,19 +806,55 @@ export function createSloMetricsStore(deps: SloMetricsDeps = {}): SloMetricsStor
     },
   };
 
+  function recallEventKey(e: SloRecallEvent): string {
+    return `${e.ts}|${e.outcome}|${e.latencyMs ?? ""}`;
+  }
+
+  function collapseRecallToOnePerKey(recall: readonly SloRecallEvent[]): SloRecallEvent[] {
+    const seen = new Set<string>();
+    const out: SloRecallEvent[] = [];
+    for (const e of recall) {
+      const k = recallEventKey(e);
+      if (seen.has(k)) continue;
+      seen.add(k);
+      out.push(e);
+    }
+    return out;
+  }
+
   function consumeLines(chunk: string): number {
     if (!chunk) return 0;
-    const fresh: SloRecallEvent[] = [];
+    const raw: SloRecallEvent[] = [];
     const horizon = now();
     for (const line of chunk.split("\n")) {
       const ev = parseHookRecord(line);
       if (!ev) continue;
       // Records older than the biggest window can never be counted.
       if (ev.ts < horizon - MAX_WINDOW_MS) continue;
-      fresh.push(ev);
+      raw.push(ev);
     }
-    if (fresh.length > 0) state = { ...state, recall: [...state.recall, ...fresh] };
-    return fresh.length;
+    if (!legacyNormalize) {
+      if (raw.length > 0) state = { ...state, recall: [...state.recall, ...raw] };
+      return raw.length;
+    }
+    // One-shot legacy normalization: tuples present in the raw reread take
+    // the raw occurrence counts (the true lines, so two genuinely identical
+    // raw lines stay two); restored tuples absent from the raw log collapse
+    // to one per key (rotated-out history whose multiplicity is unknowable).
+    // Valid-cursor polls never enter here, so identical tuples arriving
+    // through the normal tail are all preserved. A poll held back on a
+    // partial trailing line returns above, leaving this armed.
+    legacyNormalize = false;
+    const rawKeys = new Set<string>();
+    for (const ev of raw) rawKeys.add(recallEventKey(ev));
+    const kept = new Map<string, SloRecallEvent>();
+    for (const e of state.recall) {
+      const k = recallEventKey(e);
+      if (rawKeys.has(k) || kept.has(k)) continue;
+      kept.set(k, e);
+    }
+    state = { ...state, recall: [...kept.values(), ...raw] };
+    return raw.length;
   }
 
   function consumeStageLines(chunk: string): number {
