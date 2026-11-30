@@ -15,6 +15,10 @@
  * Contract: skip silently (zero network calls) when NLM_ALERT_WEBHOOK is
  * unset. Otherwise POST with a 5s timeout, one retry on failure, and
  * never throw — a webhook outage must never take the daemon down.
+ * The Content-Type header defaults to application/cloudevents+json;
+ * NLM_ALERT_WEBHOOK_CONTENT_TYPE=application/json opts into plain JSON
+ * for receivers (e.g. n8n webhooks) that cannot decode the CloudEvents
+ * type. The envelope body is unchanged either way.
  */
 
 import { randomUUID } from "node:crypto";
@@ -22,6 +26,15 @@ import type { AlertEvent } from "./types.js";
 
 const TIMEOUT_MS = 5_000;
 const SOURCE = "nlm-memory";
+
+const ALERT_WEBHOOK_CONTENT_TYPE_ENV = "NLM_ALERT_WEBHOOK_CONTENT_TYPE";
+const DEFAULT_CONTENT_TYPE = "application/cloudevents+json";
+const PLAIN_JSON_CONTENT_TYPE = "application/json";
+
+function webhookContentType(): string {
+  const raw = (process.env[ALERT_WEBHOOK_CONTENT_TYPE_ENV] ?? "").trim();
+  return raw === PLAIN_JSON_CONTENT_TYPE ? raw : DEFAULT_CONTENT_TYPE;
+}
 
 export interface FireAlertDeps {
   readonly now?: () => Date;
@@ -65,7 +78,7 @@ async function attemptPost(
   try {
     const token = process.env["NLM_ALERT_WEBHOOK_TOKEN"];
     const headers: Record<string, string> = {
-      "content-type": "application/cloudevents+json",
+      "content-type": webhookContentType(),
     };
     if (token) headers["authorization"] = `Bearer ${token}`;
     const r = await fetchImpl(url, {

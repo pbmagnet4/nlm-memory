@@ -19,11 +19,13 @@ describe("fireAlert", () => {
   beforeEach(() => {
     delete process.env["NLM_ALERT_WEBHOOK"];
     delete process.env["NLM_ALERT_WEBHOOK_TOKEN"];
+    delete process.env["NLM_ALERT_WEBHOOK_CONTENT_TYPE"];
   });
 
   afterEach(() => {
     delete process.env["NLM_ALERT_WEBHOOK"];
     delete process.env["NLM_ALERT_WEBHOOK_TOKEN"];
+    delete process.env["NLM_ALERT_WEBHOOK_CONTENT_TYPE"];
   });
 
   it("makes zero fetch calls when NLM_ALERT_WEBHOOK is unset", async () => {
@@ -64,6 +66,53 @@ describe("fireAlert", () => {
     expect(body["data"]).toEqual(EVENT.data);
     const headers = capturedInit?.headers as Record<string, string>;
     expect(headers["authorization"]).toBeUndefined();
+  });
+
+  it("defaults the Content-Type to application/cloudevents+json when unset", async () => {
+    process.env["NLM_ALERT_WEBHOOK"] = "https://example.test/hook";
+    let capturedInit: RequestInit | undefined;
+    const fetchImpl = (async (_url: string, init?: RequestInit) => {
+      capturedInit = init;
+      return new Response(null, { status: 200 });
+    }) as typeof fetch;
+
+    await fireAlert(EVENT, { fetchImpl });
+
+    const headers = capturedInit?.headers as Record<string, string>;
+    expect(headers["content-type"]).toBe("application/cloudevents+json");
+  });
+
+  it("keeps application/cloudevents+json for an unrecognized content type", async () => {
+    process.env["NLM_ALERT_WEBHOOK"] = "https://example.test/hook";
+    process.env["NLM_ALERT_WEBHOOK_CONTENT_TYPE"] = "text/plain";
+    let capturedInit: RequestInit | undefined;
+    const fetchImpl = (async (_url: string, init?: RequestInit) => {
+      capturedInit = init;
+      return new Response(null, { status: 200 });
+    }) as typeof fetch;
+
+    await fireAlert(EVENT, { fetchImpl });
+
+    const headers = capturedInit?.headers as Record<string, string>;
+    expect(headers["content-type"]).toBe("application/cloudevents+json");
+  });
+
+  it("POSTs application/json when NLM_ALERT_WEBHOOK_CONTENT_TYPE opts in", async () => {
+    process.env["NLM_ALERT_WEBHOOK"] = "https://example.test/hook";
+    process.env["NLM_ALERT_WEBHOOK_CONTENT_TYPE"] = "  application/json  ";
+    let capturedInit: RequestInit | undefined;
+    const fetchImpl = (async (_url: string, init?: RequestInit) => {
+      capturedInit = init;
+      return new Response(null, { status: 200 });
+    }) as typeof fetch;
+
+    await fireAlert(EVENT, { fetchImpl });
+
+    const headers = capturedInit?.headers as Record<string, string>;
+    expect(headers["content-type"]).toBe("application/json");
+    const body = JSON.parse(capturedInit?.body as string) as Record<string, unknown>;
+    expect(body["specversion"]).toBe("1.0");
+    expect(body["data"]).toEqual(EVENT.data);
   });
 
   it("adds Authorization: Bearer when NLM_ALERT_WEBHOOK_TOKEN is set", async () => {
