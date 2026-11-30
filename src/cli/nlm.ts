@@ -132,7 +132,7 @@ import { reembedCorpusPg } from "../core/embedding/pg-embed-backfill.js";
 import { backfillExemplarEmbeddingsPg } from "../core/exemplars/pg-embed-backfill.js";
 import { backfillExemplarEmbeddings, type ExemplarBackfillReport } from "../core/exemplars/embed-backfill.js";
 import { backfillFactEmbeddings } from "../core/facts/embed-backfill.js";
-import { MAX_CHUNK_EMBED_ATTEMPTS, stuckChunksOnPg, stuckChunksOnSqlite, sweepChunkEmbeddings, type StuckChunk } from "../core/embedding/chunk-retry.js";
+import { MAX_CHUNK_EMBED_ATTEMPTS, stuckChunksOnPg, stuckChunksOnSqlite, sweepChunkEmbeddings, requeueExhaustedChunks, CHUNK_REQUEUE_DEFAULT_LIMIT, type StuckChunk, type ChunkRequeueReport } from "../core/embedding/chunk-retry.js";
 import { runFactEmbedTick } from "../core/facts/embed-sweep-tick.js";
 import { sweepVoiceEmbeddings } from "../core/voice/embed-sweep.js";
 import { computeFactEmbedStatsChunked, computeFactEmbedStatsOnPg } from "../core/facts/embed-missing.js";
@@ -1868,6 +1868,87 @@ program
     process.stdout.write(JSON.stringify(report, null, 2) + "\n");
   });
 
+/**
+ * Strict parse for `requeue-chunks --limit` (T2888 pre-review): absent means
+ * the core default, junk/0/`1.5` means the operator asked for something the
+ * command must not guess at. A truthiness fallback here would quietly turn
+ * `--limit 0` into a 50-chunk requeue.
+ */
+export function parseRequeueLimit(raw: string | undefined): number | undefined {
+  if (raw === undefined) return undefined;
+  const trimmed = raw.trim();
+  const n = /^\d+$/.test(trimmed) ? Number.parseInt(trimmed, 10) : 0;
+  if (n < 1) throw new Error(`--limit must be a positive integer, got "${raw}"`);
+  return n;
+}
+
+/**
+ * Strict parse for `requeue-chunks --session` (same T2888 risk as --limit): a
+ * value was supplied, so it has to name a session. Treating a blank as absent
+ * would widen a run the operator meant to scope to the whole tenant.
+ */
+export function parseRequeueSession(raw: string | undefined): string | undefined {
+  if (raw === undefined) return undefined;
+  if (raw.trim() === "") throw new Error(`--session must name a session id, got "${raw}"`);
+  return raw;
+}
+
+program
+  .command("requeue-chunks")
+  .description("Hand session chunks stranded at the chunk-embed attempt cap back to the daemon's retry sweep (a provider outage exhausts them; the sweep refuses them after 5 failures). Dry run unless --apply")
+  .option("--apply", "requeue the capped chunks; without it this only reports")
+  .option("-l, --limit <n>", `chunks to requeue this run (default ${CHUNK_REQUEUE_DEFAULT_LIMIT})`)
+  .option("--session <id>", "restrict to one session id (e.g. when verifying against a copy of a backup)")
+  .option("--json", "emit the report as JSON instead of lines")
+  .action(async (opts) => {
+    let limit: number | undefined;
+    let session: string | undefined;
+    try {
+      limit = parseRequeueLimit(opts.limit);
+      session = parseRequeueSession(opts.session);
+    } catch (e) {
+      console.error(`nlm requeue-chunks: ${e instanceof Error ? e.message : String(e)}`);
+      process.exit(1);
+    }
+    const storage = await buildStorage(dbPath());
+    let report: ChunkRequeueReport;
+    try {
+      report = await requeueExhaustedChunks({
+        store: storage.sessions,
+        tenantId: DEFAULT_TEAM_ID,
+        dryRun: !opts.apply,
+        ...(limit !== undefined ? { limit } : {}),
+        ...(session !== undefined ? { sessionId: session } : {}),
+      });
+    } finally {
+      await storage.close();
+    }
+    if (opts.json) {
+      process.stdout.write(JSON.stringify(report, null, 2) + "\n");
+      return;
+    }
+    if (report.candidates === 0) {
+      console.log(`No chunks at the ${MAX_CHUNK_EMBED_ATTEMPTS}-attempt cap for tenant ${report.tenantId}${session ? ` in session ${session}` : ""}.`);
+      return;
+    }
+    console.log(`${report.dryRun ? "Dry run" : "Applied"}: found ${report.candidates} capped chunk(s), requeued ${report.queued} (limit ${report.limit}, tenant ${report.tenantId}).`);
+    for (const c of report.chunks.slice(0, 10)) {
+      console.log(`  ${c.sessionId} chunk ${c.chunkIdx}: ${c.attempts} attempts, ${c.lastError ?? "unknown error"}`);
+    }
+    if (report.dryRun) {
+      // Scoped claim: opening the store may still create or migrate the DB file.
+      console.log("→ the chunk-retry queue is untouched (dry run); re-run with --apply to hand these to the retry sweep.");
+    } else {
+      // Queued and repaired are different numbers on purpose: this writes no
+      // vector, so the sweep's later count is the one that proves coverage.
+      console.log("Repaired here: 0 — requeue writes no vector; it only reopens the attempt budget. The daemon's chunk-embed-sweep does the embedding (every 2 min, a few per tick).");
+      console.log("Confirm with `nlm doctor`: its chunk-embed line clears when the vectors are back.");
+    }
+    if (report.candidates === report.limit) {
+      console.log("The limit was reached, so more may remain — re-run, or raise --limit.");
+    }
+  });
+
 program
   .command("backfill-facts")
   .description("One-shot: classify historical sessions and populate the FactStore (Phase B.5)")
@@ -3424,6 +3505,7 @@ program
       for (const c of stuckChunks.slice(0, 10)) {
         console.log(`  ${c.sessionId} chunk ${c.chunkIdx}: ${c.lastError ?? "unknown error"}`);
       }
+      console.log("  → fix: nlm requeue-chunks --apply (hands them back to the retry sweep; dry run without --apply)");
     }
     // I5a-mv is informational: multi-valued predicate groups legitimately exempt
     // from I5a. Not a violation; printed separately so the count is visible.

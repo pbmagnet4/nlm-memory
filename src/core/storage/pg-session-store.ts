@@ -26,7 +26,7 @@ import { tokenize } from "@core/recall/tokenize.js";
 import type { PgFactStore } from "./pg-fact-store.js";
 import { ingestSessionFactsOnClient } from "./pg-fact-ingest.js";
 import { chunkSessionText } from "@core/embedding/chunk-body.js";
-import { MAX_CHUNK_EMBED_ATTEMPTS, type ChunkRef } from "@core/embedding/chunk-retry.js";
+import { MAX_CHUNK_EMBED_ATTEMPTS, type ChunkRef, type StuckChunk } from "@core/embedding/chunk-retry.js";
 import { storedBatchWinners } from "./fact-batch.js";
 import { loadActionOverlayPg, openQuestionId } from "@core/actions/overlay.js";
 import type { ActionOverlay } from "@core/actions/overlay.js";
@@ -816,6 +816,61 @@ export class PgSessionStore implements SessionStore {
       [MAX_CHUNK_EMBED_ATTEMPTS, now.toISOString(), limit],
     );
     return res.rows.map((r) => ({ sessionId: r.session_id, chunkIdx: r.chunk_idx }));
+  }
+
+  /** See SqliteSessionStore.listExhaustedChunkEmbeds — same shape on the PG store. */
+  async listExhaustedChunkEmbeds(tenantId: string, limit: number, sessionId?: string): Promise<ReadonlyArray<StuckChunk>> {
+    const tc = tenantClausePg(tenantId, 2, "s.tenant_id");
+    const params: unknown[] = [MAX_CHUNK_EMBED_ATTEMPTS, tc.param];
+    let sessionFilter = "";
+    if (sessionId !== undefined) {
+      params.push(sessionId);
+      sessionFilter = `AND p.session_id = $${params.length}`;
+    }
+    params.push(limit);
+    const res = await this.pool.query<{ session_id: string; chunk_idx: number; attempts: number; last_error: string | null }>(
+      `SELECT p.session_id, p.chunk_idx, p.attempts, p.last_error
+       FROM chunk_embed_pending p
+       JOIN sessions s ON s.id = p.session_id
+       WHERE p.attempts >= $1 AND ${tc.sql}
+         AND NOT EXISTS (SELECT 1 FROM session_chunk_map m
+                         WHERE m.session_id = p.session_id AND m.chunk_idx = p.chunk_idx)
+         ${sessionFilter}
+       ORDER BY p.attempts DESC, p.session_id, p.chunk_idx LIMIT $${params.length}`,
+      params,
+    );
+    return res.rows.map((r) => ({ sessionId: r.session_id, chunkIdx: r.chunk_idx, attempts: r.attempts, lastError: r.last_error }));
+  }
+
+  /** See SqliteSessionStore.requeueExhaustedChunkEmbeds — one statement, so the bound holds. */
+  async requeueExhaustedChunkEmbeds(tenantId: string, limit: number, now: Date, sessionId?: string): Promise<number> {
+    const tc = tenantClausePg(tenantId, 3, "s.tenant_id");
+    const params: unknown[] = [now.toISOString(), MAX_CHUNK_EMBED_ATTEMPTS, tc.param];
+    let sessionFilter = "";
+    if (sessionId !== undefined) {
+      params.push(sessionId);
+      // Inside the bounded subquery, never next to the outer join: after LIMIT
+      // a session that sorts earlier fills the window and the scoped run
+      // silently requeues nothing.
+      sessionFilter = `AND p2.session_id = $${params.length}`;
+    }
+    params.push(limit);
+    const res = await this.pool.query(
+      `UPDATE chunk_embed_pending p SET attempts = 0, next_attempt_at = $1::timestamptz
+       FROM (
+         SELECT p2.session_id, p2.chunk_idx
+         FROM chunk_embed_pending p2
+         JOIN sessions s ON s.id = p2.session_id
+         WHERE p2.attempts >= $2 AND ${tc.sql}
+           AND NOT EXISTS (SELECT 1 FROM session_chunk_map m
+                           WHERE m.session_id = p2.session_id AND m.chunk_idx = p2.chunk_idx)
+           ${sessionFilter}
+         ORDER BY p2.attempts DESC, p2.session_id, p2.chunk_idx LIMIT $${params.length}
+       ) c
+       WHERE p.session_id = c.session_id AND p.chunk_idx = c.chunk_idx AND p.attempts >= $2`,
+      params,
+    );
+    return res.rowCount ?? 0;
   }
 
   /** The text of one chunk of a session as ingest would chunk it now; null when it no longer exists. */

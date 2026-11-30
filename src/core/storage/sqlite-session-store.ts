@@ -49,7 +49,7 @@ import { runMigrations } from "./migrate.js";
 import { SqliteFactStore } from "./sqlite-fact-store.js";
 import { tokenize } from "@core/recall/tokenize.js";
 import { chunkSessionText } from "@core/embedding/chunk-body.js";
-import { MAX_CHUNK_EMBED_ATTEMPTS, type ChunkRef } from "@core/embedding/chunk-retry.js";
+import { MAX_CHUNK_EMBED_ATTEMPTS, type ChunkRef, type StuckChunk } from "@core/embedding/chunk-retry.js";
 import { storedBatchWinners } from "./fact-batch.js";
 import type { FactJudge } from "@core/facts/write-judge.js";
 import { tenantClause } from "@core/tenancy/tenant-clause.js";
@@ -696,6 +696,69 @@ export class SqliteSessionStore implements SessionStore {
       )
       .all(MAX_CHUNK_EMBED_ATTEMPTS, now.toISOString(), limit)
       .map((r) => ({ sessionId: r.session_id, chunkIdx: r.chunk_idx }));
+  }
+
+  /**
+   * Capped rows still waiting for a vector, for `nlm requeue-chunks` (T2888):
+   * the rows the sweep refuses, in this tenant, that still have no vector. A
+   * mapped chunk is not a candidate, so a requeue never spends an attempt on a
+   * healthy vector. Highest attempt count first, so a bounded run takes the
+   * most stranded rows and stays repeatable.
+   */
+  listExhaustedChunkEmbeds(tenantId: string, limit: number, sessionId?: string): ReadonlyArray<StuckChunk> {
+    const tc = tenantClause(tenantId, "s.tenant_id");
+    const params: unknown[] = [MAX_CHUNK_EMBED_ATTEMPTS, tc.param];
+    let sessionFilter = "";
+    if (sessionId !== undefined) {
+      sessionFilter = "AND p.session_id = ?";
+      params.push(sessionId);
+    }
+    params.push(limit);
+    return this.db
+      .prepare<unknown[], { session_id: string; chunk_idx: number; attempts: number; last_error: string | null }>(
+        `SELECT p.session_id, p.chunk_idx, p.attempts, p.last_error
+         FROM chunk_embed_pending p
+         JOIN sessions s ON s.id = p.session_id
+         WHERE p.attempts >= ? AND ${tc.sql}
+           AND NOT EXISTS (SELECT 1 FROM session_chunk_map m
+                           WHERE m.session_id = p.session_id AND m.chunk_idx = p.chunk_idx)
+           ${sessionFilter}
+         ORDER BY p.attempts DESC, p.session_id, p.chunk_idx LIMIT ?`,
+      )
+      .all(...params)
+      .map((r) => ({ sessionId: r.session_id, chunkIdx: r.chunk_idx, attempts: r.attempts, lastError: r.last_error }));
+  }
+
+  /**
+   * One statement, so the bound cannot be overshot by a concurrent re-ingest:
+   * the subquery re-checks cap, tenant, scope and the missing vector, and rows
+   * a previous apply already requeued no longer match it. Attempts go back to 0
+   * and the row is due now, which hands the embed itself to the daemon's sweep
+   * (and its backoff, if it fails again) rather than to a second embedder.
+   */
+  requeueExhaustedChunkEmbeds(tenantId: string, limit: number, now: Date, sessionId?: string): number {
+    const tc = tenantClause(tenantId, "s.tenant_id");
+    const params: unknown[] = [now.toISOString(), MAX_CHUNK_EMBED_ATTEMPTS, tc.param];
+    let sessionFilter = "";
+    if (sessionId !== undefined) {
+      sessionFilter = "AND p.session_id = ?";
+      params.push(sessionId);
+    }
+    params.push(limit);
+    return this.db
+      .prepare<unknown[]>(
+        `UPDATE chunk_embed_pending SET attempts = 0, next_attempt_at = ?
+         WHERE rowid IN (
+           SELECT p.rowid FROM chunk_embed_pending p
+           JOIN sessions s ON s.id = p.session_id
+           WHERE p.attempts >= ? AND ${tc.sql}
+             AND NOT EXISTS (SELECT 1 FROM session_chunk_map m
+                             WHERE m.session_id = p.session_id AND m.chunk_idx = p.chunk_idx)
+             ${sessionFilter}
+           ORDER BY p.attempts DESC, p.session_id, p.chunk_idx LIMIT ?
+         )`,
+      )
+      .run(...params).changes;
   }
 
   /** The text of one chunk of a session as ingest would chunk it now; null when it no longer exists. */
