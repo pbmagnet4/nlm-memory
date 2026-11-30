@@ -15,6 +15,7 @@ import { join } from "node:path";
 import {
   aggregateRelevance,
   expandMemories,
+  isNightlyEligiblePrompt,
   parseInjectionRecord,
   relevanceQuestionKey,
   relevanceQuestions,
@@ -39,12 +40,13 @@ const NOW = Date.UTC(2026, 1, 5, 12, 0, 0, 0);
 const HOUR = 3_600_000;
 const DAY = 24 * HOUR;
 
-/** A prompt-recall fire as the hook writes it (kind-less, recallOutcome ok). */
+/** A prompt-recall fire as the hook writes it (kind-less, recallOutcome ok, wire query). */
 function recallLine(tsMs: number, ids: string[], extra: Record<string, unknown> = {}): string {
   return JSON.stringify({
     ts: new Date(tsMs).toISOString(),
     conversationId: "conv-1",
     promptPreview: "what did we decide about the slo endpoint",
+    recallQuery: "what did we decide about the slo endpoint",
     hits: ids.map((id, i) => ({ id, score: 0.9 - i * 0.01 })),
     wouldInject: ids,
     estTokens: 120,
@@ -120,7 +122,7 @@ describe("relevanceJudgeEnabled / relevanceSettings", () => {
 });
 
 describe("parseInjectionRecord", () => {
-  it("takes a kind-less ok recall fire with a prompt and injections", () => {
+  it("takes a kind-less ok recall fire with a prompt, a wire query, and injections", () => {
     expect(parseInjectionRecord(recallLine(NOW, ["s1", "s2"]))).toEqual({
       ts: NOW,
       conversationId: "conv-1",
@@ -130,17 +132,57 @@ describe("parseInjectionRecord", () => {
   });
 
   it("ignores everything the judge cannot score", () => {
+    const sessionStart = {
+      promptPreview: "nlm-memory myrepo main Fix login bug Add tests Update docs",
+      recallQuery: undefined,
+    };
     const cases: [string, string][] = [
       [recallLine(NOW, ["s1"], { kind: "stop" }), "kind-carrying fire"],
       [recallLine(NOW, ["s1"], { recallOutcome: "timeout" }), "recall did not return"],
       [recallLine(NOW, ["s1"], { recallOutcome: undefined }), "no outcome field at all"],
       [recallLine(NOW, []), "injected nothing"],
       [recallLine(NOW, ["s1"], { promptPreview: "" }), "no prompt to judge against"],
+      [recallLine(NOW, ["s1"], { recallQuery: undefined }), "legacy fire without a wire query"],
+      [recallLine(NOW, ["s1"], { recallQuery: "   " }), "blank wire query"],
+      [recallLine(NOW, ["s1"], sessionStart), "generated session-start query is not a prompt"],
       [recallLine(NOW, ["s1"], { ts: "not-a-date" }), "unparseable ts"],
       ["{corrupt", "malformed line"],
       ["", "blank line"],
     ];
     for (const [line, why] of cases) expect(parseInjectionRecord(line), why).toBeNull();
+  });
+});
+
+describe("isNightlyEligiblePrompt", () => {
+  const envelope = (kind: string, msg: string) =>
+    `<paseo-system version="1" kind="${kind}" source-agent-id="f440eee4" message-id="827cb6a2" source-agent-title="x">${msg}</paseo-system>`;
+  it("keeps genuine user prompts, including html-flavoured ones", () => {
+    for (const p of [
+      "what did we decide about the slo endpoint",
+      "why does <p> wrap this div",
+      "the paséo café wifi password",
+      "please generate a weekly summary of merged PRs",
+    ]) expect(isNightlyEligiblePrompt(p), p).toBe(true);
+  });
+  it("excludes leading Paseo envelopes, whole or truncated", () => {
+    const full = (k: string) => `<paseo-system version="1" kind="${k}" source-agent-id="f" message-id="m">${"a".repeat(150)}`;
+    for (const [p, why] of [
+      [envelope("agent-message", "do the thing"), "agent message"],
+      [envelope("agent-notification", "status update"), "agent notification"],
+      [full("agent-message"), "full opening tag, truncated message"],
+      [full("agent-notification"), "full opening tag, notification"],
+      ["<paseo-system", "bare opening tag"],
+      ["<paseo-sys", "truncated tag"],
+      ["<paseo-", "truncated tag head"],
+      ["<paseo", "shortest recognizable prefix"],
+      ["  <paseo-system kind=\"x\">hi", "leading whitespace then envelope"],
+    ] as [string, string][]) expect(isNightlyEligiblePrompt(p), why).toBe(false);
+  });
+  it("excludes the session titler opener, only when leading", () => {
+    for (const p of ["Generate a title for this session", "  generate   a   title: login flow", "GENERATE A TITLE"]) {
+      expect(isNightlyEligiblePrompt(p), p).toBe(false);
+    }
+    expect(isNightlyEligiblePrompt("tokens used to generate a title are billed")).toBe(true);
   });
 });
 
@@ -176,6 +218,18 @@ describe("sampleRecords", () => {
   it("skips junk lines among the records", () => {
     const text = "nope\n" + recallLine(NOW, ["a"]) + "\n\n";
     expect(sampleRecords(text, { now: NOW, sample: 60 })).toHaveLength(1);
+  });
+
+  it("keeps only true prompt fires: drops session-start, envelopes, and titler", () => {
+    const text = [
+      recallLine(NOW, ["good"]),
+      recallLine(NOW - 1000, ["s"], { promptPreview: "nlm-memory myrepo main Fix it", recallQuery: undefined }),
+      recallLine(NOW - 2000, ["s"], { promptPreview: "<paseo-system kind=\"agent-message\">do the thing" }),
+      recallLine(NOW - 3000, ["s"], { promptPreview: "Generate a title for this session" }),
+      recallLine(NOW - 4000, ["s"], { recallQuery: "   " }),
+    ].join("\n") + "\n";
+    const picked = sampleRecords(text, { now: NOW, sample: 60 });
+    expect(picked.map((r) => r.memoryIds)).toEqual([["good"]]);
   });
 });
 

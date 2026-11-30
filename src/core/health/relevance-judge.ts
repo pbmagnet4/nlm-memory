@@ -134,10 +134,34 @@ export interface InjectionRecord {
   readonly memoryIds: readonly string[];
 }
 
+/** A preview the nightly judge must not score: a leading Paseo agent envelope
+ *  (full `<paseo-system …>` opening tag or a truncated `<paseo…` prefix — the
+ *  200-char preview budget often holds only routing attributes, never the
+ *  message), or the session titler's known opener. Matched against the preview
+ *  alone, since that is all a hook-log record carries. */
+const PASEO_ENVELOPE_LEAD = "paseo-system";
+function leadsPaseoEnvelope(preview: string): boolean {
+  const token = /^<([A-Za-z-]*)/.exec(preview.trimStart())?.[1];
+  if (!token || token.length < "paseo".length) return false;
+  return PASEO_ENVELOPE_LEAD.startsWith(token.toLowerCase());
+}
+const TITLER_OPENER = /^\s*generate\s+a\s+title\b/i;
+
+/** True when the preview is not a known automated preview (Paseo envelope or
+ *  titler opener). A heuristic screen, not proof of a human author. */
+export function isNightlyEligiblePrompt(preview: string): boolean {
+  if (leadsPaseoEnvelope(preview)) return false;
+  if (TITLER_OPENER.test(preview)) return false;
+  return true;
+}
+
 /** Narrower than the SLO reader's `parseHookRecord`: the same kind-less recall
- *  fires, but only the ones where a recall actually returned hits (`ok`) and the
- *  prompt is present, since a timeout has no injections and a session-start
- *  fire has no prompt to judge relevance against. */
+ *  fires, but only the ones where a recall actually returned hits (`ok`), the
+ *  prompt is present, and a nonblank `recallQuery` indicates the fire came from
+ *  the true prompt hook (it is validated locally, not returned). Session-start fires log a generated repo/git-context
+ *  query as their preview but never write `recallQuery`, so they are excluded
+ *  here (as are pre-T1775b prompt fires, conservatively); envelope and titler
+ *  previews are excluded by `isNightlyEligiblePrompt` at sampling time. */
 export function parseInjectionRecord(line: string): InjectionRecord | null {
   const trimmed = line.trim();
   if (!trimmed) return null;
@@ -154,6 +178,8 @@ export function parseInjectionRecord(line: string): InjectionRecord | null {
   if (!Number.isFinite(ts)) return null;
   const preview = obj["promptPreview"];
   if (typeof preview !== "string" || !preview.trim()) return null;
+  const recallQuery = obj["recallQuery"];
+  if (typeof recallQuery !== "string" || !recallQuery.trim()) return null;
   if (!Array.isArray(obj["wouldInject"])) return null;
   const memoryIds = (obj["wouldInject"] as unknown[]).filter((x): x is string => typeof x === "string");
   if (memoryIds.length === 0) return null;
@@ -174,7 +200,7 @@ export function sampleRecords(
   const eligible: InjectionRecord[] = [];
   for (const line of text.split("\n")) {
     const rec = parseInjectionRecord(line);
-    if (rec && rec.ts >= cutoff) eligible.push(rec);
+    if (rec && rec.ts >= cutoff && isNightlyEligiblePrompt(rec.promptPreview)) eligible.push(rec);
   }
   if (eligible.length <= opts.sample) return eligible;
   const stride = eligible.length / opts.sample;
