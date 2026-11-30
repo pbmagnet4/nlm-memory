@@ -1,4 +1,5 @@
 import { realpathSync } from "node:fs";
+import { realpath } from "node:fs/promises";
 import { isAbsolute, normalize } from "node:path";
 import type { AliasMap } from "./alias-map.js";
 
@@ -11,6 +12,21 @@ export function normalizeScopePath(p: string): string {
   let n: string;
   try {
     n = realpathSync(p);
+  } catch {
+    n = normalize(p);
+  }
+  return n.length > 1 && n.endsWith("/") ? n.slice(0, -1) : n;
+}
+
+/** Async `normalizeScopePath` for event-loop paths: same resolution order,
+ *  injectable realpath for tests. */
+export async function normalizeScopePathAsync(
+  p: string,
+  realpathFn: (path: string) => Promise<string> = realpath,
+): Promise<string> {
+  let n: string;
+  try {
+    n = await realpathFn(p);
   } catch {
     n = normalize(p);
   }
