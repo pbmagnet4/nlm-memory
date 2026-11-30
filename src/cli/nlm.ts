@@ -62,6 +62,8 @@ import { backupDir } from "../core/storage/backup-rotation.js";
 import { backupIntervalMs, nextScheduledBackupDelayMs, runScheduledBackup, scheduledBackupEnabled } from "../core/storage/scheduled-backup.js";
 import { pickNewestBackup, runRestoreDrill } from "../core/storage/restore-drill.js";
 import { createDiskGuard } from "../core/health/disk-guard.js";
+import { fileBackedDbPath } from "../core/storage/one-shot-worker.js";
+import { createWalPredrainer, WAL_PREDRAIN_CHECK_INTERVAL_MS } from "../core/storage/wal-predrain.js";
 import { relevanceJudgeEnabled, runRelevanceNightly } from "../core/health/relevance-judge.js";
 import { createApp } from "../http/app.js";
 import { createMcpServer, listMergeSuggestionsHandler, mergeWorkstreamsHandler, rebindSessionHandler, recallWorkstreamHandler, renameWorkstreamHandler, retireWorkstreamHandler } from "../mcp/server.js";
@@ -817,9 +819,38 @@ program
           } catch {
             // Boot checkpoint can lose a race with readers — the interval retries.
           }
+          // T1770 opportunistic pre-drain: a 5 s stat gate with a ~500-frame
+          // threshold keeps the WAL below the 1000-page auto-checkpoint trip,
+          // so the inline fsync burst fires less often on the writer path.
+          // PASSIVE-only on a one-shot worker; the auto backstop, durability
+          // settings and the TRUNCATE compactor below are unchanged, and a
+          // missed or deferred pre-drain falls back to them silently.
+          const walPredrainer = createWalPredrainer({
+            dbPath: fileBackedDbPath(sqliteStore.rawDb()) ?? dbPath(),
+            pageSize: Number(sqliteStore.rawDb().pragma("page_size", { simple: true })),
+          });
+          const walPredrainTimer = managedTimers.interval(() => {
+            void timedJob("wal-predrain", () => walPredrainer.maybePredrain()).catch(() => {
+              // Best-effort: the auto backstop and the compactor cover a miss.
+            });
+          }, WAL_PREDRAIN_CHECK_INTERVAL_MS);
+          walPredrainTimer.unref();
           const t = managedTimers.interval(() => {
             void timedJob("wal-checkpoint", () => {
-              sqliteStore.checkpoint();
+              // Never race an in-flight off-loop drain (a check still in
+              // its stat does not suppress this turn), and never block the
+              // loop on a lingering worker's locks: fail fast, the next
+              // tick retries. busy_timeout is restored so every other
+              // caller keeps the daemon default.
+              if (walPredrainer.workerInFlight) return;
+              const db = sqliteStore.rawDb();
+              const prevTimeout = Number(db.pragma("busy_timeout", { simple: true }));
+              db.pragma("busy_timeout = 0");
+              try {
+                sqliteStore.checkpoint();
+              } finally {
+                db.pragma(`busy_timeout = ${prevTimeout}`);
+              }
             }).catch(() => {
               // Checkpoint contention — the next tick retries.
             });
