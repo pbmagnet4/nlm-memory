@@ -685,6 +685,18 @@ describe("HTTP adapter — data management", () => {
     expect(listScratchFiles(tmp)).toEqual([]);
   });
 
+  it("an already-aborted request cleans up and keeps the JSON error contract", async () => {
+    const ctl = new AbortController();
+    ctl.abort();
+    const res = await app.request("/api/data/backup", { signal: ctl.signal });
+    expect(res.status).toBe(500);
+    expect((await res.json()) as { error: string }).toMatchObject({
+      error: expect.stringContaining("disconnected"),
+    });
+    await waitForScratchCleanup(tmp);
+    expect(listScratchFiles(tmp)).toEqual([]);
+  });
+
   it("makeOwnerOnlyBackupScratchDir is unique per call and owner-only", () => {
     const a = makeOwnerOnlyBackupScratchDir(dbPath);
     const b = makeOwnerOnlyBackupScratchDir(dbPath);

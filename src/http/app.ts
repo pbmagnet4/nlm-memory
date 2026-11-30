@@ -1463,17 +1463,26 @@ function registerDataManagementRoutes(app: Hono<AppEnv>, deps: HttpDeps): void {
     // VACUUM INTO the heartbeat stays responsive even on multi-GB stores —
     // and the file is streamed with a bounded highWaterMark instead of
     // being buffered whole into memory.
-    const scratchDir = makeOwnerOnlyBackupScratchDir(deps.dbPath);
-    const scratch = join(scratchDir, "backup.sqlite");
-    let size: number;
+    let scratchDir = "";
+    let scratch = "";
+    let size = 0;
     try {
+      scratchDir = makeOwnerOnlyBackupScratchDir(deps.dbPath);
+      scratch = join(scratchDir, "backup.sqlite");
       size = await onlineBackupSnapshot(
         (deps.liveStore as import("@core/storage/sqlite-session-store.js").SqliteSessionStore).rawDb(),
         scratch,
       );
     } catch (e) {
-      rmSync(scratchDir, { recursive: true, force: true });
+      if (scratchDir) rmSync(scratchDir, { recursive: true, force: true });
       return c.json({ error: e instanceof Error ? e.message : String(e) }, 500);
+    }
+    if (c.req.raw.signal.aborted) {
+      // The client went away during the copy: drop the completed snapshot
+      // now instead of handing a stream nobody reads to framework cleanup.
+      // Same JSON 500 shape as other setup failures — no new public status.
+      rmSync(scratchDir, { recursive: true, force: true });
+      return c.json({ error: "client disconnected during backup snapshot" }, 500);
     }
     // Remove the whole scratch directory only after the body has fully
     // drained, the client cancelled, or the stream errored — never before,
