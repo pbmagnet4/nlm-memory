@@ -16,20 +16,24 @@ import Database from "better-sqlite3";
 import { sampleActiveFactsSqlite } from "./dedup-pass.js";
 
 let db: Database.Database | null = null;
+let reply: { facts: unknown } | { error: string };
 try {
   const opened = new Database(workerData.dbPath, { readonly: true, fileMustExist: true });
   db = opened;
   opened.pragma("query_only = ON");
-  const facts = sampleActiveFactsSqlite(opened, workerData.tenantId, workerData.limit);
-  parentPort!.postMessage({ facts });
+  reply = { facts: sampleActiveFactsSqlite(opened, workerData.tenantId, workerData.limit) };
 } catch (e) {
-  parentPort!.postMessage({
+  reply = {
     error: e instanceof Error ? e.message : String(e),
-  });
+  };
 } finally {
   try {
     db?.close();
   } catch {
-    // Close is best-effort: the reply above already carries the outcome.
+    // Close is best-effort: the reply below already carries the outcome.
   }
 }
+// Reply only after the close: the parent terminates on reply, and a
+// terminate racing an in-progress close is what took down the gate's
+// forks worker. A wedged close still resolves via the caller's deadline.
+parentPort!.postMessage(reply);

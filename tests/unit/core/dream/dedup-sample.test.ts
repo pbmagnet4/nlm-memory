@@ -32,6 +32,7 @@ import {
   type DedupPassSpec,
 } from "../../../../src/core/dream/dedup-pass.js";
 import { getDreamSettings, lastRuns, reseedDreamSettings, resetLastRuns, updateDreamSettings } from "../../../../src/core/dream/settings.js";
+import { runOneShotWorker } from "../../../../src/core/storage/one-shot-worker.js";
 import type { FactStore } from "../../../../src/ports/fact-store.js";
 import type { Fact } from "../../../../src/shared/types.js";
 import { makeFact } from "../../../fixtures/facts.js";
@@ -165,15 +166,28 @@ describe("sampleActiveFactsOffLoop", () => {
 
   it("bounds a wedged worker and stays usable afterwards", async () => {
     expect(DEDUP_SAMPLE_WORKER_TIMEOUT_MS).toBe(30_000);
+    // Deterministic deadline coverage through the shared one-shot runner:
+    // the fixture never replies, so the timeout — not a racing native
+    // boot or SQLite close — is the only settlement. (The previous 1 ms
+    // boot-kill stress was load-flaky for exactly that reason and took
+    // down the gate's forks worker with an unhandled exit.)
+    await expect(
+      runOneShotWorker<never, never>(import.meta.url, {
+        entryFile: "./never-replies-worker.js",
+        workerData: {},
+        label: "deadline fixture worker",
+        timeoutMs: 300,
+        reply: () => {
+          throw new Error("fixture must never reply");
+        },
+      }),
+    ).rejects.toThrow(/deadline fixture worker timed out after 300ms/);
+    // Terminated cleanly: a normal read right after still resolves.
     const storage = SqliteStorage.create({ dbPath: join(tmp, "c.sqlite"), migrationsDir: MIGRATIONS_DIR });
     await storage.init();
     try {
       await insertCorpus(storage);
       const db = storage.sessions.rawDb();
-      await expect(sampleActiveFactsOffLoop(db, DEFAULT_TEAM_ID, 100, { timeoutMs: 1 })).rejects.toThrow(
-        /dedup sample worker timed out after 1ms/,
-      );
-      // Terminated cleanly: a normal read right after still resolves.
       expect(ids(await sampleActiveFactsOffLoop(db, DEFAULT_TEAM_ID, 100))).toEqual(["t_dup", "t_other", "t_win"]);
     } finally {
       await storage.close();
