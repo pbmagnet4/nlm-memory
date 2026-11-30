@@ -127,7 +127,6 @@ describe("parseInjectionRecord", () => {
       ts: NOW,
       conversationId: "conv-1",
       promptPreview: "what did we decide about the slo endpoint",
-      recallQuery: "what did we decide about the slo endpoint",
       memoryIds: ["s1", "s2"],
     });
   });
@@ -281,7 +280,7 @@ describe("aggregateRelevance", () => {
 });
 
 describe("expandMemories", () => {
-  const rec = (ids: string[]): InjectionRecord => ({ ts: NOW, conversationId: "c", promptPreview: "p", recallQuery: "p", memoryIds: ids });
+  const rec = (ids: string[]): InjectionRecord => ({ ts: NOW, conversationId: "c", promptPreview: "p", memoryIds: ids });
 
   it("dedupes ids and reads the store in bounded batches", async () => {
     const batches: string[][] = [];

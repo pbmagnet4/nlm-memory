@@ -179,8 +179,8 @@ shape — against a hook day of a few hundred records. Report the kept share as
 "relevance-precision", with the fitted threshold pinned in the config so the number is
 comparable night to night.
 
-Nightly cohort (T1785): only fires that prove a true prompt hook — nonblank
-`recallQuery` present — with a genuine user preview (leading Paseo envelopes,
+Nightly cohort (T1785): only fires that indicate a true prompt hook — nonblank
+`recallQuery` present — with a preview that is not a known automated one (leading Paseo envelopes,
 truncated or whole, and the session titler's "Generate a title" opener are
 excluded). Session-start generated queries have no `recallQuery` and never
 enter. This changes what the number measures, so nights before the filter are

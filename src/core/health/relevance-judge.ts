@@ -131,7 +131,6 @@ export interface InjectionRecord {
   readonly ts: number;
   readonly conversationId: string;
   readonly promptPreview: string;
-  readonly recallQuery: string;
   readonly memoryIds: readonly string[];
 }
 
@@ -148,7 +147,8 @@ function leadsPaseoEnvelope(preview: string): boolean {
 }
 const TITLER_OPENER = /^\s*generate\s+a\s+title\b/i;
 
-/** True when the preview is a genuine user prompt the judge can score. */
+/** True when the preview is not a known automated preview (Paseo envelope or
+ *  titler opener). A heuristic screen, not proof of a human author. */
 export function isNightlyEligiblePrompt(preview: string): boolean {
   if (leadsPaseoEnvelope(preview)) return false;
   if (TITLER_OPENER.test(preview)) return false;
@@ -157,8 +157,8 @@ export function isNightlyEligiblePrompt(preview: string): boolean {
 
 /** Narrower than the SLO reader's `parseHookRecord`: the same kind-less recall
  *  fires, but only the ones where a recall actually returned hits (`ok`), the
- *  prompt is present, and a nonblank `recallQuery` proves the fire came from
- *  the true prompt hook. Session-start fires log a generated repo/git-context
+ *  prompt is present, and a nonblank `recallQuery` indicates the fire came from
+ *  the true prompt hook (it is validated locally, not returned). Session-start fires log a generated repo/git-context
  *  query as their preview but never write `recallQuery`, so they are excluded
  *  here (as are pre-T1775b prompt fires, conservatively); envelope and titler
  *  previews are excluded by `isNightlyEligiblePrompt` at sampling time. */
@@ -184,7 +184,7 @@ export function parseInjectionRecord(line: string): InjectionRecord | null {
   const memoryIds = (obj["wouldInject"] as unknown[]).filter((x): x is string => typeof x === "string");
   if (memoryIds.length === 0) return null;
   const conversationId = typeof obj["conversationId"] === "string" ? obj["conversationId"] : "unknown";
-  return { ts, conversationId, promptPreview: preview, recallQuery, memoryIds };
+  return { ts, conversationId, promptPreview: preview, memoryIds };
 }
 
 /** Parse the tail text and take at most `sample` records from the last 24h.
