@@ -1,6 +1,7 @@
 import type { WorkTracker } from "@core/lifecycle/work-tracker.js";
 import { requireProperty } from "@core/properties/model.js";
 import type { PropertyStore } from "@ports/property-store.js";
+import type { NxtosSessionStartStore } from "@ports/nxtos-session-start-store.js";
 /**
  * Hono app factory. Routes mirror the Python daemon's API surface (GET
  * /api/recall, GET /api/recall/stats, GET /api/session/:id, GET /api/health)
@@ -158,6 +159,7 @@ import { withActiveJob } from "@core/scheduler/loop-monitor.js";
 const HERMES_RELATIVE_FLOOR = parseRelativeFloor(process.env["NLM_RECALL_REL_FLOOR"], 0.9);
 
 export interface HttpDeps {
+  readonly nxtosSessionStarts?: NxtosSessionStartStore;
   readonly workTracker?: WorkTracker;
   readonly properties?: Pick<PropertyStore, "list">;
   readonly recall: RecallService;
@@ -481,6 +483,7 @@ export function createApp(deps: HttpDeps): Hono<AppEnv> {
   installLocalOnlyMiddleware(app, boundPort, deps);
   installHostedModeGate(app);
   registerHealthRoute(app, deps);
+  registerNxtosSessionStartRoute(app, deps);
   registerMcpRoute(app, deps);
   registerRecallRoutes(app, deps);
   registerHookRoutes(app);
@@ -792,6 +795,7 @@ function renderAuthPage(): string {
 
 function registerHealthRoute(app: Hono<AppEnv>, deps: HttpDeps): void {
   app.get("/api/health", async (c) => {
+    if (deps.nxtosSessionStarts) c.header("X-NLM-NxtOS-Session-Start", "1");
     const snap = corpusSnapshot();
     const corpus = snap
       ? { state: snap.state, dbBytes: snap.dbBytes, sessions: snap.sessions, entities: snap.entities, lastComputedAt: snap.lastComputedAt }
@@ -841,6 +845,40 @@ function registerHealthRoute(app: Hono<AppEnv>, deps: HttpDeps): void {
   app.get("/api/update-status", async (c) => {
     const status = await getUpdateStatus({ currentVersion: pkg.version });
     return c.json(status);
+  });
+}
+
+function registerNxtosSessionStartRoute(app: Hono<AppEnv>, deps: HttpDeps): void {
+  app.post("/api/nxtos/session-start", async (c) => {
+    if (!deps.nxtosSessionStarts) return c.json({ error: "session-start unavailable" }, 503);
+    if (new URL(c.req.url).search) return c.json({ error: "invalid request" }, 400);
+    const reader = c.req.raw.body?.getReader();
+    if (!reader) return c.json({ error: "invalid request" }, 400);
+    const chunks: Uint8Array[] = [];
+    let length = 0;
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      length += value.byteLength;
+      if (length > 1024) {
+        await reader.cancel();
+        return c.json({ error: "request too large" }, 413);
+      }
+      chunks.push(value);
+    }
+    const bytes = new Uint8Array(length);
+    let offset = 0;
+    for (const chunk of chunks) { bytes.set(chunk, offset); offset += chunk.byteLength; }
+    let body: unknown;
+    try { body = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes)); }
+    catch { return c.json({ error: "invalid request" }, 400); }
+    if (!body || typeof body !== "object" || Array.isArray(body) || Object.keys(body).length !== 1 ||
+        typeof (body as Record<string, unknown>)["sessionId"] !== "string" ||
+        !/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test((body as { sessionId: string }).sessionId)) {
+      return c.json({ error: "invalid request" }, 400);
+    }
+    await deps.nxtosSessionStarts.record(c.get("tenantId"), (body as { sessionId: string }).sessionId);
+    return c.body(null, 204);
   });
 }
 

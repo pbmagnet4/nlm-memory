@@ -656,6 +656,7 @@ program
     const sloMetrics = createSloMetricsStore();
     sloMetrics.load();
     const app = createApp({
+      ...(storage.nxtosSessionStarts ? { nxtosSessionStarts: storage.nxtosSessionStarts } : {}),
       workTracker,
       ingestLag,
       diskGuard: () => diskGuard.status(),

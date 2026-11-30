@@ -1,4 +1,5 @@
 import { PgPropertyStore } from "./pg-property-store.js";
+import { PgNxtosSessionStartStore } from "./pg-nxtos-session-start-store.js";
 /**
  * PgStorage — canonical Storage adapter for PostgreSQL + pgvector.
  *
@@ -40,6 +41,7 @@ export interface PgStorageOptions {
 }
 
 export class PgStorage implements Storage {
+  nxtosSessionStarts?: PgNxtosSessionStartStore;
   readonly facts: PgFactStore;
   readonly properties: PgPropertyStore;
   readonly sessions: PgSessionStore;
@@ -92,6 +94,8 @@ export class PgStorage implements Storage {
 
   async init(): Promise<void> {
     await runMigrationsPg(this._pool, this._migrationsDir);
+    const { rows } = await this._pool.query<{ allowed: boolean }>("SELECT has_table_privilege(current_user, 'nxtos_session_starts', 'INSERT') AS allowed");
+    if (rows[0]?.allowed) this.nxtosSessionStarts = new PgNxtosSessionStartStore(this._pool);
     await this.embeddingConfig.load();
   }
 

@@ -5,6 +5,7 @@ Dispositions per program spec §2: **STAMP** = carries `tenant_id NOT NULL`; **D
 | Table | Disposition | Rationale / parent |
 |---|---|---|
 | sessions | STAMP | corpus |
+| nxtos_session_starts | STAMP | metadata-only admission receipt; composite PK (tenant_id, session_id) deduplicates within each tenant |
 | facts | STAMP | corpus |
 | memory_properties | STAMP | canonical property catalog; explicit tenant required |
 | property_overrides | STAMP | durable source/assertion corrections |
