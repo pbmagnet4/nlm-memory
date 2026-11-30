@@ -205,30 +205,30 @@ function findContinuesPredecessor(
   const entities = [...new Set(rawEntities.map((e) => e.trim()).filter(Boolean))];
   if (entities.length === 0) return null;
   const placeholders = entities.map(() => "?").join(",");
-  // session_entities rows are always written with the same tenant_id as their
-  // owning session (every write site stamps both together), so scoping the
-  // outer `sessions` row by tenant is already sufficient. The `se.tenant_id =
-  // s.tenant_id` join condition below is defense in depth (guard test C4
-  // explicitly permits column-to-column tenant equality as a join form) — it
-  // costs nothing and survives a future write path that stamps the two rows
-  // inconsistently.
-  const tc = tenantClause(tenantId, "s.tenant_id");
+  // Reduce the entity index hits to exact-set candidates before fetching
+  // session rows. Joining first makes common entities pay a session lookup
+  // even when the candidate cannot match the full set.
+  const tc = tenantClause(tenantId, "se.tenant_id");
   const row = db
     .prepare<unknown[], { id: string }>(
-      `SELECT s.id AS id
-         FROM sessions s
-         JOIN session_entities se ON se.session_id = s.id AND se.tenant_id = s.tenant_id
-        WHERE s.id != ?
-          AND ${tc.sql}
-          AND se.entity_canonical IN (${placeholders})
-        GROUP BY s.id
-       HAVING COUNT(DISTINCT se.entity_canonical) = ?
-          AND COUNT(DISTINCT se.entity_canonical)
-            = (SELECT COUNT(*) FROM session_entities x WHERE x.session_id = s.id)
+      `WITH matches AS MATERIALIZED (
+         SELECT se.session_id, se.tenant_id
+           FROM session_entities se
+          WHERE ${tc.sql}
+            AND se.session_id != ?
+            AND se.entity_canonical IN (${placeholders})
+          GROUP BY se.session_id
+         HAVING COUNT(DISTINCT se.entity_canonical) = ?
+            AND COUNT(DISTINCT se.entity_canonical)
+              = (SELECT COUNT(*) FROM session_entities x WHERE x.session_id = se.session_id)
+       )
+       SELECT s.id AS id
+         FROM matches m
+         JOIN sessions s ON s.id = m.session_id AND s.tenant_id = m.tenant_id
         ORDER BY s.started_at DESC, s.id DESC
         LIMIT 1`,
     )
-    .get(newId, tc.param, ...entities, entities.length);
+    .get(tc.param, newId, ...entities, entities.length);
   return row?.id ?? null;
 }
 
