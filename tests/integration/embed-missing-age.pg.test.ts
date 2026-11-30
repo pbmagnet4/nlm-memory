@@ -2,8 +2,8 @@
  * T1769 — pending-table backlog age sampling on PostgreSQL.
  *
  * Requires a pgvector database URL in NLM_PG_TEST_URL (see CONTRIBUTING for
- * the compose file and port). Skips when absent. Disposable schema per file
- * via usePgTestSchema; truncates nothing shared.
+ * the compose file and port). Skips when absent. Disposable per-file schema
+ * via usePgTestSchema, truncated between tests; `public` is never touched.
  */
 
 import { join } from "node:path";
@@ -46,6 +46,13 @@ describe.skipIf(!PG_TEST_URL)("pending backlog age (PostgreSQL)", () => {
     storage = PgStorage.create({ connectionString: pgUrl(), migrationsDir: MIGRATIONS_DIR });
     await storage.init();
     pool = storage.pgPool();
+    // Isolated fixtures: truncate before each test — the per-file schema is
+    // shared across tests in one file, so re-inserting the same session id
+    // without cleanup trips sessions_pkey.
+    await pool.query(
+      `TRUNCATE TABLE fact_embed_pending, chunk_embed_pending, fact_embeddings,
+                      session_chunk_map, facts, sessions RESTART IDENTITY CASCADE`,
+    );
     await insertSession(pool, "cc_test_1");
   });
 
@@ -56,10 +63,16 @@ describe.skipIf(!PG_TEST_URL)("pending backlog age (PostgreSQL)", () => {
   it("facts: oldest first-enqueue wins and retries never rejuvenate", async () => {
     await insertFact(pool, "f0");
     await insertFact(pool, "f1");
-    await storage.facts.markEmbedPending("f0", "boom", new Date("2026-11-29T11:30:00Z"));
-    await storage.facts.markEmbedPending("f1", "boom", new Date("2026-11-29T11:00:00Z"));
-    await storage.facts.markEmbedPending("f1", "boom again", new Date("2026-11-29T12:00:00Z"));
-    // created_at is timestamptz; the sampler normalizes to strict ISO.
+    // markEmbedPending stamps next_attempt_at from `now`, but created_at is
+    // the server default — so pin stated enqueue timestamps explicitly and
+    // assert on those, never conflating the two clocks.
+    await storage.facts.markEmbedPending("f0", "boom");
+    await storage.facts.markEmbedPending("f1", "boom");
+    await pool.query("UPDATE fact_embed_pending SET created_at = '2026-11-29T11:30:00Z' WHERE fact_id = 'f0'");
+    await pool.query("UPDATE fact_embed_pending SET created_at = '2026-11-29T11:00:00Z' WHERE fact_id = 'f1'");
+    await storage.facts.markEmbedPending("f1", "boom again");
+    // timestamptz round-trips as a Date, so strict ISO carries millis —
+    // the sampler normalizes both backends to parseable ISO, not to one spelling.
     expect(await oldestFactEmbedPendingOnPg(pool)).toEqual({
       pending: 2,
       oldestAt: "2026-11-29T11:00:00.000Z",
