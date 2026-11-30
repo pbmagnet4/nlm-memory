@@ -185,6 +185,16 @@ describe("daemon shutdown", () => {
     const home = mkdtempSync(join(tmpdir(), "nlm-daemon-early-"));
     const preload = join(home, "early-signal.mjs");
     writeFileSync(preload, `
+      import { Server } from "node:net";
+      // Reproduce the close-before-listen result without depending on I/O timing.
+      const originalClose = Server.prototype.close;
+      Server.prototype.close = function(callback) {
+        if (typeof callback !== "function") return originalClose.call(this, callback);
+        return originalClose.call(this, () => callback(Object.assign(
+          new Error("Server is not running"),
+          { code: "ERR_SERVER_NOT_RUNNING" },
+        )));
+      };
       const original = process.on;
       process.on = function(event, listener) {
         const result = original.call(this, event, listener);
@@ -215,7 +225,8 @@ describe("daemon shutdown", () => {
     child.stderr.on("data", (chunk: Buffer) => { stderr += chunk.toString(); });
     const exited = new Promise<number | null>((resolve) => child.once("exit", (code) => resolve(code)));
     try {
-      expect(await exited).toBe(0);
+      const code = await exited;
+      expect(code, stderr).toBe(0);
       expect(stderr).toContain("fixture-early-signal");
       const db = new Database(database, { readonly: true });
       try { expect(db.pragma("quick_check", { simple: true })).toBe("ok"); }

@@ -1145,7 +1145,12 @@ program
       stopAdmission: () => { workTracker.stopAdmission(); warmupAbort.abort(); },
       cancelTimers: () => managedTimers.stop(),
       closeServer: () => new Promise<void>((resolve, reject) => {
-        httpServer.close((error) => error ? reject(error) : resolve());
+        httpServer.close((error: NodeJS.ErrnoException | undefined) => {
+          // SIGTERM can arrive before the listener finishes binding. Closing then
+          // leaves no server to drain, but Node reports ERR_SERVER_NOT_RUNNING.
+          if (error && error.code !== "ERR_SERVER_NOT_RUNNING") reject(error);
+          else resolve();
+        });
       }),
       stopWorkers: () => {
         loopMonitor.stop();
