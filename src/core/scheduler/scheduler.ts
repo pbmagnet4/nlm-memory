@@ -45,7 +45,9 @@ import { PgSessionStore } from "@core/storage/pg-session-store.js";
 import type { PgFactStore } from "@core/storage/pg-fact-store.js";
 import type { Fact, Signal } from "@shared/types.js";
 import { MAX_CLASSIFY_FAILURES, recordClassified, recordClassifiedPg, recordFailed, recordFailedPg, recordSkipped, recordSkippedPg, scanOnce, scanOncePg, type ScanPacing } from "./scan-once.js";
-import { runCheapChecksOnSqlite } from "@core/integrity/check-invariants.js";
+import type Database from "better-sqlite3";
+import type { Violation } from "@core/integrity/check-invariants.js";
+import { runCheapChecksOffLoop } from "@core/integrity/integrity-offloop.js";
 import { classifyAdaptive } from "@core/classifier/hierarchical-classify.js";
 import { isTransientLLMError } from "@core/classifier/transient-error.js";
 import { appendShadowLine, gatedClassification, type GateVerdict, type IngestGateMode } from "@core/classifier/ingest-gate.js";
@@ -56,7 +58,6 @@ import {
   withActiveJob,
   DEFAULT_SYNC_SLICE_THRESHOLD_MS as DEFAULT_LOOP_THRESHOLD_MS,
 } from "./loop-monitor.js";
-import { yieldToEventLoop } from "@core/util/yield-loop.js";
 import { bindSessionToWorkstream } from "@core/workstream/bind.js";
 import { parseWorkTopics, aliasToLabelMap } from "@core/workstream/work-topics.js";
 import { deriveScope } from "@core/scope/derive-scope.js";
@@ -192,6 +193,11 @@ export interface SchedulerOptions {
    *  false` (the default: NLM_RELEVANCE_JUDGE unset) costs one file read a
    *  tick and fires nothing. */
   readonly relevanceNightly?: { readonly enabled: () => boolean; readonly run: () => Promise<unknown> } | null;
+  /** T1770 integrity sweep runner. Defaults to the off-loop worker
+   *  (`runCheapChecksOffLoop`): file-backed SQLite opens a separate
+   *  read-only connection in a worker thread, `:memory:` falls back to the
+   *  direct path. Tests stub this to avoid spawning threads. */
+  readonly integrityRunner?: ((db: Database.Database) => Promise<ReadonlyArray<Violation>>) | null;
 }
 
 export interface IngestGate {
@@ -213,7 +219,7 @@ export interface TickReport {
 }
 
 export class ScanScheduler {
-  private readonly opts: Required<Omit<SchedulerOptions, "embedder" | "factStore" | "signalStore" | "installScope" | "exemplarStore" | "codeEmbedder" | "workstreams" | "classifierDescriptor" | "tenantId" | "ingestGate" | "diskGuard" | "relevanceNightly">> & {
+  private readonly opts: Required<Omit<SchedulerOptions, "embedder" | "factStore" | "signalStore" | "installScope" | "exemplarStore" | "codeEmbedder" | "workstreams" | "classifierDescriptor" | "tenantId" | "ingestGate" | "diskGuard" | "relevanceNightly" | "integrityRunner">> & {
     readonly tenantId: string;
     readonly embedder: LLMClient | null;
     readonly factStore: SqliteFactStore | PgFactStore | null;
@@ -226,6 +232,7 @@ export class ScanScheduler {
     readonly ingestGate: IngestGate | null;
     readonly diskGuard: { shouldSkip(job: string): Promise<boolean> } | null;
     readonly relevanceNightly: { readonly enabled: () => boolean; readonly run: () => Promise<unknown> } | null;
+    readonly integrityRunner: ((db: Database.Database) => Promise<ReadonlyArray<Violation>>) | null;
   };
   private readonly aliasToLabel: ReadonlyMap<string, string>;
   /** Periodic background passes (dream lane), run from the tick tail. */
@@ -268,6 +275,7 @@ export class ScanScheduler {
       loopThresholdMs: opts.loopThresholdMs ?? DEFAULT_LOOP_THRESHOLD_MS,
       diskGuard: opts.diskGuard ?? null,
       relevanceNightly: opts.relevanceNightly ?? null,
+      integrityRunner: opts.integrityRunner ?? null,
     };
     this.aliasToLabel = loadAliasToLabel();
 
@@ -445,9 +453,16 @@ export class ScanScheduler {
     const store = this.opts.store;
     const _pgPool = store instanceof PgSessionStore ? store.pool : null;
     const sqliteDb = store instanceof PgSessionStore ? null : store.rawDb();
+    // T1770: daily cheap-invariant sweep off the main JS loop. File-backed
+    // SQLite runs in a worker thread over a separate read-only connection
+    // (awaiting it yields the event loop, so HTTP/recall stay served); the
+    // `:memory:` fallback runs directly on the live handle. PG has no branch
+    // here and stays unaffected. Cadence (24 h marker, stamped only on
+    // success) and FAIL/error logging are unchanged; there is deliberately no
+    // `[loop] integrity-check` sync-slice line — nothing synchronous remains.
     if (!_pgPool && shouldRunIntegrityCheck(now)) {
       try {
-        const violations = await this.timeSync("integrity-check", () => runCheapChecksOnSqlite(sqliteDb!));
+        const violations = await (this.opts.integrityRunner ?? runCheapChecksOffLoop)(sqliteDb!);
         markIntegrityCheckRan(now);
         for (const v of violations) {
           this.opts.logger(`[integrity] FAIL ${v.id} count=${v.count} ${v.description}  run \`nlm doctor\` to inspect or \`nlm doctor --fix\` to repair`);
@@ -722,15 +737,6 @@ export class ScanScheduler {
     }
 
     return { inserted, gatedSkips, skippedLowConfidence, classifyFailures, storageFailures, chunksSeen, deferred };
-  }
-
-  /** Run a synchronous SQLite unit under the loop monitor, yielding to the
-   *  event loop first so an already-queued HTTP request gets a slice before the
-   *  block starts. A no-op wrapper when timing is off. */
-  private async timeSync<T>(name: string, fn: () => T): Promise<T> {
-    if (!this.timingEnabled) return this.timed(name, fn);
-    await yieldToEventLoop();
-    return this.timed(name, fn);
   }
 
   /** Pacing for the per-source scan loops (T1757). The yields are always on —
