@@ -1,5 +1,5 @@
 import { describe, it, expect, beforeEach, afterEach } from "vitest";
-import { mkdtempSync, rmSync, writeFileSync, appendFileSync, readFileSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync, appendFileSync, readFileSync, renameSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -574,5 +574,265 @@ describe("pruneSloState — stage sample retention cap", () => {
     expect(pruned.stageSamples[0]!.ts).toBe(stageSamples[100]!.ts);
     expect(pruned.stageSamples[pruned.stageSamples.length - 1]).toEqual(stageSamples[5_099]);
     expect(pruned.stageSamples.some((e) => e.ts < NOW - 7 * 24 * 3_600_000)).toBe(false);
+  });
+});
+
+// ── T1769: hook-log cursor restarts, legacy normalization, rotation ───
+
+describe("createSloMetricsStore — hook cursor (T1769)", () => {
+  let tmp: string;
+  let logPath: string;
+  let statePath: string;
+
+  beforeEach(() => {
+    tmp = mkdtempSync(join(tmpdir(), "nlm-slo-cursor-"));
+    logPath = join(tmp, "hook-log.jsonl");
+    statePath = join(tmp, "slo-metrics.json");
+  });
+  afterEach(() => rmSync(tmp, { recursive: true, force: true }));
+
+  function store() {
+    return createSloMetricsStore({ hookLogPath: logPath, statePath, now: () => NOW });
+  }
+
+  function persistedRecallEvent(tsMs: number, outcome: string): Record<string, unknown> {
+    return { ts: new Date(tsMs).toISOString(), outcome };
+  }
+
+  function writeLegacyState(recall: Record<string, unknown>[]): void {
+    writeFileSync(statePath, JSON.stringify({
+      schemaVersion: 1,
+      savedAt: new Date(NOW).toISOString(),
+      recall,
+      stalls: [],
+    }), "utf8");
+  }
+
+  function stripCursor(): void {
+    const raw = JSON.parse(readFileSync(statePath, "utf8")) as Record<string, unknown>;
+    delete raw.hookCursor;
+    writeFileSync(statePath, JSON.stringify(raw), "utf8");
+  }
+
+  it("a persisted cursor resumes without rereading; new lines still append", () => {
+    writeFileSync(logPath, [hookLine(NOW - HOUR, "ok"), hookLine(NOW - HOUR, "timeout")].join("\n") + "\n", "utf8");
+    const s = store();
+    expect(s.pollHookLog()).toBe(2);
+    s.persist();
+
+    const raw = JSON.parse(readFileSync(statePath, "utf8")) as {
+      hookCursor?: { dev: number; ino: number; offset: number };
+    };
+    expect(raw.hookCursor).toBeDefined();
+    expect(raw.hookCursor!.offset).toBeGreaterThan(0);
+
+    const s2 = store();
+    s2.load();
+    expect(s2.pollHookLog()).toBe(0); // resumes at the cursor: no reread
+    expect(s2.snapshot().recall).toHaveLength(2);
+
+    appendFileSync(logPath, hookLine(NOW - 60_000, "ok") + "\n", "utf8");
+    expect(s2.pollHookLog()).toBe(1);
+    expect(s2.snapshot().recall).toHaveLength(3);
+  });
+
+  it("valid-cursor tails preserve identical tuples: two genuinely identical raw lines stay two", () => {
+    const line = hookLine(NOW - HOUR, "ok");
+    writeFileSync(logPath, [line, line].join("\n") + "\n", "utf8");
+    const s = store();
+    expect(s.pollHookLog()).toBe(2);
+    expect(s.snapshot().recall).toEqual([
+      { ts: NOW - HOUR, outcome: "ok" },
+      { ts: NOW - HOUR, outcome: "ok" },
+    ]);
+    s.persist();
+    const s2 = store();
+    s2.load();
+    expect(s2.pollHookLog()).toBe(0);
+    expect(s2.snapshot().recall).toHaveLength(2);
+  });
+
+  it("legacy 3x persisted copies of one raw event normalize to 1", () => {
+    writeFileSync(logPath, hookLine(NOW - HOUR, "ok") + "\n", "utf8");
+    const a = persistedRecallEvent(NOW - HOUR, "ok");
+    writeLegacyState([a, a, a]); // deployed RC5 state: every restart re-appended
+    const s = store();
+    s.load();
+    expect(s.snapshot().recall).toEqual([{ ts: NOW - HOUR, outcome: "ok" }]); // collapsed at load
+    expect(s.pollHookLog()).toBe(1); // the one true raw line
+    expect(s.snapshot().recall).toEqual([{ ts: NOW - HOUR, outcome: "ok" }]);
+  });
+
+  it("legacy duplicates normalize at load even when the raw log is empty", () => {
+    writeFileSync(logPath, "", "utf8");
+    const a = persistedRecallEvent(NOW - HOUR, "ok");
+    writeLegacyState([a, a, a]);
+    const s = store();
+    s.load();
+    expect(s.snapshot().recall).toEqual([{ ts: NOW - HOUR, outcome: "ok" }]);
+    expect(s.pollHookLog()).toBe(0); // binds offset 0 over already-clean state
+    expect(s.snapshot().recall).toEqual([{ ts: NOW - HOUR, outcome: "ok" }]);
+  });
+
+  it("pending legacy reconciliation persists no cursor until complete lines are seen", () => {
+    const line = hookLine(NOW - HOUR, "ok");
+    writeFileSync(logPath, line.slice(0, 40), "utf8"); // partial only, no newline
+    const a = persistedRecallEvent(NOW - HOUR, "ok");
+    writeLegacyState([a, a]);
+    const s = store();
+    s.load();
+    expect(s.snapshot().recall).toEqual([{ ts: NOW - HOUR, outcome: "ok" }]);
+    expect(s.pollHookLog()).toBe(0); // held back: still pending
+    s.persist();
+    const raw = JSON.parse(readFileSync(statePath, "utf8")) as { hookCursor?: unknown };
+    expect(raw.hookCursor).toBeUndefined(); // a restart must re-arm, not trust offset 0
+    appendFileSync(logPath, line.slice(40) + "\n", "utf8");
+    expect(s.pollHookLog()).toBe(1);
+    expect(s.snapshot().recall).toEqual([{ ts: NOW - HOUR, outcome: "ok" }]);
+    s.persist();
+    const raw2 = JSON.parse(readFileSync(statePath, "utf8")) as { hookCursor?: unknown };
+    expect(raw2.hookCursor).toBeDefined();
+    const s2 = store();
+    s2.load();
+    expect(s2.pollHookLog()).toBe(0);
+    expect(s2.snapshot().recall).toEqual([{ ts: NOW - HOUR, outcome: "ok" }]);
+  });
+
+  it("legacy reread keeps raw multiplicity: two identical raw lines stay two", () => {
+    const line = hookLine(NOW - HOUR, "ok");
+    writeFileSync(logPath, [line, line].join("\n") + "\n", "utf8");
+    writeLegacyState([persistedRecallEvent(NOW - HOUR, "ok")]);
+    const s = store();
+    s.load();
+    expect(s.pollHookLog()).toBe(2);
+    expect(s.snapshot().recall).toEqual([
+      { ts: NOW - HOUR, outcome: "ok" },
+      { ts: NOW - HOUR, outcome: "ok" },
+    ]);
+  });
+
+  it("legacy rotated-out history collapses to one tuple per key", () => {
+    // X was duplicated by the old reread bug, Y is single; neither is in the
+    // raw log anymore (rotated out) while Z is the new raw line.
+    const x = persistedRecallEvent(NOW - 3 * HOUR, "ok");
+    const y = persistedRecallEvent(NOW - 2 * HOUR, "timeout");
+    writeFileSync(logPath, hookLine(NOW - HOUR, "skipped") + "\n", "utf8");
+    writeLegacyState([x, x, y]);
+    const s = store();
+    s.load();
+    expect(s.pollHookLog()).toBe(1);
+    expect(s.snapshot().recall).toEqual([
+      { ts: NOW - 3 * HOUR, outcome: "ok" },
+      { ts: NOW - 2 * HOUR, outcome: "timeout" },
+      { ts: NOW - HOUR, outcome: "skipped" },
+    ]);
+  });
+
+  it("a garbage hookCursor is treated as legacy, not trusted", () => {
+    writeFileSync(logPath, [hookLine(NOW - HOUR, "ok"), hookLine(NOW - 2 * HOUR, "timeout")].join("\n") + "\n", "utf8");
+    const s = store();
+    expect(s.pollHookLog()).toBe(2);
+    s.persist();
+    const raw = JSON.parse(readFileSync(statePath, "utf8")) as Record<string, unknown>;
+    raw.hookCursor = { dev: "x", ino: -1, offset: "y" };
+    writeFileSync(statePath, JSON.stringify(raw), "utf8");
+
+    const s2 = store();
+    s2.load();
+    expect(s2.pollHookLog()).toBe(2); // raw occurrence counts, not the garbage offset
+    expect(s2.snapshot().recall).toEqual([
+      { ts: NOW - HOUR, outcome: "ok" },
+      { ts: NOW - 2 * HOUR, outcome: "timeout" },
+    ]);
+  });
+
+  it("a rotated log (new inode) re-reads from zero and keeps history", () => {
+    writeFileSync(logPath, hookLine(NOW - HOUR, "timeout") + "\n", "utf8");
+    const s = store();
+    expect(s.pollHookLog()).toBe(1);
+    s.persist();
+
+    const rotated = join(tmp, "hook-log.jsonl.new");
+    writeFileSync(rotated, hookLine(NOW - 60_000, "ok") + "\n", "utf8");
+    renameSync(rotated, logPath); // new inode: the cursor must not apply
+
+    const s2 = store();
+    s2.load();
+    expect(s2.pollHookLog()).toBe(1);
+    expect(s2.snapshot().recall).toEqual([
+      { ts: NOW - HOUR, outcome: "timeout" },
+      { ts: NOW - 60_000, outcome: "ok" },
+    ]);
+  });
+
+  it("a truncated log (size < cursor) re-reads from the start", () => {
+    writeFileSync(logPath, [hookLine(NOW - HOUR, "timeout"), hookLine(NOW - 2 * HOUR, "ok")].join("\n") + "\n", "utf8");
+    const s = store();
+    expect(s.pollHookLog()).toBe(2);
+    s.persist();
+
+    writeFileSync(logPath, hookLine(NOW - 60_000, "skipped") + "\n", "utf8"); // shorter: truncation
+    const s2 = store();
+    s2.load();
+    expect(s2.pollHookLog()).toBe(1);
+    expect(s2.snapshot().recall).toEqual([
+      { ts: NOW - HOUR, outcome: "timeout" },
+      { ts: NOW - 2 * HOUR, outcome: "ok" },
+      { ts: NOW - 60_000, outcome: "skipped" },
+    ]);
+  });
+
+  it("malformed bytes do not desync the byte cursor across a restart", () => {
+    const bad = Buffer.concat([
+      Buffer.from([0xff, 0x0a]), // invalid byte on its own line, then newline
+      Buffer.from(hookLine(NOW - HOUR, "ok") + "\n", "utf8"),
+    ]);
+    writeFileSync(logPath, bad);
+    const s = store();
+    expect(s.pollHookLog()).toBe(1);
+    s.persist();
+
+    const s2 = store();
+    s2.load();
+    expect(s2.pollHookLog()).toBe(0); // exact byte resume: no reread, no duplicate
+    expect(s2.snapshot().recall).toEqual([{ ts: NOW - HOUR, outcome: "ok" }]);
+  });
+
+  it("a legacy partial trailing line stays armed until the line completes", () => {
+    const line = hookLine(NOW - HOUR, "ok");
+    writeFileSync(logPath, line.slice(0, 40), "utf8"); // mid-append, no newline
+    writeLegacyState([persistedRecallEvent(NOW - 2 * HOUR, "timeout")]);
+    const s = store();
+    s.load();
+    expect(s.pollHookLog()).toBe(0); // held back: normalization stays armed
+    expect(s.snapshot().recall).toEqual([{ ts: NOW - 2 * HOUR, outcome: "timeout" }]);
+    appendFileSync(logPath, line.slice(40) + "\n", "utf8");
+    expect(s.pollHookLog()).toBe(1);
+    expect(s.snapshot().recall).toEqual([
+      { ts: NOW - 2 * HOUR, outcome: "timeout" },
+      { ts: NOW - HOUR, outcome: "ok" },
+    ]);
+  });
+
+  it("stripCursor helper covers the pre-T1769 envelope: reread normalizes, then resumes", () => {
+    const line = hookLine(NOW - HOUR, "ok");
+    writeFileSync(logPath, [line, line].join("\n") + "\n", "utf8");
+    const s = store();
+    expect(s.pollHookLog()).toBe(2);
+    s.persist();
+    stripCursor(); // simulate a file written before T1769
+
+    const s2 = store();
+    s2.load();
+    expect(s2.pollHookLog()).toBe(2);
+    expect(s2.snapshot().recall).toHaveLength(2);
+    // Migration wrote no cursor yet; persisting now binds one.
+    s2.persist();
+    const raw = JSON.parse(readFileSync(statePath, "utf8")) as { hookCursor?: unknown };
+    expect(raw.hookCursor).toBeDefined();
+    const s3 = store();
+    s3.load();
+    expect(s3.pollHookLog()).toBe(0);
+    expect(s3.snapshot().recall).toHaveLength(2);
   });
 });
