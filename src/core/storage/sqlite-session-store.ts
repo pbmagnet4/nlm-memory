@@ -928,10 +928,14 @@ export class SqliteSessionStore implements SessionStore {
 
   /**
    * Lexical recall via the sessions_fts FTS5 index. BM25 column weights
-   * favour label over summary over body. Returns sessions ranked best-first
-   * with a positive score (the negated bm25() value — bm25 is more negative
-   * for better matches). User input is tokenized and rebuilt into a quoted
-   * OR query so FTS5 metacharacters cannot reach the MATCH parser.
+   * favour label over summary over body. Uses the native `rank` hot path
+   * (T1770): `rank MATCH 'bm25(...)'` configures the ranking function inside
+   * FTS5 and `ORDER BY rank ASC` lets the index return the best matches
+   * first, instead of computing `bm25()` per row and sorting on an output
+   * alias. Returns sessions ranked best-first with a positive score (the
+   * negated rank value — bm25 is more negative for better matches). User
+   * input is tokenized and rebuilt into a quoted OR query so FTS5
+   * metacharacters cannot reach the MATCH parser.
    */
   async keywordSearch(
     tenantId: string,
@@ -965,14 +969,15 @@ export class SqliteSessionStore implements SessionStore {
     const rows = this.db
       .prepare<unknown[], KeywordRow>(`
         SELECT s.id AS session_id,
-               -bm25(sessions_fts, 10.0, 4.0, 1.0) AS score
+               -rank AS score
         FROM sessions_fts
         JOIN sessions s ON s.rowid = sessions_fts.rowid
         WHERE sessions_fts MATCH ?
+          AND rank MATCH 'bm25(10.0, 4.0, 1.0)'
           ${statusFilter}
           ${wsFilter}
           AND ${tc.sql}
-        ORDER BY score DESC
+        ORDER BY rank ASC
         LIMIT ?
       `)
       .all(...params);
