@@ -102,6 +102,70 @@ describe("oldestFactEmbedPending", () => {
   });
 });
 
+describe("oldestFactEmbedPending eligibility (RC7 regression)", () => {
+  let dir: string;
+  let storage: SqliteStorage;
+
+  beforeEach(async () => {
+    dir = mkdtempSync(join(tmpdir(), "nlm-fact-elig-"));
+    storage = SqliteStorage.create({ dbPath: join(dir, "t.sqlite"), migrationsDir: MIGRATIONS });
+    await storage.init();
+    storage.sessions.insertSessionForTest(makeSession({ id: "cc_test_1" }));
+    const db = storage.rawDb();
+    for (const id of ["elig", "sup", "ret", "gone", "healed"]) {
+      db.prepare(
+        `INSERT INTO facts (id, kind, subject, predicate, value, source_session_id, confidence)
+         VALUES (?, 'decision', ?, 'uses', 'v', 'cc_test_1', 0.9)`,
+      ).run(id, `subj-${id}`);
+    }
+  });
+
+  afterEach(async () => {
+    await storage.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  /** Production shape: 1 active already embedded + 8 superseded missing. */
+  it("reads superseded, retired, deleted, and healed rows as idle, not backlog", async () => {
+    const db = storage.rawDb();
+    for (const id of ["elig", "sup", "ret", "gone", "healed"]) {
+      storage.facts.markEmbedPending(id, "boom");
+    }
+    db.prepare("UPDATE fact_embed_pending SET created_at = '2026-11-29T10:00:00Z'").run();
+    // 8x superseded shape: mark them superseded after queueing.
+    db.prepare("UPDATE facts SET superseded_by = 'elig' WHERE id IN ('sup')").run();
+    db.prepare("UPDATE facts SET retired_at = datetime('now') WHERE id = 'ret'").run();
+    // Deleted fact: the FK cascade removes its pending row.
+    db.prepare("DELETE FROM facts WHERE id = 'gone'").run();
+    // Healed fact: vector present with a stale pending row beside it.
+    await storage.facts.upsertEmbedding(DEFAULT_TEAM_ID, "healed", vector());
+    db.prepare(
+      `INSERT INTO fact_embed_pending (fact_id, attempts, last_error, next_attempt_at, created_at)
+       VALUES ('healed', 1, 'stale', '2026-11-29T12:00:00Z', '2026-11-29T09:00:00Z')`,
+    ).run();
+    // The one eligible pending row is embedded too: nothing due, nothing aging.
+    await storage.facts.upsertEmbedding(DEFAULT_TEAM_ID, "elig", vector());
+    // upsertEmbedding deletes the pending row; re-add it stale to prove the
+    // vector check excludes it even with an old enqueue time.
+    db.prepare(
+      `INSERT INTO fact_embed_pending (fact_id, attempts, last_error, next_attempt_at, created_at)
+       VALUES ('elig', 1, 'stale', '2026-11-29T12:00:00Z', '2026-11-29T08:00:00Z')`,
+    ).run();
+    expect(oldestFactEmbedPending(db)).toEqual({ pending: 0, oldestAt: null });
+  });
+
+  it("exclusion contrast: older ineligible rows never mask the eligible oldest", () => {
+    const db = storage.rawDb();
+    for (const id of ["elig", "sup"]) storage.facts.markEmbedPending(id, "boom");
+    db.prepare("UPDATE fact_embed_pending SET created_at = '2026-11-29T11:00:00Z' WHERE fact_id = 'elig'").run();
+    db.prepare("UPDATE fact_embed_pending SET created_at = '2026-11-29T09:00:00Z' WHERE fact_id = 'sup'").run();
+    db.prepare("UPDATE facts SET superseded_by = 'elig' WHERE id = 'sup'").run();
+    // The superseded row is two hours older but ineligible: the eligible
+    // 11:00 row sets the age, matching the sweep's due set.
+    expect(oldestFactEmbedPending(db)).toEqual({ pending: 1, oldestAt: "2026-11-29T11:00:00Z" });
+  });
+});
+
 describe("oldestChunkEmbedPending", () => {
   let dir: string;
   let storage: SqliteStorage;

@@ -174,11 +174,19 @@ export function normalizeDbTimestamp(value: string | Date | null | undefined): s
 const STILL_MISSING_SQLITE =
   "NOT EXISTS (SELECT 1 FROM fact_embeddings_rowids r WHERE r.id = p.fact_id)";
 
+// Recall-eligibility, matching the retry sweep's listFactsDueForEmbedding:
+// superseded, retired, and deleted facts are never due, so they must never
+// age the alert. The JOIN is on the facts primary key (indexed); deleted
+// facts additionally vanish via the FK cascade, and the JOIN excludes any
+// orphan that survives it.
+const ELIGIBLE_SQLITE = `JOIN facts f ON f.id = p.fact_id
+  WHERE f.superseded_by IS NULL AND f.retired_at IS NULL`;
+
 export function oldestFactEmbedPending(db: Database.Database): PendingBacklogAge {
   const row = db
     .prepare<[], { n: number; oldest: string | null }>(
       `SELECT COUNT(*) AS n, MIN(p.created_at) AS oldest
-       FROM fact_embed_pending p WHERE ${STILL_MISSING_SQLITE}`,
+       FROM fact_embed_pending p ${ELIGIBLE_SQLITE} AND ${STILL_MISSING_SQLITE}`,
     )
     .get();
   return { pending: row?.n ?? 0, oldestAt: normalizeDbTimestamp(row?.oldest ?? null) };
@@ -189,7 +197,9 @@ export async function oldestFactEmbedPendingOnPg(pool: Pool): Promise<PendingBac
   const res = await pool.query<{ n: string; oldest: string | Date | null }>(
     `SELECT COUNT(*) AS n, MIN(p.created_at) AS oldest
      FROM fact_embed_pending p
-     WHERE NOT EXISTS (SELECT 1 FROM fact_embeddings e WHERE e.fact_id = p.fact_id)`,
+     JOIN facts f ON f.id = p.fact_id
+     WHERE f.superseded_by IS NULL AND f.retired_at IS NULL
+       AND NOT EXISTS (SELECT 1 FROM fact_embeddings e WHERE e.fact_id = p.fact_id)`,
   );
   const row = res.rows[0];
   return { pending: Number(row?.n ?? 0), oldestAt: normalizeDbTimestamp(row?.oldest ?? null) };
