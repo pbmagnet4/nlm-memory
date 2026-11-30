@@ -25,7 +25,7 @@ NLM indexes AI sessions into a local searchable store. Recover an earlier decisi
 | Channel | What you can use |
 |---|---|
 | **Stable npm: 0.21.20** | Cross-runtime session capture, bounded session/context recall, source expansion and an editable timeline. [Release notes](https://github.com/pbmagnet4/nlm-memory/releases/tag/v0.21.20). |
-| **Source version: 0.21.21-rc.8** | Canonical property catalogs, explicit fact/session associations, repository-origin session references and property-filtered recall. `npm view nlm-memory dist-tags` lists what is available; `npm install -g nlm-memory@next` opts into the prerelease track. Stable npm does not contain these features. |
+| **Source version: 0.21.21-rc.9** | Canonical property catalogs, explicit fact/session associations, repository-origin session references and property-filtered recall. `npm view nlm-memory dist-tags` lists what is available; `npm install -g nlm-memory@next` opts into the prerelease track. Stable npm does not contain these features. |
 | **Experimental, disabled by default** | Automatic fact ownership and entity-name session associations. Evaluation found wrong-project matches; neither a subject label nor a project name inside a quote reliably proves ownership. |
 
 [Full status and upgrade notes](docs/release-status.md). Source availability is not a promise that an experimental feature has passed its evaluation gate.
