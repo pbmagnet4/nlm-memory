@@ -76,6 +76,17 @@ describe("dream settings — env seeding", () => {
     expect(dreamSettingsFromEnv({ NLM_DREAM_MODEL: "   " }).model).toBe(DEFAULT_DREAM_MODEL);
   });
 
+  it("T2488: NLM_CLASSIFIER_MODEL is the dream fallback when NLM_DREAM_MODEL is unset (explicit literal)", () => {
+    // Pins the LiteLLM alias as a literal so the seed cannot follow a bad
+    // DEFAULT_DREAM_MODEL constant; explicit dream env still wins.
+    expect(dreamSettingsFromEnv({ NLM_CLASSIFIER_MODEL: "litellm-classifier" }).model).toBe("litellm-classifier");
+    expect(
+      dreamSettingsFromEnv({ NLM_DREAM_MODEL: "dream-explicit", NLM_CLASSIFIER_MODEL: "litellm-classifier" }).model,
+    ).toBe("dream-explicit");
+    expect(dreamSettingsFromEnv({ NLM_DREAM_MODEL: "   ", NLM_CLASSIFIER_MODEL: "  " }).model).toBe(DEFAULT_DREAM_MODEL);
+    expect(dreamSettingsFromEnv({}).model).toBe(DEFAULT_DREAM_MODEL);
+  });
+
   it("passes seed enabled only on 1/true", () => {
     const on = dreamSettingsFromEnv({ NLM_DREAM_CONTRADICTION_PASS: "1", NLM_DREAM_DEDUP_PASS: "true" });
     expect(on.contradiction.enabled).toBe(true);

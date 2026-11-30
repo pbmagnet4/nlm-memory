@@ -1,5 +1,6 @@
 import { describe, it, expect, vi, afterEach } from "vitest";
 import {
+  CLASSIFIER_MODEL_ENV,
   DEFAULT_DREAM_MODEL,
   DREAM_MODEL_ENV,
   DreamJudgeError,
@@ -109,6 +110,21 @@ describe("dream judge", () => {
     expect(dreamModelFromEnv({ [DREAM_MODEL_ENV]: "env-model" })).toBe("env-model");
     expect(dreamModelFromEnv({ [DREAM_MODEL_ENV]: "  " })).toBe(DEFAULT_DREAM_MODEL);
     expect(dreamModelFromEnv({})).toBe(DEFAULT_DREAM_MODEL);
+  });
+
+  it("T2488: fresh LiteLLM install follows the configured classifier slot (explicit literal)", async () => {
+    // Regression pins the real LiteLLM alias as a literal, so it cannot
+    // follow a bad DEFAULT_DREAM_MODEL constant back to the direct-oMLX id.
+    expect(dreamModelFromEnv({ [CLASSIFIER_MODEL_ENV]: "litellm-classifier" })).toBe("litellm-classifier");
+    expect(dreamModelFromEnv({ [DREAM_MODEL_ENV]: "dream-explicit", [CLASSIFIER_MODEL_ENV]: "litellm-classifier" })).toBe(
+      "dream-explicit",
+    );
+    expect(dreamModelFromEnv({ [DREAM_MODEL_ENV]: "  ", [CLASSIFIER_MODEL_ENV]: "  " })).toBe(DEFAULT_DREAM_MODEL);
+
+    const { llm, calls } = stubLlm(VERDICT("still-true"));
+    const judgement = await judgeDreamFact({ llm, env: { [CLASSIFIER_MODEL_ENV]: "litellm-classifier" } }, "fact", "excerpt");
+    expect(judgement.model).toBe("litellm-classifier");
+    expect(calls[0]!.opts).toMatchObject({ model: "litellm-classifier" });
   });
 
   it("sends the no-thinking chat options and never reaches the network", async () => {

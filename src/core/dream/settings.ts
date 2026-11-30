@@ -34,7 +34,7 @@
  *    the current settings through the returned objects.
  */
 
-import { DEFAULT_DREAM_MODEL, DREAM_MODEL_ENV } from "./judge.js";
+import { CLASSIFIER_MODEL_ENV, DEFAULT_DREAM_MODEL, DREAM_MODEL_ENV } from "./judge.js";
 import { MAX_PROMOTION_BYTES, MAX_PROMOTION_LINES, MIN_CORROBORATION } from "./promotion.js";
 import type { DreamSettingsStore } from "@ports/dream-settings-store.js";
 
@@ -163,11 +163,15 @@ function applyModeFromEnv(raw: string | undefined): DreamApplyMode {
   return flagEnabled(raw) ? "apply" : "dry-run";
 }
 
-/** The dream model: NLM_DREAM_MODEL when non-blank, else the default — same
- *  rule as dreamModelFromEnv in judge.ts. */
+/** The dream model: NLM_DREAM_MODEL when non-blank, else NLM_CLASSIFIER_MODEL
+ *  when non-blank (fresh LiteLLM installs talk to the configured classifier
+ *  slot), else the default — same rule as dreamModelFromEnv in judge.ts. */
 export function dreamModelSettingFromEnv(env: EnvLike): string {
   const raw = (env[DREAM_MODEL_ENV] ?? "").trim();
-  return raw.length > 0 ? raw : DEFAULT_DREAM_MODEL;
+  if (raw.length > 0) return raw;
+  const classifier = (env[CLASSIFIER_MODEL_ENV] ?? "").trim();
+  if (classifier.length > 0) return classifier;
+  return DEFAULT_DREAM_MODEL;
 }
 
 function basePassSettings(env: EnvLike, opts: {
