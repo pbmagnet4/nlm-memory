@@ -5,6 +5,12 @@
  * cap stops the batch and counts as shed, not as a failure). After
  * MAX_CHUNK_EMBED_ATTEMPTS failures a chunk is no longer retried but stays in
  * the table, and `nlm doctor` reports it.
+ *
+ * The sweep stops there by design: an embedder outage longer than the backoff
+ * window exhausts chunks, and only an operator who knows the lane is healthy
+ * again should spend a second attempt budget on them. `requeueExhaustedChunks`
+ * is that explicit step — it requeues capped rows and leaves the embedding to
+ * the daemon sweep, so no second embedder ever races the daemon's.
  */
 
 import type Database from "better-sqlite3";
@@ -22,6 +28,26 @@ export interface ChunkRef {
 export interface StuckChunk extends ChunkRef {
   readonly attempts: number;
   readonly lastError: string | null;
+}
+
+/**
+ * Storage side of the operator requeue, implemented by the SQLite and Postgres
+ * session stores alongside `ChunkRetryStore`.
+ */
+export interface ChunkRequeueStore {
+  /**
+   * Capped rows still waiting for a vector, oldest-capped first, at most
+   * `limit`. A row whose chunk was mapped since (healthy vector) is not a
+   * candidate, so a requeue can never rewrite a good vector.
+   */
+  listExhaustedChunkEmbeds(tenantId: string, limit: number, sessionId?: string): ReadonlyArray<StuckChunk> | Promise<ReadonlyArray<StuckChunk>>;
+  /**
+   * Hand `limit` of those rows back their attempt budget and make them due now,
+   * in one statement. Returns how many rows it actually requeued. Rows already
+   * requeued (attempts < cap) do not match, so a repeated apply is a no-op for
+   * them.
+   */
+  requeueExhaustedChunkEmbeds(tenantId: string, limit: number, now: Date, sessionId?: string): number | Promise<number>;
 }
 
 /** Storage side of the sweep, implemented by the SQLite and Postgres session stores. */
@@ -103,4 +129,48 @@ export function stuckChunksOnSqlite(db: Database.Database): StuckChunk[] {
 
 export async function stuckChunksOnPg(pool: Pool): Promise<StuckChunk[]> {
   return (await pool.query<StuckRow>(STUCK_SQL)).rows.map(toStuck);
+}
+
+/** Chunks per requeue run. An operator raising it is asking for a broader pass. */
+export const CHUNK_REQUEUE_DEFAULT_LIMIT = 50;
+
+export interface ChunkRequeueOptions {
+  readonly store: ChunkRequeueStore;
+  readonly tenantId: string;
+  /** False only on an explicit `--apply`; a dry run writes nothing. */
+  readonly dryRun?: boolean;
+  readonly limit?: number;
+  /** Restrict the run to one session (a copy-of-a-backup verification run). */
+  readonly sessionId?: string;
+  readonly now?: () => Date;
+}
+
+export interface ChunkRequeueReport {
+  readonly dryRun: boolean;
+  readonly tenantId: string;
+  readonly limit: number;
+  /** Capped rows the run found, at most `limit` — so `candidates === limit` means more may remain. */
+  readonly candidates: number;
+  /** Rows whose attempt budget was reset. Embedding itself is the daemon sweep's job, so this run repairs nothing. */
+  readonly queued: number;
+  readonly chunks: ReadonlyArray<StuckChunk>;
+}
+
+/**
+ * Give chunks stranded at the attempt cap a fresh attempt budget so the
+ * daemon's sweep re-embeds them. Nothing is embedded here, no vector is
+ * written or deleted, and the row set is bounded, tenant-scoped and optional
+ * per-session. Run it again after a lane comes back for the rows that failed
+ * again; rows the sweep has since embedded are no longer candidates.
+ */
+export async function requeueExhaustedChunks(opts: ChunkRequeueOptions): Promise<ChunkRequeueReport> {
+  const limit = opts.limit ?? CHUNK_REQUEUE_DEFAULT_LIMIT;
+  if (!Number.isInteger(limit) || limit < 1) throw new Error(`requeueExhaustedChunks: limit must be a positive integer, got ${limit}`);
+  const dryRun = opts.dryRun ?? true;
+  const now = opts.now ?? (() => new Date());
+  const chunks = await opts.store.listExhaustedChunkEmbeds(opts.tenantId, limit, opts.sessionId);
+  const queued = dryRun || chunks.length === 0
+    ? 0
+    : await opts.store.requeueExhaustedChunkEmbeds(opts.tenantId, limit, now(), opts.sessionId);
+  return { dryRun, tenantId: opts.tenantId, limit, candidates: chunks.length, queued, chunks };
 }
