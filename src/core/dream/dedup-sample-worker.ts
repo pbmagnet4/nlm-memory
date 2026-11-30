@@ -16,20 +16,24 @@ import Database from "better-sqlite3";
 import { sampleActiveFactsSqlite } from "./dedup-pass.js";
 
 let db: Database.Database | null = null;
+let reply: { facts: ReturnType<typeof sampleActiveFactsSqlite> } | { error: string };
 try {
   const opened = new Database(workerData.dbPath, { readonly: true, fileMustExist: true });
   db = opened;
   opened.pragma("query_only = ON");
-  const facts = sampleActiveFactsSqlite(opened, workerData.tenantId, workerData.limit);
-  parentPort!.postMessage({ facts });
+  reply = { facts: sampleActiveFactsSqlite(opened, workerData.tenantId, workerData.limit) };
 } catch (e) {
-  parentPort!.postMessage({
+  reply = {
     error: e instanceof Error ? e.message : String(e),
-  });
+  };
 } finally {
   try {
     db?.close();
   } catch {
-    // Close is best-effort: the reply above already carries the outcome.
+    // Close is best-effort: the reply below already carries the outcome.
   }
 }
+// Reply only after the close: the parent terminates upon reply, so a
+// close still in progress at reply time races that terminate. A stuck
+// close is bounded by the caller's deadline, which settles the run.
+parentPort!.postMessage(reply);
