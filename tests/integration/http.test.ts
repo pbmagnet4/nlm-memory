@@ -3,7 +3,7 @@
  * a real SqliteSessionStore + RecallService. No network, no port binding.
  */
 
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -26,6 +26,7 @@ import { makeSession } from "../fixtures/sessions.js";
 import { FixedEmbedder, StubClassifier, StubEmbedder } from "../fixtures/llm-stubs.js";
 import { DEFAULT_TEAM_ID } from "../../src/core/tenancy/default-team.js";
 import { hashTeamToken } from "../../src/core/tenancy/team-auth.js";
+import { makeOwnerOnlyBackupScratchDir } from "../../src/core/storage/db-restore.js";
 
 const MIGRATIONS_DIR = resolve(__dirname, "../../migrations");
 
@@ -585,6 +586,16 @@ describe("HTTP adapter", () => {
   });
 });
 
+const listScratchFiles = (dir: string): string[] =>
+  readdirSync(dir).filter((f) => f.startsWith(".backup-"));
+
+async function waitForScratchCleanup(dir: string, timeoutMs = 5000): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (listScratchFiles(dir).length > 0 && Date.now() < deadline) {
+    await new Promise((r) => setTimeout(r, 25));
+  }
+}
+
 describe("HTTP adapter — data management", () => {
   let tmp: string;
   let dbPath: string;
@@ -643,6 +654,86 @@ describe("HTTP adapter — data management", () => {
     // SQLite files start with the "SQLite format 3\0" magic header.
     expect(bytes.subarray(0, 15).toString("latin1")).toBe("SQLite format 3");
     expect(bytes.length).toBeGreaterThan(0);
+  });
+
+  it("GET /api/data/backup serves the full file with bounded streaming headers", async () => {
+    const res = await app.request("/api/data/backup");
+    expect(res.status).toBe(200);
+    expect(res.headers.get("content-type")).toBe("application/x-sqlite3");
+    const bytes = Buffer.from(await res.arrayBuffer());
+    expect(bytes.subarray(0, 15).toString("latin1")).toBe("SQLite format 3");
+    expect(res.headers.get("content-length")).toBe(String(bytes.length));
+  });
+
+  it("GET /api/data/backup leaves no scratch file behind after a full download", async () => {
+    const res = await app.request("/api/data/backup");
+    expect(res.status).toBe(200);
+    expect(Buffer.from(await res.arrayBuffer()).length).toBeGreaterThan(0);
+    await waitForScratchCleanup(tmp);
+    expect(listScratchFiles(tmp)).toEqual([]);
+  });
+
+  it("GET /api/data/backup removes its scratch file when the client cancels mid-stream", async () => {
+    const res = await app.request("/api/data/backup");
+    expect(res.status).toBe(200);
+    const reader = res.body!.getReader();
+    const first = await reader.read();
+    expect(first.done).toBe(false);
+    expect((first.value as Uint8Array).length).toBeGreaterThan(0);
+    await reader.cancel();
+    await waitForScratchCleanup(tmp);
+    expect(listScratchFiles(tmp)).toEqual([]);
+  });
+
+  it("an already-aborted request cleans up and keeps the JSON error contract", async () => {
+    const ctl = new AbortController();
+    ctl.abort();
+    const res = await app.request("/api/data/backup", { signal: ctl.signal });
+    expect(res.status).toBe(500);
+    expect((await res.json()) as { error: string }).toMatchObject({
+      error: expect.stringContaining("disconnected"),
+    });
+    await waitForScratchCleanup(tmp);
+    expect(listScratchFiles(tmp)).toEqual([]);
+  });
+
+  it("makeOwnerOnlyBackupScratchDir is unique per call and owner-only", () => {
+    const a = makeOwnerOnlyBackupScratchDir(dbPath);
+    const b = makeOwnerOnlyBackupScratchDir(dbPath);
+    try {
+      expect(a).not.toBe(b);
+      expect(statSync(a).mode & 0o777).toBe(0o700);
+      expect(statSync(b).mode & 0o777).toBe(0o700);
+    } finally {
+      rmSync(a, { recursive: true, force: true });
+      rmSync(b, { recursive: true, force: true });
+    }
+  });
+
+  it("network disconnect aborts the download and removes the scratch dir", async () => {
+    // Bloat the store so the download cannot finish before we kill it:
+    // with the body held unread, backpressure stalls the server mid-stream
+    // and the scratch dir stays observable while the download is in flight.
+    store.insertSessionForTest(makeSession({ id: "sess_big", summary: "y".repeat(10 * 1024 * 1024) }));
+    const { serve } = await import("@hono/node-server");
+    const server = serve({ fetch: app.fetch, port: 0, hostname: "127.0.0.1" });
+    await new Promise<void>((resolve) => server.once("listening", resolve));
+    try {
+      const address = server.address();
+      const port = typeof address === "object" && address !== null ? address.port : 0;
+      const ctl = new AbortController();
+      const res = await fetch(`http://127.0.0.1:${port}/api/data/backup`, { signal: ctl.signal });
+      expect(res.status).toBe(200);
+      expect(listScratchFiles(tmp).length).toBe(1);
+      // A real socket teardown (not app.request cancellation) must tear the
+      // file stream down and remove the scratch dir.
+      ctl.abort();
+      await res.body?.cancel().catch(() => undefined);
+      await waitForScratchCleanup(tmp);
+      expect(listScratchFiles(tmp)).toEqual([]);
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
   });
 
   it("POST /api/data/restore stages a valid backup and reports restartRequired", async () => {

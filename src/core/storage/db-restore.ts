@@ -13,7 +13,7 @@
  */
 
 import Database from "better-sqlite3";
-import { chmodSync, existsSync, renameSync, rmSync, statSync } from "node:fs";
+import { chmodSync, existsSync, mkdtempSync, renameSync, rmSync, statSync } from "node:fs";
 import { dirname, join } from "node:path";
 
 export const PENDING_SUFFIX = ".restore-pending";
@@ -129,7 +129,37 @@ export function vacuumSnapshot(db: Database.Database, destPath: string): number 
   return statSync(destPath).size;
 }
 
+/**
+ * Write a live-consistent snapshot of `db` to a fresh file via the online
+ * backup API (`db.backup()`), which copies page-by-page and yields to the
+ * event loop between steps — unlike the synchronous `VACUUM INTO` above,
+ * the loop stays responsive throughout, even on multi-GB stores. Returns
+ * the snapshot's size in bytes.
+ */
+export async function onlineBackupSnapshot(db: Database.Database, destPath: string): Promise<number> {
+  rmSync(destPath, { force: true });
+  await db.backup(destPath);
+  chmodSync(destPath, 0o600);
+  return statSync(destPath).size;
+}
+
 /** Scratch path for a backup snapshot, alongside the DB so rename stays atomic. */
 export function snapshotScratchPath(dbPath: string): string {
   return join(dirname(dbPath), `.backup-${process.pid}-${Date.now()}.sqlite`);
+}
+
+/**
+ * Create a unique, owner-only scratch directory for a single HTTP backup
+ * download, alongside the DB. `mkdtemp` yields a unique name (so concurrent
+ * downloads never share it) and creates it mode 0700; the explicit chmod
+ * pins that down regardless of platform defaults. The backup file lives
+ * *inside* this directory, so even though SQLite creates it with
+ * process-umask permissions before our chmod runs, nobody but the owner
+ * can traverse the directory at any point — the pre-chmod exposure window
+ * is closed. Callers remove the whole directory when done.
+ */
+export function makeOwnerOnlyBackupScratchDir(dbPath: string): string {
+  const dir = mkdtempSync(join(dirname(dbPath), `.backup-${process.pid}-`));
+  chmodSync(dir, 0o700);
+  return dir;
 }
