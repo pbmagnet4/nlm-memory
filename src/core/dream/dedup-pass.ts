@@ -24,6 +24,12 @@
  *    repeat losers, and a fact that lost since sampling simply no longer
  *    appears in the active slice.
  *
+ * Sampling leaves the main thread (T1770): on a file-backed database the
+ * query above runs in a one-shot worker over its own read-only connection
+ * (`sampleActiveFactsOffLoop`), because 22–33 ms of warm SQLite is 22–33 ms
+ * the daemon cannot spend inside a tick — and 501 ms on a cold page cache.
+ * Applying stays on this thread; only the read moves.
+ *
  * Scheduler wiring: this module owns the pass logic; the run policy
  * (enabled, cadence, sample, apply mode) is resolved through the dreaming
  * settings module (dream/settings.ts) — the single home of the NLM_DREAM_*
@@ -36,6 +42,7 @@ import type Database from "better-sqlite3";
 import type { FactStore } from "@ports/fact-store.js";
 import { DEFAULT_TEAM_ID } from "@core/tenancy/default-team.js";
 import { tenantClause } from "@core/tenancy/tenant-clause.js";
+import { fileBackedDbPath, runOneShotWorker } from "@core/storage/one-shot-worker.js";
 import { appendFactSupersedence } from "@core/storage/supersedence-log.js";
 import {
   proposeFactMerges,
@@ -175,6 +182,59 @@ export function sampleActiveFactsSqlite(
   }));
 }
 
+/** Bounded worker deadline for the sampler, matching the integrity sweep's
+ *  (T1770): the sample is 22–33 ms warm and 501 ms cold on a 2.1 GB corpus,
+ *  so 30 s is headroom, not a budget — its job is to guarantee a wedged
+ *  worker can never stall the dream lane forever. */
+export const DEDUP_SAMPLE_WORKER_TIMEOUT_MS = 30_000;
+
+export interface DedupSampleOffLoopOptions {
+  /** Override for tests. Defaults to DEDUP_SAMPLE_WORKER_TIMEOUT_MS. */
+  readonly timeoutMs?: number;
+}
+
+interface SampleWorkerReply {
+  readonly facts?: ReadonlyArray<DedupFact>;
+  readonly error?: string;
+}
+
+/**
+ * Read a sample off the main thread when the database is file-backed: a
+ * one-shot worker runs {@link sampleActiveFactsSqlite} on a separate
+ * read-only connection, so the exact same SQL, corroboration join and tenant
+ * clause serve both paths. In-memory (`:memory:`) databases cannot be opened
+ * from a second connection and read directly on `db` instead.
+ *
+ * Worker-level failures (spawn/exit/error reply/timeout) reject: a pass that
+ * never sampled must not record a run, so the scheduler logs the failure and
+ * retries on its next tick.
+ */
+export function sampleActiveFactsOffLoop(
+  db: Database.Database,
+  tenantId: string,
+  limit: number,
+  opts?: DedupSampleOffLoopOptions,
+): Promise<ReadonlyArray<DedupFact>> {
+  const dbPath = fileBackedDbPath(db);
+  if (dbPath === null) {
+    try {
+      return Promise.resolve(sampleActiveFactsSqlite(db, tenantId, limit));
+    } catch (e) {
+      return Promise.reject(e instanceof Error ? e : new Error(String(e)));
+    }
+  }
+  return runOneShotWorker<SampleWorkerReply, ReadonlyArray<DedupFact>>(import.meta.url, {
+    entryFile: "./dedup-sample-worker.js",
+    workerData: { dbPath, tenantId, limit },
+    label: "dedup sample worker",
+    timeoutMs: opts?.timeoutMs ?? DEDUP_SAMPLE_WORKER_TIMEOUT_MS,
+    reply: (message) => {
+      if (message.error !== undefined) throw new Error(message.error);
+      return message.facts ?? [];
+    },
+  });
+}
+
 /**
  * Run one dedup pass. Pure w.r.t. the given deps: with apply false nothing
  * anywhere is written; with apply true only proposed losers are superseded,
@@ -271,8 +331,9 @@ export interface DedupPassRegistration {
  * too. A disabled pass registers but its run returns early without
  * writing or recording anything. Every completed run logs its one-line
  * summary and records it in the settings module's last-run registry. A
- * pass failure is logged, never thrown — dreaming must not break
- * ingestion ticks.
+ * sampling failure propagates instead of being logged here: the scheduler
+ * catches it, logs it, and leaves the pass unstamped so the next tick
+ * retries rather than waiting out a whole cadence slot.
  */
 export function registerDedupPass(reg: DedupPassRegistration): void {
   const log = reg.logger ?? ((msg: string) => console.error(msg));
@@ -298,7 +359,7 @@ export function registerDedupPass(reg: DedupPassRegistration): void {
         facts: reg.factStore!,
         apply,
         sampleSize: live.dedup.sampleSize,
-        sampleFacts: (limit) => Promise.resolve(sampleActiveFactsSqlite(db, tenantId, limit)),
+        sampleFacts: (limit) => sampleActiveFactsOffLoop(db, tenantId, limit),
         logger: log,
       });
       const summary =
