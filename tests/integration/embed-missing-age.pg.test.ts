@@ -98,4 +98,43 @@ describe.skipIf(!PG_TEST_URL)("pending backlog age (PostgreSQL)", () => {
     expect(await oldestFactEmbedPendingOnPg(pool)).toEqual({ pending: 0, oldestAt: null });
     expect(await oldestChunkEmbedPendingOnPg(pool)).toEqual({ pending: 0, oldestAt: null });
   });
+
+  it("facts: superseded, retired, deleted, and healed rows read as idle, not backlog", async () => {
+    for (const id of ["elig", "sup", "ret", "gone", "healed"]) await insertFact(pool, id);
+    for (const id of ["elig", "sup", "ret", "gone", "healed"]) {
+      await storage.facts.markEmbedPending(id, "boom");
+    }
+    await pool.query("UPDATE fact_embed_pending SET created_at = '2026-11-29T10:00:00Z'");
+    await pool.query("UPDATE facts SET superseded_by = 'elig' WHERE id = 'sup'");
+    await pool.query("UPDATE facts SET retired_at = '2026-11-29T10:00:00Z' WHERE id = 'ret'");
+    // Deleted fact: the FK cascade removes its pending row.
+    await pool.query("DELETE FROM facts WHERE id = 'gone'");
+    // Healed and eligible facts carry vectors; stale pending rows beside
+    // them must not age the alert. The rows already exist from markEmbedPending
+    // above — backdate them instead of re-inserting (PK).
+    const vec = `[${Array.from({ length: 768 }, (_, i) => (i === 0 ? 1 : 0)).join(",")}]`;
+    for (const id of ["healed", "elig"]) {
+      await pool.query(`INSERT INTO fact_embeddings (fact_id, embedding) VALUES ($1, $2::vector)`, [id, vec]);
+    }
+    await pool.query(
+      "UPDATE fact_embed_pending SET created_at = '2026-11-29T08:00:00Z' WHERE fact_id IN ('healed', 'elig')",
+    );
+    expect(await oldestFactEmbedPendingOnPg(pool)).toEqual({ pending: 0, oldestAt: null });
+  });
+
+  it("facts: older ineligible rows never mask the eligible oldest", async () => {
+    await insertFact(pool, "elig");
+    await insertFact(pool, "sup");
+    await storage.facts.markEmbedPending("elig", "boom");
+    await storage.facts.markEmbedPending("sup", "boom");
+    await pool.query("UPDATE fact_embed_pending SET created_at = '2026-11-29T11:00:00Z' WHERE fact_id = 'elig'");
+    await pool.query("UPDATE fact_embed_pending SET created_at = '2026-11-29T09:00:00Z' WHERE fact_id = 'sup'");
+    await pool.query("UPDATE facts SET superseded_by = 'elig' WHERE id = 'sup'");
+    // created_at is timestamptz: round-trips as a Date, so strict ISO
+    // carries millis (unlike TEXT facts.created_at).
+    expect(await oldestFactEmbedPendingOnPg(pool)).toEqual({
+      pending: 1,
+      oldestAt: "2026-11-29T11:00:00.000Z",
+    });
+  });
 });
