@@ -20,7 +20,7 @@ import { runMigrations } from "../../../../src/core/storage/migrate.js";
 import { ScanScheduler } from "../../../../src/core/scheduler/scheduler.js";
 import { PgSessionStore } from "../../../../src/core/storage/pg-session-store.js";
 import { SqliteStorage } from "../../../../src/core/storage/sqlite-storage.js";
-import { runCheapChecksOffLoop } from "../../../../src/core/integrity/integrity-offloop.js";
+import { INTEGRITY_WORKER_TIMEOUT_MS, runCheapChecksOffLoop } from "../../../../src/core/integrity/integrity-offloop.js";
 import { runCheapChecksOnSqlite } from "../../../../src/core/integrity/check-invariants.js";
 import { makeSession } from "../../../fixtures/sessions.js";
 
@@ -95,6 +95,41 @@ describe("runCheapChecksOffLoop", () => {
       expect(viaOffLoop.find((v) => v.id === "I1")).toBeDefined();
     } finally {
       db.close();
+    }
+  });
+});
+
+describe("runCheapChecksOffLoop lifecycle hardening", () => {
+  it("rejects (never throws synchronously) when the direct path fails", async () => {
+    const db = new Database(":memory:");
+    try {
+      // No schema: runCheapChecksOnSqlite throws synchronously.
+      let syncThrew = false;
+      let promise: Promise<unknown> | null = null;
+      try {
+        promise = runCheapChecksOffLoop(db);
+      } catch {
+        syncThrew = true;
+      }
+      expect(syncThrew).toBe(false);
+      await expect(promise!).rejects.toThrow(/no such table/i);
+    } finally {
+      db.close();
+    }
+  });
+
+  it("times out a wedged worker and stays usable afterwards", async () => {
+    expect(INTEGRITY_WORKER_TIMEOUT_MS).toBe(30_000);
+    const storage = SqliteStorage.create({ dbPath: join(tmp, "c.sqlite"), migrationsDir: MIGRATIONS_DIR });
+    await storage.init();
+    try {
+      await expect(runCheapChecksOffLoop(storage.sessions.rawDb(), { timeoutMs: 1 })).rejects.toThrow(
+        /timed out after 1ms/,
+      );
+      // Terminated cleanly: a normal call right after still resolves.
+      await expect(runCheapChecksOffLoop(storage.sessions.rawDb())).resolves.toEqual([]);
+    } finally {
+      await storage.close();
     }
   });
 });

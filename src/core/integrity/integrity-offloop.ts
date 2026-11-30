@@ -34,17 +34,39 @@ function workerUrl(): URL {
   )}`);
 }
 
+/** Bounded worker deadline. The sweep measures ~1.6 s cold on a
+ *  representative corpus, so 30 s (the classifier/gate default) leaves ample
+ *  headroom while guaranteeing a wedged worker can never stall the tick
+ *  forever — on timeout the scheduler logs `[integrity] check error` and the
+ *  24 h marker stays unstamped, so the next tick retries. */
+export const INTEGRITY_WORKER_TIMEOUT_MS = 30_000;
+
+export interface IntegrityOffLoopOptions {
+  /** Override for tests. Defaults to INTEGRITY_WORKER_TIMEOUT_MS. */
+  readonly timeoutMs?: number;
+}
+
 /**
  * Run the cheap invariant sweep off the main thread when the database is
  * file-backed, otherwise run it directly on `db`. Resolves with violations;
- * worker-level failures (spawn/exit/error reply) reject so the scheduler
- * can log `[integrity] check error` and retry on the next tick's cadence.
+ * worker-level failures (spawn/exit/error reply/timeout) reject so the
+ * scheduler can log `[integrity] check error` and retry on the next tick's
+ * cadence. Exactly one settlement wins; the timer and listeners are removed
+ * and the worker terminated on the first settlement.
  */
-export function runCheapChecksOffLoop(db: Database.Database): Promise<ReadonlyArray<Violation>> {
+export function runCheapChecksOffLoop(
+  db: Database.Database,
+  opts?: IntegrityOffLoopOptions,
+): Promise<ReadonlyArray<Violation>> {
   const dbPath = fileBackedDbPath(db);
   if (dbPath === null) {
-    return Promise.resolve(runCheapChecksOnSqlite(db));
+    try {
+      return Promise.resolve(runCheapChecksOnSqlite(db));
+    } catch (e) {
+      return Promise.reject(e instanceof Error ? e : new Error(String(e)));
+    }
   }
+  const timeoutMs = opts?.timeoutMs ?? INTEGRITY_WORKER_TIMEOUT_MS;
   return new Promise((resolve, reject) => {
     let worker: Worker;
     try {
@@ -53,24 +75,31 @@ export function runCheapChecksOffLoop(db: Database.Database): Promise<ReadonlyAr
       reject(e instanceof Error ? e : new Error(String(e)));
       return;
     }
-    const done = () => {
-      void worker.terminate();
+    let settled = false;
+    let timer: ReturnType<typeof setTimeout>;
+    const settle = (fn: () => void): void => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      worker.removeAllListeners();
+      fn();
+      void worker.terminate().catch(() => {});
     };
+    timer = setTimeout(() => {
+      settle(() => reject(new Error(`integrity check worker timed out after ${timeoutMs}ms`)));
+    }, timeoutMs);
     worker.once("message", (reply: { violations?: ReadonlyArray<Violation>; error?: string }) => {
-      done();
       if (reply.error !== undefined) {
-        reject(new Error(reply.error));
+        settle(() => reject(new Error(reply.error)));
         return;
       }
-      resolve(reply.violations ?? []);
+      settle(() => resolve(reply.violations ?? []));
     });
     worker.once("error", (err) => {
-      done();
-      reject(err);
+      settle(() => reject(err));
     });
     worker.once("exit", (code) => {
-      done();
-      reject(new Error(`integrity check worker exited before answering (code ${code})`));
+      settle(() => reject(new Error(`integrity check worker exited before answering (code ${code})`)));
     });
   });
 }

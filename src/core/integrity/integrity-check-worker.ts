@@ -14,16 +14,22 @@ import Database from "better-sqlite3";
 import * as sqliteVec from "sqlite-vec";
 import { runCheapChecksOnSqlite } from "./check-invariants.js";
 
-const db = new Database(workerData.dbPath, { readonly: true, fileMustExist: true });
-sqliteVec.load(db);
-db.pragma("query_only = ON");
+let db: Database.Database | null = null;
 try {
-  const violations = runCheapChecksOnSqlite(db);
+  const opened = new Database(workerData.dbPath, { readonly: true, fileMustExist: true });
+  db = opened;
+  sqliteVec.load(opened);
+  opened.pragma("query_only = ON");
+  const violations = runCheapChecksOnSqlite(opened);
   parentPort!.postMessage({ violations });
 } catch (e) {
   parentPort!.postMessage({
     error: e instanceof Error ? e.message : String(e),
   });
 } finally {
-  db.close();
+  try {
+    db?.close();
+  } catch {
+    // Close is best-effort: the reply above already carries the outcome.
+  }
 }
