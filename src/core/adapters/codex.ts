@@ -34,6 +34,7 @@ import type {
   TranscriptAdapter,
 } from "@ports/transcript-adapter.js";
 import { durationMinutes, safeSessionId } from "./common.js";
+import { forEachJsonLinePaced, type JsonlParsePacing } from "./jsonl-paced.js";
 
 const TOOL_RESULT_PREVIEW_CHARS = 240;
 
@@ -87,53 +88,56 @@ export class CodexAdapter implements TranscriptAdapter {
     return found.map((f) => f.path);
   }
 
-  async parseSession(path: string): Promise<SessionChunk | null> {
+  async parseSession(path: string, pacing: JsonlParsePacing = {}): Promise<SessionChunk | null> {
     const turns: Turn[] = [];
     let startedAt = "";
     let endedAt = "";
     let projectDir = "";
     let runtimeSessionId = "";
-    let totalBytes = 0;
 
     const raw = await fs.readFile(path, "utf8");
+    const totalBytes = Buffer.byteLength(raw, "utf8") + 1;
 
-    for (const line of raw.split("\n")) {
-      totalBytes += Buffer.byteLength(line, "utf8") + 1;
-      const trimmed = line.trim();
-      if (!trimmed) continue;
+    await forEachJsonLinePaced(
+      raw,
+      (line) => {
+        const trimmed = line.trim();
+        if (!trimmed) return;
 
-      let evt: Record<string, unknown>;
-      try {
-        evt = JSON.parse(trimmed) as Record<string, unknown>;
-      } catch {
-        continue;
-      }
-
-      const outerType = evt["type"];
-      const outerTs = typeof evt["timestamp"] === "string" ? evt["timestamp"] : "";
-      const payload =
-        (evt["payload"] as Record<string, unknown> | undefined) ?? {};
-
-      if (outerType === "session_meta") {
-        // A forked rollout replays its parent's session_meta after its own; the first is this file's.
-        if (!runtimeSessionId && typeof payload["id"] === "string") runtimeSessionId = payload["id"];
-        if (!projectDir && typeof payload["cwd"] === "string") {
-          projectDir = payload["cwd"];
+        let evt: Record<string, unknown>;
+        try {
+          evt = JSON.parse(trimmed) as Record<string, unknown>;
+        } catch {
+          return;
         }
-        const metaTs =
-          typeof payload["timestamp"] === "string" ? payload["timestamp"] : outerTs;
-        if (metaTs && !startedAt) startedAt = metaTs;
-        if (metaTs) endedAt = metaTs;
-        continue;
-      }
 
-      const turn = extractTurn(outerType, payload, outerTs);
-      if (!turn) continue;
+        const outerType = evt["type"];
+        const outerTs = typeof evt["timestamp"] === "string" ? evt["timestamp"] : "";
+        const payload =
+          (evt["payload"] as Record<string, unknown> | undefined) ?? {};
 
-      if (turn.timestamp && !startedAt) startedAt = turn.timestamp;
-      if (turn.timestamp) endedAt = turn.timestamp;
-      turns.push(turn);
-    }
+        if (outerType === "session_meta") {
+          // A forked rollout replays its parent's session_meta after its own; the first is this file's.
+          if (!runtimeSessionId && typeof payload["id"] === "string") runtimeSessionId = payload["id"];
+          if (!projectDir && typeof payload["cwd"] === "string") {
+            projectDir = payload["cwd"];
+          }
+          const metaTs =
+            typeof payload["timestamp"] === "string" ? payload["timestamp"] : outerTs;
+          if (metaTs && !startedAt) startedAt = metaTs;
+          if (metaTs) endedAt = metaTs;
+          return;
+        }
+
+        const turn = extractTurn(outerType, payload, outerTs);
+        if (!turn) return;
+
+        if (turn.timestamp && !startedAt) startedAt = turn.timestamp;
+        if (turn.timestamp) endedAt = turn.timestamp;
+        turns.push(turn);
+      },
+      pacing,
+    );
 
     if (turns.length === 0) return null;
 

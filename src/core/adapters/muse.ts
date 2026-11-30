@@ -37,6 +37,7 @@ import type {
   TranscriptAdapter,
 } from "@ports/transcript-adapter.js";
 import { durationMinutes, normalizeTimestamp, safeSessionId } from "./common.js";
+import { forEachJsonLinePaced, type JsonlParsePacing } from "./jsonl-paced.js";
 
 const TOOL_RESULT_PREVIEW_CHARS = 240;
 
@@ -116,52 +117,55 @@ export class MuseAdapter implements TranscriptAdapter {
     return found.map((f) => f.path);
   }
 
-  async parseSession(path: string): Promise<SessionChunk | null> {
+  async parseSession(path: string, pacing: JsonlParsePacing = {}): Promise<SessionChunk | null> {
     const turns: Turn[] = [];
     let startedAt = "";
     let endedAt = "";
     let projectDir = "";
     let model = "";
-    let totalBytes = 0;
 
     const raw = await fs.readFile(path, "utf8");
+    const totalBytes = Buffer.byteLength(raw, "utf8") + 1;
 
-    for (const line of raw.split("\n")) {
-      totalBytes += Buffer.byteLength(line, "utf8") + 1;
-      const trimmed = line.trim();
-      if (!trimmed) continue;
+    await forEachJsonLinePaced(
+      raw,
+      (line) => {
+        const trimmed = line.trim();
+        if (!trimmed) return;
 
-      let row: Record<string, unknown>;
-      try {
-        row = JSON.parse(trimmed) as Record<string, unknown>;
-      } catch {
-        continue;
-      }
-
-      const outerTs = museTimestamp(row["recorded_at"]);
-      const payload =
-        (row["payload"] as Record<string, unknown> | undefined) ?? {};
-      const ptype = row["payload_type"];
-
-      if (ptype === "runtime.session.metadata") {
-        const rec = payload["record"] as Record<string, unknown> | undefined;
-        if (rec) {
-          if (!projectDir && typeof rec["workspace_root"] === "string") {
-            projectDir = rec["workspace_root"];
-          }
-          if (!model && typeof rec["model"] === "string") {
-            model = rec["model"];
-          }
+        let row: Record<string, unknown>;
+        try {
+          row = JSON.parse(trimmed) as Record<string, unknown>;
+        } catch {
+          return;
         }
-        continue;
-      }
 
-      for (const turn of extractTurns(ptype, payload, outerTs)) {
-        if (turn.timestamp && !startedAt) startedAt = turn.timestamp;
-        if (turn.timestamp) endedAt = turn.timestamp;
-        turns.push(turn);
-      }
-    }
+        const outerTs = museTimestamp(row["recorded_at"]);
+        const payload =
+          (row["payload"] as Record<string, unknown> | undefined) ?? {};
+        const ptype = row["payload_type"];
+
+        if (ptype === "runtime.session.metadata") {
+          const rec = payload["record"] as Record<string, unknown> | undefined;
+          if (rec) {
+            if (!projectDir && typeof rec["workspace_root"] === "string") {
+              projectDir = rec["workspace_root"];
+            }
+            if (!model && typeof rec["model"] === "string") {
+              model = rec["model"];
+            }
+          }
+          return;
+        }
+
+        for (const turn of extractTurns(ptype, payload, outerTs)) {
+          if (turn.timestamp && !startedAt) startedAt = turn.timestamp;
+          if (turn.timestamp) endedAt = turn.timestamp;
+          turns.push(turn);
+        }
+      },
+      pacing,
+    );
 
     if (turns.length === 0) return null;
 
