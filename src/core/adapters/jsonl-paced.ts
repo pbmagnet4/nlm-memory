@@ -6,7 +6,7 @@
  * JSON.parse loop over whole transcript files (up to 48MB) never yields,
  * so one source blocks the tick's event loop. Iterating with indexOf
  * avoids the intermediate line array, and awaiting the loop every batch
- * of lines keeps each synchronous slice bounded. Lines are the raw
+ * of lines or large text slices limits uninterrupted work. Lines are the raw
  * slices between "\n" (a trailing "\r" stays for the caller to trim),
  * so CRLF/UTF8 handling and per-line content are unchanged.
  */
@@ -15,6 +15,7 @@ import { yieldToEventLoop } from "@core/util/yield-loop.js";
 
 /** Lines parsed between event-loop hand-offs. 1000 small JSON.parse calls is a few ms. */
 export const JSONL_PARSE_YIELD_EVERY_LINES = 1000;
+const JSONL_PARSE_YIELD_EVERY_CODE_UNITS = 256 * 1024;
 
 export interface JsonlParsePacing {
   readonly yieldEveryLines?: number;
@@ -30,16 +31,22 @@ export async function forEachJsonLinePaced(
   const yieldFn = pacing.yieldFn ?? yieldToEventLoop;
   const batch = Math.max(1, pacing.yieldEveryLines ?? JSONL_PARSE_YIELD_EVERY_LINES);
   let start = 0;
-  let processed = 0;
+  let linesSinceYield = 0;
+  let codeUnitsSinceYield = 0;
   for (;;) {
-    if (processed > 0 && processed % batch === 0) await yieldFn();
+    if (linesSinceYield >= batch || codeUnitsSinceYield >= JSONL_PARSE_YIELD_EVERY_CODE_UNITS) {
+      await yieldFn();
+      linesSinceYield = 0;
+      codeUnitsSinceYield = 0;
+    }
     const nl = raw.indexOf("\n", start);
     if (nl === -1) {
       onLine(raw.slice(start));
       break;
     }
     onLine(raw.slice(start, nl));
+    codeUnitsSinceYield += nl - start + 1;
+    linesSinceYield += 1;
     start = nl + 1;
-    processed += 1;
   }
 }

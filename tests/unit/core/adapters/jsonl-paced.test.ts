@@ -52,6 +52,19 @@ describe("forEachJsonLinePaced", () => {
     expect(yields).toBe(Math.floor(lines / 200));
   });
 
+  it("yields after large lines even before the line-count limit", async () => {
+    const large = "x".repeat(200 * 1024);
+    const seen: string[] = [];
+    let linesAtFirstYield: number | undefined;
+    await forEachJsonLinePaced([large, large, "last"].join("\n"), (line) => {
+      seen.push(line);
+    }, {
+      yieldFn: async () => { linesAtFirstYield ??= seen.length; },
+    });
+    expect(linesAtFirstYield).toBe(2);
+    expect(seen).toEqual([large, large, "last"]);
+  });
+
   it("yields nothing for a small file with the default batch", async () => {
     expect(JSONL_PARSE_YIELD_EVERY_LINES).toBeGreaterThan(10);
     let yields = 0;
