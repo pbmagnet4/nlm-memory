@@ -755,8 +755,8 @@ program
     // synchronous slice inside a job crosses 250ms. NLM_LOOP_LOG=0 mutes both.
     const loopMonitor = startLoopLagMonitor({
       logger: (msg) => console.error(msg),
-      // Attribute every stall that the SLO counts so shorter breaches
-      // still identify the active jobs in the daemon log.
+      // Use the same threshold for SLO counting and rate-limited job
+      // attribution, so even short breaches can appear in the daemon log.
       stallThresholdMs: SLO_TARGETS.maxStallMs,
       onStallObserved: (ms) => sloMetrics.recordStall(ms),
     });
