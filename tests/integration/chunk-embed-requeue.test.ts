@@ -15,7 +15,7 @@
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { SqliteStorage } from "../../src/core/storage/sqlite-storage.js";
 import type { IngestRecord } from "../../src/core/storage/sqlite-session-store.js";
 import {
@@ -103,6 +103,8 @@ describe("chunk-embed operator requeue", () => {
     requeueExhaustedChunks({ store: storage.sessions, tenantId: TENANT, now: () => NOW, ...opts });
 
   beforeEach(async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(NOW);
     dir = mkdtempSync(join(tmpdir(), "nlm-chunk-requeue-"));
     storage = SqliteStorage.create({ dbPath: join(dir, "canonical.sqlite"), migrationsDir: MIGRATIONS_DIR });
     await storage.init();
@@ -110,6 +112,7 @@ describe("chunk-embed operator requeue", () => {
   });
 
   afterEach(async () => {
+    vi.useRealTimers();
     await storage.close();
     rmSync(dir, { recursive: true, force: true });
   });
