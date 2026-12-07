@@ -134,22 +134,32 @@ describe("sqliteCorpusStatsDeps + computeCorpusStats", () => {
 
   it("scans across multiple 100-row windows with exact bounds", async () => {
     const insert = db.prepare("INSERT INTO sessions (id, label, summary, body) VALUES (?, '', '', ?)");
+    // One transaction: 250 autocommitted inserts (each its own fsync) stall a
+    // loaded gate host; the windowing math under test is identical either way.
+    const insertMany = db.transaction((rows: Array<{ id: string; body: string | null }>) => {
+      for (const row of rows) insert.run(row.id, row.body);
+    });
+    const rows: Array<{ id: string; body: string | null }> = [];
     let wantBytes = 0;
     let wantCapped = 0;
     for (let i = 1; i <= 250; i++) {
       // NULL bodies skipped; exactly-200000 counts (inclusive cap); over-cap counts.
-      const body = i % 5 === 0 ? null : i % 5 === 1 ? "a".repeat(200000) : i % 5 === 2 ? "b".repeat(200001) : "c".repeat(i);
-      insert.run(`w${i}`, body);
+      // Only a few rows sit at the cap boundary (spread across all three windows):
+      // the boundary math is what this test proves, and a ~20MB fixture of 100
+      // capped bodies only slows the inserts and the scan under load.
+      const body = i % 5 === 0 ? null : i % 50 === 1 ? "a".repeat(200000) : i % 50 === 2 ? "b".repeat(200001) : "c".repeat(i);
+      rows.push({ id: `w${i}`, body });
       if (body !== null) {
         wantBytes += body.length;
         if (body.length >= 200000) wantCapped += 1;
       }
     }
+    insertMany(rows);
     const stats = await computeCorpusStats(sqliteCorpusStatsDeps(db, dbPath));
     expect(stats.sessions).toBe(250);
     expect(stats.bodyBytes).toBe(wantBytes);
     expect(stats.cappedBodies).toBe(wantCapped);
-    expect(wantCapped).toBe(100);
+    expect(wantCapped).toBe(10);
   });
 
   it("counts entities and hapax entities (session_count = 1)", async () => {
