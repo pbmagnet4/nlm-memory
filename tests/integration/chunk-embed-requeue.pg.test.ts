@@ -70,6 +70,12 @@ describe.skipIf(!PG_TEST_URL)("Postgres chunk-embed operator requeue", () => {
     // migration, any other tenant has to be created (same as the other pg suites).
     await pool.query("INSERT INTO teams (id, name) VALUES ($1, $1) ON CONFLICT DO NOTHING", [tenant]);
     await storage.sessions.insertSession(tenant, makeRecord(id), down as never);
+    // Align the wall-clock enqueue with the deterministic sweep clock.
+    const initial = await pool.query(
+      "UPDATE chunk_embed_pending SET next_attempt_at = $1 WHERE session_id = $2",
+      [NOW, id],
+    );
+    expect(initial.rowCount).toBe(1);
     for (let i = 1; i < MAX_CHUNK_EMBED_ATTEMPTS; i++) {
       expect(await sweepChunkEmbeddings({ store: storage.sessions, embedder: down as never, now: later(24 * i) })).toMatchObject({ failed: 1 });
     }

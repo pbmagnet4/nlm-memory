@@ -138,7 +138,8 @@ import { backfillFactEmbeddings } from "../core/facts/embed-backfill.js";
 import { MAX_CHUNK_EMBED_ATTEMPTS, stuckChunksOnPg, stuckChunksOnSqlite, sweepChunkEmbeddings, requeueExhaustedChunks, CHUNK_REQUEUE_DEFAULT_LIMIT, type StuckChunk, type ChunkRequeueReport } from "../core/embedding/chunk-retry.js";
 import { runFactEmbedTick } from "../core/facts/embed-sweep-tick.js";
 import { sweepVoiceEmbeddings } from "../core/voice/embed-sweep.js";
-import { computeFactEmbedStatsChunked, computeFactEmbedStatsOnPg, oldestFactEmbedPending, oldestFactEmbedPendingOnPg } from "../core/facts/embed-missing.js";
+import { computeFactEmbedStatsOnPg, oldestFactEmbedPending, oldestFactEmbedPendingOnPg } from "../core/facts/embed-missing.js";
+import { computeFactEmbedStatsOffLoop } from "../core/facts/embed-stats-offloop.js";
 import { oldestChunkEmbedPending, oldestChunkEmbedPendingOnPg } from "../core/embedding/chunk-retry.js";
 import { classifyOutcomesSnapshot } from "../core/health/classify-outcomes.js";
 import { classifyInflightSnapshot } from "../core/scheduler/classify-inflight.js";
@@ -1111,10 +1112,7 @@ program
             store: storage instanceof PgStorage ? storage.facts : (storage as SqliteStorage).facts,
             stats: storage instanceof PgStorage
               ? () => computeFactEmbedStatsOnPg(storage.pgPool())
-              // Chunked (T1757): the three whole-`facts` counts were the
-              // `[loop] fact-embed-sweep … (sync slice 392-605ms)` lines, every
-              // 2 minutes. Same numbers, one rowid window at a time.
-              : () => computeFactEmbedStatsChunked((storage as SqliteStorage).rawDb()),
+              : () => computeFactEmbedStatsOffLoop((storage as SqliteStorage).rawDb()),
             embedder,
             fire: fireAlert,
           });
