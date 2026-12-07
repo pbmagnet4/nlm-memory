@@ -15,16 +15,16 @@ import {
   backupStampUTC,
   INTEGRITY_STATE_FILENAME,
   nextScheduledBackupDelayMs,
+  nightlySnapshotsToPrune,
   runScheduledBackup,
   scheduledBackupEnabled,
-  scheduledBackupsToPrune,
 } from "../../../../src/core/storage/scheduled-backup.js";
 import { runQuickCheckOnFile } from "../../../../src/core/storage/backup-check.js";
 
 describe("env parsing", () => {
-  it("defaults: 24h interval, keep 7, enabled", () => {
+  it("defaults: 24h interval, keep 3 (T3201), enabled", () => {
     expect(backupIntervalMs({})).toBe(24 * 3_600_000);
-    expect(backupKeep({})).toBe(7);
+    expect(backupKeep({})).toBe(3);
     expect(scheduledBackupEnabled({})).toBe(true);
   });
   it("honours NLM_BACKUP_INTERVAL_HOURS / NLM_BACKUP_KEEP / NLM_BACKUP=off", () => {
@@ -35,8 +35,8 @@ describe("env parsing", () => {
   it("falls back on garbage or non-positive values", () => {
     expect(backupIntervalMs({ NLM_BACKUP_INTERVAL_HOURS: "abc" })).toBe(24 * 3_600_000);
     expect(backupIntervalMs({ NLM_BACKUP_INTERVAL_HOURS: "0" })).toBe(24 * 3_600_000);
-    expect(backupKeep({ NLM_BACKUP_KEEP: "-2" })).toBe(7);
-    expect(backupKeep({ NLM_BACKUP_KEEP: "0" })).toBe(7);
+    expect(backupKeep({ NLM_BACKUP_KEEP: "-2" })).toBe(3);
+    expect(backupKeep({ NLM_BACKUP_KEEP: "0" })).toBe(3);
   });
 });
 
@@ -64,19 +64,30 @@ describe("nextScheduledBackupDelayMs", () => {
   });
 });
 
-describe("scheduledBackupsToPrune", () => {
+describe("nightlySnapshotsToPrune (T3201: one window for both generations)", () => {
   const files = [
     "canonical-202611111200.sqlite",
     "canonical-202611101200.sqlite",
     "canonical-202611091200.sqlite",
-    "canonical-2026-06-16.sqlite", // legacy date-stamped generation: never touched
+    "canonical-2026-06-16.sqlite", // legacy generation shares the window
     "notes.txt",
   ];
-  it("keeps the newest N scheduled files, prunes the rest", () => {
-    expect(scheduledBackupsToPrune(files, 2)).toEqual(["canonical-202611091200.sqlite"]);
+  it("keeps the newest N snapshots across generations, prunes the rest", () => {
+    expect(nightlySnapshotsToPrune(files, 2)).toEqual([
+      "canonical-2026-06-16.sqlite",
+      "canonical-202611091200.sqlite",
+    ]);
   });
-  it("keeps everything when keep >= count, and ignores non-scheduled names", () => {
-    expect(scheduledBackupsToPrune(files, 7)).toEqual([]);
+  it("keeps everything when keep >= count, and ignores non-snapshot names", () => {
+    expect(nightlySnapshotsToPrune(files, 7)).toEqual([]);
+  });
+  it("prunes nothing when the dir holds only sidecars and partials", () => {
+    expect(
+      nightlySnapshotsToPrune(
+        ["canonical-202611111200.sqlite-shm", "canonical-202611111200.sqlite.partial", "notes.txt"],
+        1,
+      ),
+    ).toEqual([]);
   });
 });
 
@@ -173,22 +184,46 @@ describe("runScheduledBackup (real sqlite)", () => {
     expect(logs.some((l) => l.startsWith("[backup] WARN") && l.includes("3x db size"))).toBe(true);
   });
 
-  it("keeps the newest N (NLM_BACKUP_KEEP) and never prunes legacy names", async () => {
+  it("T3201: keeps the newest N across both generations, sidecars die with their base", async () => {
     const dir = join(tmp, "backups");
     mkdirSync(dir, { recursive: true });
     for (const stamp of ["202601010000", "202601020000", "202601030000"]) {
       writeFileSync(join(dir, `canonical-${stamp}.sqlite`), "old");
     }
+    writeFileSync(join(dir, "canonical-202601010000.sqlite-shm"), "sidecar of a pruned base");
     writeFileSync(join(dir, "canonical-2026-01-01.sqlite"), "legacy");
+    writeFileSync(join(dir, "canonical-202001010000.sqlite.partial-shm"), "stale partial sidecar");
     const res = await runScheduledBackup(deps({ env: { NLM_BACKUP_KEEP: "2" } }));
     expect(res.status).toBe("ok");
     const names = readdirSync(dir).sort();
     expect(names).toContain("canonical-202611110530.sqlite"); // newest
     expect(names).toContain("canonical-202601030000.sqlite"); // second newest
     expect(names).not.toContain("canonical-202601010000.sqlite");
+    expect(names).not.toContain("canonical-202601010000.sqlite-shm"); // sidecar removed with base
     expect(names).not.toContain("canonical-202601020000.sqlite");
-    expect(names).toContain("canonical-2026-01-01.sqlite"); // legacy generation untouched
-    expect(logs[0]).toContain("pruned=2");
+    expect(names).not.toContain("canonical-2026-01-01.sqlite"); // legacy shares the window now
+    expect(names).not.toContain("canonical-202001010000.sqlite.partial-shm"); // stale partial swept
+    expect(logs[0]).toContain("pruned=3");
+  });
+
+  it("T3201: a successful pass prunes expired pre-deploy copies and copies weekly off-disk", async () => {
+    writeFileSync(join(tmp, "canonical.sqlite.bak-20200101-old"), "old");
+    writeFileSync(join(tmp, "canonical.sqlite.bak-20200101-old-shm"), "old");
+    writeFileSync(join(tmp, "canonical.sqlite.bak-20261110-rc11-public"), "recent");
+    const weekly = mkdtempSync(join(tmpdir(), "nlm-weekly-"));
+    try {
+      const res = await runScheduledBackup(deps({ env: { NLM_BACKUP_WEEKLY_DIR: weekly } }));
+      expect(res.status).toBe("ok");
+      const top = readdirSync(tmp);
+      expect(top).not.toContain("canonical.sqlite.bak-20200101-old");
+      expect(top).not.toContain("canonical.sqlite.bak-20200101-old-shm");
+      expect(top).toContain("canonical.sqlite.bak-20261110-rc11-public"); // newest guard kept
+      expect(readdirSync(weekly)).toEqual(["canonical-202611110530.sqlite"]);
+      expect(logs.some((l) => l.includes("pruned pre-deploy copy"))).toBe(true);
+      expect(logs.some((l) => l.includes("weekly off-disk copy"))).toBe(true);
+    } finally {
+      rmSync(weekly, { recursive: true, force: true });
+    }
   });
 
   it("prunes only after a verified success: a failed check keeps every existing snapshot", async () => {
