@@ -8,6 +8,7 @@
  * preserved.
  */
 
+import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
@@ -47,6 +48,26 @@ export function mcpConfigPath(): string {
 /** User-scope registrations (`claude mcp add --scope user`) live here, not in ~/.mcp.json. */
 export function claudeUserConfigPath(): string {
   return process.env["NLM_CLAUDE_USER_CONFIG"] ?? join(homedir(), ".claude.json");
+}
+
+/**
+ * Project-scoped `.mcp.json` candidates for the current working context: the
+ * cwd itself plus its git root (when different). Missing files are harmless —
+ * `hasNlmMcpServer` treats them as unconfigured — so callers pass the result
+ * straight into the candidate list.
+ */
+export function projectMcpPaths(cwd: string = process.cwd()): string[] {
+  const out = [join(cwd, ".mcp.json")];
+  try {
+    const root = execFileSync("git", ["-C", cwd, "rev-parse", "--show-toplevel"], {
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "ignore"],
+    }).trim();
+    if (root && root !== cwd) out.push(join(root, ".mcp.json"));
+  } catch {
+    // Not a git checkout (or git unavailable): cwd alone is the candidate.
+  }
+  return [...new Set(out)];
 }
 
 /** True when any of the given Claude Code config files registers the `nlm-memory` MCP server. */

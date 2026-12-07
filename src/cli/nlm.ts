@@ -85,7 +85,7 @@ import {
   repairCodex,
   pluginScriptsDir,
 } from "../install/codex.js";
-import { claudeUserConfigPath, connectClaudeCode, disconnectClaudeCode, hasNlmMcpServer, installClaudeCodeHooks, mcpConfigPath, nvmPinnedHookWarning } from "../install/claude-code.js";
+import { claudeUserConfigPath, connectClaudeCode, disconnectClaudeCode, hasNlmMcpServer, installClaudeCodeHooks, mcpConfigPath, nvmPinnedHookWarning, projectMcpPaths } from "../install/claude-code.js";
 import { evaluateInstallHealth, evaluateModelHealth, evaluateRecallSmoke } from "../install/health.js";
 import type { HealthCheck, InstallProbe } from "../install/health.js";
 import { codexConfigPath } from "../install/codex.js";
@@ -3473,7 +3473,7 @@ async function gatherInstallProbe(): Promise<InstallProbe> {
   }
 
   const mcpPath = mcpConfigPath();
-  const claudeMcp = hasNlmMcpServer([mcpPath, claudeUserConfigPath()]);
+  const claudeMcp = hasNlmMcpServer([mcpPath, claudeUserConfigPath(), ...projectMcpPaths()]);
 
   const codexPath = codexConfigPath();
   let codexPresent = false;

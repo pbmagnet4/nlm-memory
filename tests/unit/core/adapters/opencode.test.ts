@@ -414,3 +414,221 @@ describe("OpenCodeAdapter through scanOnce", () => {
     }
   });
 });
+
+// ── session_v2 schema (current OpenCode) ─────────────────────────────────────
+
+function createNewDb(path: string): Database.Database {
+  const fresh = new Database(path);
+  fresh.exec(`
+    CREATE TABLE session_v2 (
+      id TEXT PRIMARY KEY,
+      project_id TEXT NOT NULL DEFAULT 'proj_1',
+      directory TEXT NOT NULL DEFAULT '/tmp/test',
+      title TEXT,
+      version TEXT NOT NULL DEFAULT '1.0',
+      slug TEXT NOT NULL DEFAULT 'test',
+      time_created INTEGER NOT NULL,
+      time_updated INTEGER NOT NULL,
+      time_archived INTEGER
+    );
+    CREATE TABLE session_message (
+      id TEXT PRIMARY KEY,
+      session_id TEXT NOT NULL REFERENCES session_v2(id) ON DELETE CASCADE,
+      type TEXT NOT NULL,
+      seq INTEGER NOT NULL,
+      time_created INTEGER NOT NULL,
+      time_updated INTEGER NOT NULL DEFAULT 0,
+      data TEXT NOT NULL
+    );
+    CREATE TABLE session_part (
+      message_id TEXT NOT NULL REFERENCES session_message(id) ON DELETE CASCADE,
+      session_id TEXT NOT NULL,
+      ordinal INTEGER NOT NULL,
+      type TEXT NOT NULL,
+      call_id TEXT,
+      time_created INTEGER NOT NULL,
+      time_updated INTEGER NOT NULL DEFAULT 0,
+      data TEXT NOT NULL,
+      PRIMARY KEY (message_id, ordinal)
+    );
+  `);
+  return fresh;
+}
+
+function addSessionV2(
+  fresh: Database.Database,
+  opts: { id: string; directory?: string; title?: string | null; timeCreated?: number; timeUpdated?: number; archived?: boolean },
+): void {
+  const now = Date.now();
+  fresh.prepare(
+    `INSERT INTO session_v2 (id, directory, title, time_created, time_updated, time_archived)
+     VALUES (?, ?, ?, ?, ?, ?)`,
+  ).run(
+    opts.id,
+    opts.directory ?? "/tmp/proj",
+    opts.title ?? null,
+    opts.timeCreated ?? now - 3600_000,
+    opts.timeUpdated ?? now,
+    opts.archived ? now : null,
+  );
+}
+
+function addUserMessage(fresh: Database.Database, sessionId: string, msgId: string, seq: number, text: string, timeCreated: number): void {
+  fresh.prepare(
+    `INSERT INTO session_message (id, session_id, type, seq, time_created, data)
+     VALUES (?, ?, 'user', ?, ?, ?)`,
+  ).run(msgId, sessionId, seq, timeCreated, JSON.stringify({ time: { created: timeCreated }, text, files: [] }));
+}
+
+function addAssistantMessage(
+  fresh: Database.Database,
+  sessionId: string,
+  msgId: string,
+  seq: number,
+  content: unknown[],
+  timeCreated: number,
+): void {
+  fresh.prepare(
+    `INSERT INTO session_message (id, session_id, type, seq, time_created, data)
+     VALUES (?, ?, 'assistant', ?, ?, ?)`,
+  ).run(msgId, sessionId, seq, timeCreated, JSON.stringify({ time: { created: timeCreated }, content }));
+}
+
+function addStructuralMessage(fresh: Database.Database, sessionId: string, msgId: string, type: string, seq: number, timeCreated: number): void {
+  fresh.prepare(
+    `INSERT INTO session_message (id, session_id, type, seq, time_created, data)
+     VALUES (?, ?, ?, ?, ?, ?)`,
+  ).run(msgId, sessionId, type, seq, timeCreated, JSON.stringify({ time: { created: timeCreated } }));
+}
+
+function newDbTest(pathName: string, seed: (fresh: Database.Database, dbPath: string) => void): { dir: string; dbPath: string } {
+  const dir = mkdtempSync(join(tmpdir(), pathName));
+  const dbPath = join(dir, "opencode.db");
+  const fresh = createNewDb(dbPath);
+  seed(fresh, dbPath);
+  fresh.close();
+  return { dir, dbPath };
+}
+
+describe("OpenCodeAdapter session_v2", () => {
+  it("discovers session_v2 rows and skips archived ones", async () => {
+    const { dir, dbPath } = newDbTest("nlm-oc-v2-", (fresh) => {
+      addSessionV2(fresh, { id: "v2_live" });
+      addSessionV2(fresh, { id: "v2_arch", archived: true });
+    });
+    try {
+      const ids = await new OpenCodeAdapter({ dbPath }).discover();
+      expect(ids).toContain(`${dbPath}::v2_live`);
+      expect(ids).not.toContain(`${dbPath}::v2_arch`);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("respects the since option on session_v2", async () => {
+    const old = Date.now() - 7 * 24 * 3600_000;
+    const recent = Date.now() - 3600_000;
+    const { dir, dbPath } = newDbTest("nlm-oc-v2-", (fresh) => {
+      addSessionV2(fresh, { id: "v2_old", timeCreated: old - 1000, timeUpdated: old });
+      addSessionV2(fresh, { id: "v2_new", timeCreated: recent - 1000, timeUpdated: recent });
+    });
+    try {
+      const ids = await new OpenCodeAdapter({ dbPath }).discover({ since: new Date(old + 1) });
+      expect(ids).toContain(`${dbPath}::v2_new`);
+      expect(ids).not.toContain(`${dbPath}::v2_old`);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("parses user text plus assistant text/tool content, skipping structural rows", async () => {
+    const now = Date.now();
+    const { dir, dbPath } = newDbTest("nlm-oc-v2-", (fresh) => {
+      addSessionV2(fresh, { id: "v2_1", title: null, timeCreated: now - 5000, timeUpdated: now });
+      addUserMessage(fresh, "v2_1", "m_u1", 5, "hello", now - 4000);
+      addAssistantMessage(fresh, "v2_1", "m_a1", 6, [
+        { type: "reasoning", text: "thinking out loud" },
+        { type: "text", text: "world" },
+        { type: "tool", id: "call_1", name: "bash", state: { status: "completed", content: [{ type: "text", text: "ok" }] } },
+      ], now - 3000);
+      addStructuralMessage(fresh, "v2_1", "m_idle", "idle", 7, now - 2000);
+      addStructuralMessage(fresh, "v2_1", "m_sw", "agent-switched", 8, now - 1000);
+    });
+    try {
+      const chunk = await new OpenCodeAdapter({ dbPath }).parseSession(`${dbPath}::v2_1`);
+      expect(chunk).not.toBeNull();
+      expect(chunk!.turnCount).toBe(2);
+      expect(chunk!.text).toContain("user: hello");
+      expect(chunk!.text).toContain("world");
+      expect(chunk!.text).toContain("[tool: bash]");
+      expect(chunk!.text).not.toContain("thinking out loud");
+      expect(chunk!.label).toBe("hello");
+      expect(chunk!.sourcePath).toBe(`${dbPath}::v2_1`);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("uses the session_v2 title as label when set", async () => {
+    const now = Date.now();
+    const { dir, dbPath } = newDbTest("nlm-oc-v2-", (fresh) => {
+      addSessionV2(fresh, { id: "v2_t", title: "Fix the auth bug", timeCreated: now - 2000, timeUpdated: now });
+      addUserMessage(fresh, "v2_t", "m1", 1, "first message", now - 1000);
+    });
+    try {
+      const chunk = await new OpenCodeAdapter({ dbPath }).parseSession("v2_t");
+      expect(chunk!.label).toBe("Fix the auth bug");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("merges session_part rows when populated", async () => {
+    const now = Date.now();
+    const { dir, dbPath } = newDbTest("nlm-oc-v2-", (fresh) => {
+      addSessionV2(fresh, { id: "v2_p", timeCreated: now - 2000, timeUpdated: now });
+      addUserMessage(fresh, "v2_p", "m1", 1, "hello", now - 1000);
+      fresh.prepare(
+        `INSERT INTO session_part (message_id, session_id, ordinal, type, time_created, data)
+         VALUES (?, ?, ?, ?, ?, ?)`,
+      ).run("m1", "v2_p", 0, "text", now - 1000, JSON.stringify({ type: "text", text: "extra part" }));
+    });
+    try {
+      const chunk = await new OpenCodeAdapter({ dbPath }).parseSession("v2_p");
+      expect(chunk!.text).toContain("hello");
+      expect(chunk!.text).toContain("extra part");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("stat() reads session_v2 time_updated", async () => {
+    const now = Date.now();
+    const { dir, dbPath } = newDbTest("nlm-oc-v2-", (fresh) => {
+      addSessionV2(fresh, { id: "v2_s", timeCreated: now - 2000, timeUpdated: now });
+    });
+    try {
+      const st = new OpenCodeAdapter({ dbPath }).stat(`${dbPath}::v2_s`);
+      expect(st).not.toBeNull();
+      expect(st!.mtimeMs).toBe(now);
+      expect(new OpenCodeAdapter({ dbPath }).stat(`${dbPath}::missing`)).toBeNull();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("OpenCodeAdapter schema errors", () => {
+  it("throws (not empty list) when neither schema generation exists", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "nlm-oc-bad-"));
+    const dbPath = join(dir, "opencode.db");
+    try {
+      const fresh = new Database(dbPath);
+      fresh.exec(`CREATE TABLE unrelated (id TEXT PRIMARY KEY);`);
+      fresh.close();
+      await expect(new OpenCodeAdapter({ dbPath }).discover()).rejects.toThrow(/neither session_v2 nor session/);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
