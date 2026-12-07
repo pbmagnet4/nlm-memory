@@ -30,6 +30,7 @@ import { DEFAULT_FACT_MIN_CONFIDENCE, type FactRecallService } from "@core/recal
 import type { RecallService } from "@core/recall/recall-service.js";
 import type { FactStore } from "@ports/fact-store.js";
 import type { SessionStore } from "@ports/session-store.js";
+import type { McpRecallOutcome, SloSink } from "@core/health/slo-metrics.js";
 import { recallCode } from "@core/exemplars/recall-code.js";
 import { recallVoice } from "@core/voice/recall-voice.js";
 import { buildWorkDigest, type BuildWorkDigestDeps } from "@core/work-digest/build-work-digest.js";
@@ -110,6 +111,10 @@ export interface McpDeps {
   readonly sessionScopeReader?: SessionScopeReader;
   /** Wire to enable the work_summary tool (operator daily work digest). */
   readonly workDigest?: BuildWorkDigestDeps;
+  /** Wire to record every recall_* tool call's latency + outcome (T3332) into
+   *  the SLO store the daemon persists for GET /api/health/slo. Absent = no
+   *  recording (e.g. the stdio transport, which owns no store). */
+  readonly slo?: SloSink;
   /** Wire to enable recall_workstream. Mirrors RollupDeps + the store for idOrLabel resolution. */
   readonly workstreams?: {
     readonly store: import("@ports/workstream-store.js").WorkstreamStore;
@@ -170,6 +175,33 @@ function err(error: unknown): ToolResult {
   };
 }
 
+/** Classify a failed recall_* call for the SLO store (T3332). An aborted
+ *  transport signal or an abort/deadline-flavoured error is a timeout — the
+ *  recall ran out of budget. Anything else is an error. Shared with the HTTP
+ *  recall routes so both surfaces classify the same way. */
+export function mcpClassifyError(error: unknown, signal?: AbortSignal): "timeout" | "error" {
+  if (signal?.aborted) return "timeout";
+  const name = error instanceof Error ? error.name : "";
+  const message = error instanceof Error ? error.message : String(error);
+  if (name === "AbortError" || /abort|cancel|deadline|timed?\s*out/i.test(`${name} ${message}`)) return "timeout";
+  return "error";
+}
+
+/** Record one recall_* tool call (T3332). Only paths that executed a recall
+ *  search are recorded — validation short-circuits did no recall, and logging
+ *  them as ~0ms successes would drag p50 down. The store validates and never
+ *  throws, so recording stays off the tool's error path. */
+function recordMcpRecall(
+  deps: McpDeps,
+  tool: string,
+  startMs: number,
+  outcome: McpRecallOutcome,
+  reason?: string,
+): void {
+  deps.slo?.recordRecall?.(tool, outcome, Math.max(0, Date.now() - startMs),
+    { source: "mcp", ...(reason === undefined ? {} : { reason }) });
+}
+
 // Pure handler functions — exported so tests can exercise them without an
 // MCP transport. The McpServer wrapper below just registers these.
 
@@ -204,6 +236,7 @@ export async function recallSessionsHandler(
   input: Partial<RecallToolInput>,
   runtime: string | null = null,
 ): Promise<ToolResult> {
+  const startMs = Date.now();
   try {
     const args = sessionRecallInput.parse(input);
     args.rewrite ??= mcpRewriteDefault();
@@ -224,6 +257,8 @@ export async function recallSessionsHandler(
       ...(args.property !== undefined ? { property: args.property } : {}),
     };
     const result = await deps.recall.search(tenantId, query, ...(deps.workTracker ? [{ workTracker: deps.workTracker }] as const : []));
+    recordMcpRecall(deps, "recall_sessions", startMs,
+      result.modeUnavailable ? "degraded" : "ok", result.modeUnavailable);
     const page = sessionRecallPage(result, args, cursor, format);
     const conversationId = trustedConversationId(deps, tenantId);
     // Telemetry — the MCP path is the real agent-usage path; without this it
@@ -245,6 +280,7 @@ export async function recallSessionsHandler(
     }));
     return { content: [{ type: "text", text: page.text }] };
   } catch (e) {
+    recordMcpRecall(deps, "recall_sessions", startMs, mcpClassifyError(e, deps.requestContext?.signal));
     return err(e);
   }
 }
@@ -273,6 +309,7 @@ export async function recallWorkstreamHandler(
   runtime: string | null = null,
 ): Promise<ToolResult> {
   if (!deps.workstreams) return okText("recall_workstream is not available in this deployment.");
+  const startMs = Date.now();
   try {
     const idOrLabel = (input.idOrLabel ?? "").trim();
     if (!idOrLabel) return okText("Provide a workstream id or label.");
@@ -299,8 +336,10 @@ export async function recallWorkstreamHandler(
       returnedIds: [found.id],
       ...(conversationId !== undefined ? { conversationId } : {}),
     }));
+    recordMcpRecall(deps, "recall_workstream", startMs, "ok");
     return okText(composeWorkstreamRecall(view));
   } catch (e) {
+    recordMcpRecall(deps, "recall_workstream", startMs, mcpClassifyError(e, deps.requestContext?.signal));
     return err(e);
   }
 }
@@ -442,6 +481,7 @@ const contextInput = z.object({
 export async function recallContextHandler(
   deps: McpDeps, tenantId: string, input: z.input<typeof contextInput>, runtime: string | null = null,
 ): Promise<ToolResult> {
+  const startMs = Date.now();
   try {
     const args = contextInput.parse(input);
     const context = await recallContext(tenantId, { ...args,
@@ -471,8 +511,15 @@ export async function recallContextHandler(
       ...(args.property !== undefined ? { property: args.property } : {}),
       ...(conversationId ? { conversationId } : {}),
     }));
+    const degradedReason = context.modeUnavailable
+      ?? (context.coverage.facts === "complete" && context.coverage.sessions === "complete"
+        ? undefined
+        : `facts:${context.coverage.facts},sessions:${context.coverage.sessions}`);
+    recordMcpRecall(deps, "recall_context", startMs,
+      degradedReason ? "degraded" : "ok", degradedReason);
     return { content: [{ type: "text", text: format(bundle) }] };
   } catch (e) {
+    recordMcpRecall(deps, "recall_context", startMs, mcpClassifyError(e, deps.requestContext?.signal));
     return err(e);
   }
 }
@@ -622,6 +669,7 @@ export async function recallFactsHandler(
   if (!deps.factRecall) {
     return err(new Error("fact recall not wired in this deployment"));
   }
+  const startMs = Date.now();
   try {
     const query: FactRecallQuery = {
       query: input.query ?? "",
@@ -640,6 +688,8 @@ export async function recallFactsHandler(
         : {}),
     };
     const result = await deps.factRecall.search(tenantId, query, ...(deps.workTracker ? [{ workTracker: deps.workTracker }] as const : []));
+    recordMcpRecall(deps, "recall_facts", startMs,
+      result.modeUnavailable ? "degraded" : "ok", result.modeUnavailable);
     const conversationId = trustedConversationId(deps, tenantId);
     // Telemetry — see recallSessionsHandler. Fire-and-forget.
     void trackDetached(deps, logFactQuery(tenantId, {
@@ -659,6 +709,7 @@ export async function recallFactsHandler(
     }));
     return ok(result);
   } catch (e) {
+    recordMcpRecall(deps, "recall_facts", startMs, mcpClassifyError(e, deps.requestContext?.signal));
     return err(e);
   }
 }
@@ -680,6 +731,7 @@ export async function recallCodeHandler(
   if (!deps.exemplarStore || !deps.installScope) {
     return err(new Error("code exemplars not wired in this deployment"));
   }
+  const startMs = Date.now();
   try {
     const result = await recallCode(
       tenantId,
@@ -715,8 +767,10 @@ export async function recallCodeHandler(
       tool: "recall_code",
       ...(conversationId !== undefined ? { conversationId } : {}),
     }));
+    recordMcpRecall(deps, "recall_code", startMs, "ok");
     return { content: [{ type: "text", text: format(result) }] };
   } catch (e) {
+    recordMcpRecall(deps, "recall_code", startMs, mcpClassifyError(e, deps.requestContext?.signal));
     return err(e);
   }
 }
@@ -740,6 +794,7 @@ export async function recallVoiceHandler(
   if (!deps.writingSamples) {
     return err(new Error("voice recall not wired in this deployment"));
   }
+  const startMs = Date.now();
   try {
     const args = recallVoiceInput.parse(input);
     const result = await recallVoice(
@@ -765,8 +820,10 @@ export async function recallVoiceHandler(
       tool: "recall_voice",
       ...(conversationId !== undefined ? { conversationId } : {}),
     }));
+    recordMcpRecall(deps, "recall_voice", startMs, "ok");
     return { content: [{ type: "text", text: format(result) }] };
   } catch (e) {
+    recordMcpRecall(deps, "recall_voice", startMs, mcpClassifyError(e, signal ?? deps.requestContext?.signal));
     return err(e);
   }
 }

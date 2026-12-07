@@ -29,7 +29,7 @@ import { dirname, extname, join, normalize, sep } from "node:path";
 import { Hono } from "hono";
 import pkg from "../../package.json" with { type: "json" };
 import { WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js";
-import { createMcpServer } from "../mcp/server.js";
+import { createMcpServer, mcpClassifyError } from "../mcp/server.js";
 import {
   makeOwnerOnlyBackupScratchDir,
   onlineBackupSnapshot,
@@ -132,7 +132,7 @@ import { buildFailureModeBlock } from "@core/signals/failure-mode-recall.js";
 import { aggregateFailureModes } from "@core/signals/aggregate.js";
 import { parseRelativeFloor } from "../hook/score-floor.js";
 import { warmupSnapshot } from "@core/health/warmup-state.js";
-import { buildSloResponse, type SloState } from "@core/health/slo-metrics.js";
+import { buildSloResponse, type SloSink, type SloState } from "@core/health/slo-metrics.js";
 import { laneHealthSnapshot } from "@core/health/embedding-lane-state.js";
 import { inflightSnapshot } from "@core/health/embed-inflight.js";
 import { recallEmbedBreaker } from "@core/health/embed-breaker.js";
@@ -239,11 +239,13 @@ export interface HttpDeps {
    *  Getter so the route always reads the live last-known value. */
   readonly diskGuard?: () => DiskGuardStatus | null;
   /**
-   * Wire to enable GET /api/health/slo (T1771). Narrowed to the reader the
-   * route needs so unit tests pass a fixture-backed fake instead of the
-   * daemon's SloMetricsStore.
+   * Wire to enable GET /api/health/slo (T1771). The snapshot reader serves
+   * the route; recordRecall (T3332) lets the recall routes record
+   * directly-observed calls. Both capabilities are optional on the shared
+   * SloSink so fixture fakes and single-deps tests keep compiling; the hook
+   * lane keeps flowing through the hook-log tail either way.
    */
-  readonly slo?: { snapshot(): SloState };
+  readonly slo?: SloSink;
   /**
    * Wire to enable the GET/POST /api/dreaming control-plane pair. The
    * settings themselves are the process-global in-memory registry
@@ -463,6 +465,24 @@ export interface AppEnv {
 
 function trackWork<T>(deps: HttpDeps, work: Promise<T>): Promise<T> {
   return deps.workTracker?.track(work) ?? work;
+}
+
+/** Record one HTTP recall-route call into the SLO store (T3332), labelled
+ *  source "http". The hook lane (x-recall-source: hook) is skipped — it is
+ *  already measured through the hook-log tail, and double counting would mix
+ *  the pull path with the hook path the MCP SLO section must stay separate
+ *  from. */
+function recordHttpRecall(
+  deps: HttpDeps,
+  tool: string,
+  source: string,
+  startMs: number,
+  outcome: "ok" | "timeout" | "error" | "degraded",
+  reason?: string,
+): void {
+  if (source === "hook" || !deps.slo?.recordRecall) return;
+  deps.slo.recordRecall(tool, outcome, Math.max(0, Date.now() - startMs),
+    { source: "http", ...(reason === undefined ? {} : { reason }) });
 }
 
 export function createApp(deps: HttpDeps): Hono<AppEnv> {
@@ -831,12 +851,13 @@ function registerHealthRoute(app: Hono<AppEnv>, deps: HttpDeps): void {
   // with the breached target names. Fixtures exercise the math in
   // tests/unit/core/health/slo-metrics.test.ts; this route is thin.
   app.get("/api/health/slo", (c) => {
-    if (!deps.slo) return c.json({ error: "slo metrics not wired" }, 503);
+    const snapshot = deps.slo?.snapshot;
+    if (!snapshot) return c.json({ error: "slo metrics not wired" }, 503);
     const raw = c.req.query("window") ?? "24h";
     if (raw !== "24h" && raw !== "7d") {
       return c.json({ error: `unknown window "${raw}" (expected "24h" or "7d")` }, 400);
     }
-    return c.json(buildSloResponse(deps.slo.snapshot(), raw, Date.now()));
+    return c.json(buildSloResponse(snapshot(), raw, Date.now()));
   });
 
   // Passive update poll for the UI. Same daily-cached check the CLI
@@ -1003,7 +1024,16 @@ function registerRecallRoutes(app: Hono<AppEnv>, deps: HttpDeps): void {
       ...(withExemplars ? { withRelatedExemplars: true } : {}),
       ...(includeSuperseded !== undefined ? { includeSuperseded } : {}),
     };
-    const result = await deps.recall.search(tenantId, query, ...(deps.workTracker ? [{ workTracker: deps.workTracker }] as const : []));
+    const recallStartMs = Date.now();
+    let result: Awaited<ReturnType<typeof deps.recall.search>>;
+    try {
+      result = await deps.recall.search(tenantId, query, ...(deps.workTracker ? [{ workTracker: deps.workTracker }] as const : []));
+    } catch (e) {
+      recordHttpRecall(deps, "recall_sessions", source, recallStartMs, mcpClassifyError(e));
+      throw e;
+    }
+    recordHttpRecall(deps, "recall_sessions", source, recallStartMs,
+      result.modeUnavailable ? "degraded" : "ok", result.modeUnavailable);
 
     // Fire-and-forget telemetry — never blocks the response.
     void trackWork(deps, logQuery(
@@ -1366,10 +1396,19 @@ function registerFactRoutes(app: Hono<AppEnv>, deps: HttpDeps): void {
       ...(kind !== undefined ? { kind: kind as FactKind } : {}),
       ...(minConfidence !== undefined ? { minConfidence } : {}),
     };
-    const result = await deps.factRecall.search(tenantId, query, ...(deps.workTracker ? [{ workTracker: deps.workTracker }] as const : []));
+    const recallStartMs = Date.now();
+    let result: Awaited<ReturnType<typeof deps.factRecall.search>>;
+    try {
+      result = await deps.factRecall.search(tenantId, query, ...(deps.workTracker ? [{ workTracker: deps.workTracker }] as const : []));
+    } catch (e) {
+      recordHttpRecall(deps, "recall_facts", c.req.header("x-recall-source") ?? "http", recallStartMs, mcpClassifyError(e));
+      throw e;
+    }
 
     const source = c.req.header("x-recall-source") ?? "http";
     const runtime = c.req.header("x-recall-runtime") ?? null;
+    recordHttpRecall(deps, "recall_facts", source, recallStartMs,
+      result.modeUnavailable ? "degraded" : "ok", result.modeUnavailable);
     void trackWork(deps, logFactQuery(
       tenantId,
       {

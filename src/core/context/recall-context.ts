@@ -86,12 +86,12 @@ export async function recallContext(tenantId: string, input: ContextRequest, dep
    * quoted fact, so the same ~48KB body was being SELECTed once per publish.
    */
   const hydrated = new Map<string, { readonly body: string; readonly bodyVersion: string }>();
-  const hydrate = async (factHits: readonly FactHit[], sessionHits: readonly RecallHit[]) => {
+  const hydrate = async (lane: RequestBudget, factHits: readonly FactHit[], sessionHits: readonly RecallHit[]) => {
     const ids = [...new Set([...factHits.map((f) => f.sourceSessionId), ...sessionHits.map((s) => s.id)])];
     if (!ids.length) return [];
-    return budget.run(async () => {
+    return lane.run(async () => {
       const metadata = await deps.store.getByIds(tenantId, ids);
-      budget.check();
+      lane.check();
       const currentVersions = new Map(metadata.map((s) => [s.id, s.bodyVersion]));
       const fullIds = new Set([...sessionHits.map((s) => s.id), ...factHits
         .filter((f) => f.sourceQuote && !hasCurrentSourceAssessment(f.sourceAnchor, currentVersions.get(f.sourceSessionId)))
@@ -102,7 +102,7 @@ export async function recallContext(tenantId: string, input: ContextRequest, dep
         return !cached || version !== cached.bodyVersion;
       });
       const full = await Promise.all(reads.map((id) => deps.store.getById(tenantId, id)));
-      budget.check();
+      lane.check();
       for (const s of full) {
         // Store what was actually read, not what the metadata row claimed a
         // moment earlier — a re-ingest between the two reads is exactly the
@@ -125,17 +125,24 @@ export async function recallContext(tenantId: string, input: ContextRequest, dep
       });
     });
   };
-  const publishFacts = async (result: Pick<FactRecallResult, "results">) => {
-    const sources = await hydrate(result.results, []);
-    budget.check();
+  /**
+   * Retrieved evidence is assigned BEFORE hydration: when the budget expires
+   * between a search resolving and its sources hydrating (the Dec-7 shape —
+   * a stalled loop pushing the facts scan past the deadline), the hits stay
+   * and the lane degrades to partial instead of discarding everything as
+   * unavailable. Hydration only adds source bodies; it never takes hits away.
+   */
+  const publishFacts = async (lane: RequestBudget, result: Pick<FactRecallResult, "results">) => {
     facts = result.results;
+    const sources = await hydrate(lane, result.results, []);
+    lane.check();
     for (const source of sources) sourceMap.set(source.id, source);
     factCoverage = "partial";
   };
-  const publishSessions = async (result: RecallResult) => {
-    const sources = await hydrate([], result.results);
-    budget.check();
+  const publishSessions = async (lane: RequestBudget, result: RecallResult) => {
     sessions = result.results;
+    const sources = await hydrate(lane, [], result.results);
+    lane.check();
     for (const source of sources) sourceMap.set(source.id, source);
     sessionCoverage = "partial";
   };
@@ -144,10 +151,6 @@ export async function recallContext(tenantId: string, input: ContextRequest, dep
     if (input.workstream !== undefined && deps.workstreams) {
       scope = await budget.run(() => resolveRecallScope(deps.workstreams!.store, tenantId, input.workstream));
     }
-    const options: RecallExecutionOptions = { signal: budget.signal, deadlineAt: budget.deadlineAt, now: budget.now,
-      ...(deps.workTracker ? { workTracker: deps.workTracker } : {}),
-      ...(scope.status === "all" ? {} : { workstreamIds: scope.workstreamIds }),
-      onPartialFacts: publishFacts, onPartialSessions: publishSessions };
     let current: CurrentValueSummary | null = null;
     if (exact && deps.factStore) {
       try {
@@ -162,18 +165,48 @@ export async function recallContext(tenantId: string, input: ContextRequest, dep
     }
     const unique = lookup?.complete === true && lookup.distinctValueCount === 1;
     const client = deps.recall.embeddingClient;
-    if (!exact && (input.mode === "hybrid" || input.mode === "semantic") && input.query === input.query.trim() && client && client === deps.factRecall?.embeddingClient) {
-      let shared: ReturnType<typeof embedForRecall> | undefined;
-      Object.defineProperties(options, {
-        queryEmbeddingIdentity: { value: { client, text: input.query, kind: "query" }, enumerable: true },
-        queryEmbedding: { get: () => shared ??= embedForRecall(client, input.query,
-          { signal: budget.signal, deadlineAt: budget.deadlineAt, now: budget.now, ...(deps.workTracker ? { workTracker: deps.workTracker } : {}) }, Math.min(deps.recall.embeddingTimeoutMs, 2_000)), enumerable: true },
-      });
-    }
+    // Each lane runs under its own budget with the full timeout: a slow facts
+    // lane (stalled loop, dead embedder) aborts only itself, so the sessions
+    // lane still returns its evidence instead of the whole call degrading.
+    // The overall budget above still bounds the scope/lookup phase and carries
+    // the caller's signal and outer deadline into both lanes.
+    const laneBase = {
+      ...(deps.workTracker ? { workTracker: deps.workTracker } : {}),
+      ...(scope.status === "all" ? {} : { workstreamIds: scope.workstreamIds }),
+    } as const;
+    const laneTimeoutMs = input.timeoutMs ?? 1_500;
+    const factBudget = new RequestBudget(laneTimeoutMs, { ...laneBase,
+      ...(input.signal !== undefined ? { signal: input.signal } : {}),
+      ...(input.deadlineAt !== undefined ? { deadlineAt: input.deadlineAt } : {}),
+      ...(deps.now ? { now: deps.now } : {}) });
+    const sessionBudget = new RequestBudget(laneTimeoutMs, { ...laneBase,
+      ...(input.signal !== undefined ? { signal: input.signal } : {}),
+      ...(input.deadlineAt !== undefined ? { deadlineAt: input.deadlineAt } : {}),
+      ...(deps.now ? { now: deps.now } : {}) });
+    // One query embedding per request, shared by both lanes (T1774 pattern).
+    // Defined as a per-lane getter over one memo so nothing embeds until the
+    // first lane that actually needs it asks, and a unique exact lookup still
+    // embeds zero times.
+    const useSharedEmbedding = !exact && (input.mode === "hybrid" || input.mode === "semantic")
+      && input.query === input.query.trim() && client !== undefined && client === deps.factRecall?.embeddingClient;
+    let sharedEmbedding: ReturnType<typeof embedForRecall> | undefined;
+    const sharedEmbeddingFor = (): ReturnType<typeof embedForRecall> => sharedEmbedding ??= embedForRecall(client!,
+      input.query, { signal: budget.signal, deadlineAt: budget.deadlineAt, now: budget.now,
+        ...(deps.workTracker ? { workTracker: deps.workTracker } : {}) },
+      Math.min(deps.recall.embeddingTimeoutMs, 2_000));
+    const laneOptions = (lane: RequestBudget, partial: Partial<RecallExecutionOptions>): RecallExecutionOptions => ({
+      signal: lane.signal, deadlineAt: lane.deadlineAt, now: lane.now, ...laneBase, ...partial,
+      ...(useSharedEmbedding ? {
+        queryEmbeddingIdentity: { client: client!, text: input.query, kind: "query" as const },
+        get queryEmbedding() { return sharedEmbeddingFor(); },
+      } : {}),
+    });
+    const factOptions = laneOptions(factBudget, { onPartialFacts: (r) => publishFacts(factBudget, r) });
+    const sessionOptions = laneOptions(sessionBudget, { onPartialSessions: (r) => publishSessions(sessionBudget, r) });
     const factLane = async () => {
       if (!deps.factRecall) reasons.push("facts_unavailable");
       try {
-        const result = await budget.run<Pick<FactRecallResult, "results" | "modeUnavailable">>(() => {
+        const result = await factBudget.run<Pick<FactRecallResult, "results" | "modeUnavailable">>(() => {
           if (!deps.factRecall) return Promise.resolve({ results: [] });
           factsExecuted = true;
           return deps.factRecall.search(tenantId, {
@@ -182,13 +215,13 @@ export async function recallContext(tenantId: string, input: ContextRequest, dep
             ...(input.subject ? { subject: input.subject } : {}),
             ...(input.predicate ? { predicate: input.predicate } : {}),
             ...(intent === "decision" ? { kind: "decision" as const } : {}),
-          }, options);
+          }, factOptions);
         });
         let hits = result.results;
         if (current && deps.factStore) {
           const missing = current.examples.filter((e) => !hits.some((f) => f.value === e.value));
           if (missing.length) {
-            const sourceFacts = await budget.run(() => deps.factStore!.listBySessions(tenantId, [...new Set(missing.map((e) => e.sourceSessionId))]));
+            const sourceFacts = await factBudget.run(() => deps.factStore!.listBySessions(tenantId, [...new Set(missing.map((e) => e.sourceSessionId))]));
             hits = [...missing.flatMap((e) => {
               const fact = sourceFacts.find((f) => f.subject === input.subject && f.predicate === input.predicate
                 && (input.property === undefined || f.property?.slug === input.property) && f.value === e.value && f.sourceSessionId === e.sourceSessionId && f.confidence >= DEFAULT_FACT_MIN_CONFIDENCE);
@@ -196,26 +229,39 @@ export async function recallContext(tenantId: string, input: ContextRequest, dep
             }), ...hits];
           }
         }
-        await publishFacts({ ...result, results: hits });
+        await publishFacts(factBudget, { ...result, results: hits });
         factCoverage = !deps.factRecall ? (hits.length ? "partial" : "unavailable") : result.modeUnavailable ? (input.mode === "semantic" ? "unavailable" : "partial") : "complete";
         if (result.modeUnavailable) { modeUnavailable = result.modeUnavailable; reasons.push("facts_semantic_unavailable"); }
-      } catch { reasons.push(budget.signal.aborted ? "facts_deadline_or_cancelled" : "facts_failed"); }
+      } catch {
+        reasons.push(factBudget.signal.aborted ? "facts_deadline_or_cancelled" : "facts_failed");
+        // Publish-before-hydrate keeps retrieved hits even when hydration ran
+        // over budget; a lane with evidence is partial, never unavailable.
+        if (facts.length > 0 && factCoverage === "unavailable") factCoverage = "partial";
+      }
     };
     const sessionLane = async () => {
       if (unique) { sessionCoverage = "complete"; return; }
       try {
-        const result = await budget.run(() => {
+        const result = await sessionBudget.run(() => {
           sessionsExecuted = true;
           return deps.recall.search(tenantId, { query: input.query, mode: input.mode ?? "keyword", limit: 4,
             ...(input.property !== undefined ? { property: input.property } : {}),
-            rewrite: false, includeSuperseded: intent === "history" }, options);
+            rewrite: false, includeSuperseded: intent === "history" }, sessionOptions);
         });
-        await publishSessions(result);
+        await publishSessions(sessionBudget, result);
         sessionCoverage = result.modeUnavailable ? (input.mode === "semantic" ? "unavailable" : "partial") : "complete";
         if (result.modeUnavailable) { modeUnavailable = result.modeUnavailable; reasons.push("sessions_semantic_unavailable"); }
-      } catch { reasons.push(budget.signal.aborted ? "sessions_deadline_or_cancelled" : "sessions_failed"); }
+      } catch {
+        reasons.push(sessionBudget.signal.aborted ? "sessions_deadline_or_cancelled" : "sessions_failed");
+        if (sessions.length > 0 && sessionCoverage === "unavailable") sessionCoverage = "partial";
+      }
     };
-    await Promise.all([factLane(), sessionLane()]);
+    try {
+      await Promise.all([factLane(), sessionLane()]);
+    } finally {
+      factBudget.dispose();
+      sessionBudget.dispose();
+    }
   } catch { reasons.push(budget.signal.aborted ? "request_deadline_or_cancelled" : "scope_failed"); }
   finally { budget.dispose(); }
   return { intent, exact, scope, ...(lookup ? { lookup } : {}), facts: [...facts], sessions: [...sessions],
