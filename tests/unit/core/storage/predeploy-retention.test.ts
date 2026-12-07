@@ -4,7 +4,7 @@
  * the data dir; nothing here touches the live ~/.nlm.
  */
 import Database from "better-sqlite3";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
@@ -13,6 +13,7 @@ import {
   predeployBackupsToPrune,
   PREDEPLOY_KEEP_DAYS_DEFAULT,
   removeWithSidecars,
+  resolveWeeklyDir,
   runPredeployRetention,
   runWeeklyOffdiskCopy,
   WEEKLY_KEEP_DEFAULT,
@@ -107,6 +108,15 @@ describe("predeployBackupsToPrune", () => {
       predeployBackupsToPrune(files, { nowMs: NOW, keepDays: 30, integrity: OK_INTEGRITY }),
     ).toEqual([]);
   });
+
+  it("review #1 fail-closed: refuses everything without a verified integrity record", () => {
+    const files = [
+      "canonical.sqlite.bak-20261123-old",
+      "canonical.sqlite.bak-20261201-newest",
+    ];
+    expect(predeployBackupsToPrune(files, { nowMs: NOW, integrity: null })).toEqual([]);
+    expect(predeployBackupsToPrune(files, { nowMs: NOW })).toEqual([]);
+  });
 });
 
 describe("runPredeployRetention (temp data dir)", () => {
@@ -168,6 +178,30 @@ describe("runPredeployRetention (temp data dir)", () => {
     expect(res.refused).toMatch(/verification failed/);
     expect(readdirSync(dir)).toHaveLength(3);
   });
+
+  it("review #1 fail-closed IO: deletes nothing when the integrity state is missing", () => {
+    for (const f of [
+      "canonical.sqlite.bak-20261123-t1770-timing",
+      "canonical.sqlite.bak-20261201-rc12-public",
+    ]) {
+      writeFileSync(join(dir, f), "x");
+    }
+    const res = runPredeployRetention(dir, { nowMs: NOW, logger });
+    expect(res.pruned).toEqual([]);
+    expect(res.refused).toMatch(/no verified/i);
+    expect(readdirSync(dir)).toHaveLength(2);
+    expect(logs.some((l) => /no verified/i.test(l))).toBe(true);
+  });
+
+  it("review #1 fail-closed IO: corrupt integrity JSON refuses too", () => {
+    writeFileSync(join(dir, "canonical.sqlite.bak-20261123-old"), "x");
+    writeFileSync(join(dir, "canonical.sqlite.bak-20261201-newest"), "x");
+    writeFileSync(join(dir, "backup-integrity.json"), "not json{");
+    const res = runPredeployRetention(dir, { nowMs: NOW, logger });
+    expect(res.pruned).toEqual([]);
+    expect(res.refused).toMatch(/no verified/i);
+    expect(readdirSync(dir)).toHaveLength(3);
+  });
 });
 
 describe("weekly off-disk copy", () => {
@@ -193,7 +227,7 @@ describe("weekly off-disk copy", () => {
       age(join(src, "canonical-202611010000.sqlite"), 30);
       makeDb(join(src, "canonical-202612071200.sqlite"), "new");
       const logs: string[] = [];
-      const res = await runWeeklyOffdiskCopy({ backupsDir: src, targetDir: dst, logger: (m) => logs.push(m) });
+      const res = await runWeeklyOffdiskCopy({ backupsDir: src, targetDir: dst, dataDir: src, logger: (m) => logs.push(m) });
       expect(res.copied).toBe("canonical-202612071200.sqlite");
       expect(res.pruned).toEqual([]);
       // Atomic: the promoted name is there, no temp name remains.
@@ -208,6 +242,20 @@ describe("weekly off-disk copy", () => {
     }
   });
 
+  it("review #2: the promoted off-disk copy lands at 0600", async () => {
+    const src = mkdtempSync(join(tmpdir(), "nlm-offdisk-mode-src-"));
+    const dst = mkdtempSync(join(tmpdir(), "nlm-offdisk-mode-dst-"));
+    try {
+      makeDb(join(src, "canonical-202612071200.sqlite"), "new");
+      const res = await runWeeklyOffdiskCopy({ backupsDir: src, targetDir: dst, dataDir: src, logger: () => {} });
+      expect(res.copied).toBe("canonical-202612071200.sqlite");
+      expect(statSync(join(dst, "canonical-202612071200.sqlite")).mode & 0o777).toBe(0o600);
+    } finally {
+      rmSync(src, { recursive: true, force: true });
+      rmSync(dst, { recursive: true, force: true });
+    }
+  });
+
   it("skips when the target is fresh", async () => {
     const src = mkdtempSync(join(tmpdir(), "nlm-offdisk-fresh-src-"));
     const dst = mkdtempSync(join(tmpdir(), "nlm-offdisk-fresh-dst-"));
@@ -215,8 +263,8 @@ describe("weekly off-disk copy", () => {
       makeDb(join(src, "canonical-202612071200.sqlite"), "new");
       const logs: string[] = [];
       const logger = (m: string) => logs.push(m);
-      await runWeeklyOffdiskCopy({ backupsDir: src, targetDir: dst, logger });
-      const second = await runWeeklyOffdiskCopy({ backupsDir: src, targetDir: dst, logger });
+      await runWeeklyOffdiskCopy({ backupsDir: src, targetDir: dst, dataDir: src, logger });
+      const second = await runWeeklyOffdiskCopy({ backupsDir: src, targetDir: dst, dataDir: src, logger });
       expect(second.copied).toBeNull();
       expect(second.skipped).toMatch(/fresh/);
       expect(second.pruned).toEqual([]);
@@ -249,6 +297,7 @@ describe("weekly off-disk copy", () => {
       const res = await runWeeklyOffdiskCopy({
         backupsDir: src,
         targetDir: dst,
+        dataDir: src,
         keep: 4,
         logger: (m) => logs.push(m),
       });
@@ -278,6 +327,7 @@ describe("weekly off-disk copy", () => {
       const res = await runWeeklyOffdiskCopy({
         backupsDir: src,
         targetDir: dst,
+        dataDir: src,
         logger: (m) => logs.push(m),
         copyFile: () => {
           throw new Error("EIO: disk not ready");
@@ -305,6 +355,7 @@ describe("weekly off-disk copy", () => {
       const res = await runWeeklyOffdiskCopy({
         backupsDir: src,
         targetDir: dst,
+        dataDir: src,
         logger: (m) => logs.push(m),
         quickCheck: async () => ({ ok: false as const, error: "garbled page" }),
       });
@@ -341,6 +392,7 @@ describe("weekly off-disk copy", () => {
       const res = await runWeeklyOffdiskCopy({
         backupsDir: src,
         targetDir: dst,
+        dataDir: src,
         keep: 4,
         logger: (m) => logs.push(m),
         quickCheck: async () => ({ ok: false as const, error: "garbled page" }),
@@ -377,6 +429,7 @@ describe("weekly off-disk copy", () => {
       const res = await runWeeklyOffdiskCopy({
         backupsDir: src,
         targetDir: dst,
+        dataDir: src,
         keep: 4,
         logger: (m) => logs.push(m),
         quickCheck: async () => ({ ok: true as const }),
@@ -399,7 +452,7 @@ describe("weekly off-disk copy", () => {
       makeDb(join(src, "canonical-202612071200.sqlite"), "new");
       const target = join(root, "no-such-volume", "nlm");
       const logs: string[] = [];
-      const res = await runWeeklyOffdiskCopy({ backupsDir: src, targetDir: target, logger: (m) => logs.push(m) });
+      const res = await runWeeklyOffdiskCopy({ backupsDir: src, targetDir: target, dataDir: src, logger: (m) => logs.push(m) });
       expect(res.copied).toBeNull();
       expect(res.skipped).toMatch(/not mounted/);
       expect(res.pruned).toEqual([]);
@@ -415,13 +468,106 @@ describe("weekly off-disk copy", () => {
     const src = mkdtempSync(join(tmpdir(), "nlm-offdisk-empty-"));
     const dst = mkdtempSync(join(tmpdir(), "nlm-offdisk-empty-dst-"));
     try {
-      const res = await runWeeklyOffdiskCopy({ backupsDir: src, targetDir: dst, logger: () => {} });
+      const res = await runWeeklyOffdiskCopy({ backupsDir: src, targetDir: dst, dataDir: src, logger: () => {} });
       expect(res.copied).toBeNull();
       expect(res.pruned).toEqual([]);
     } finally {
       rmSync(src, { recursive: true, force: true });
       rmSync(dst, { recursive: true, force: true });
     }
+  });
+
+  it("review #3: prunes only exact weekly-pattern names, ignoring lookalikes", async () => {
+    const src = mkdtempSync(join(tmpdir(), "nlm-offdisk-pattern-src-"));
+    const dst = mkdtempSync(join(tmpdir(), "nlm-offdisk-pattern-dst-"));
+    try {
+      makeDb(join(src, "canonical-202001010000.sqlite"), "ancient");
+      age(join(src, "canonical-202001010000.sqlite"), 365);
+      const names = [
+        "canonical-202612030000.sqlite",
+        "canonical-202612040000.sqlite",
+        "canonical-202612050000.sqlite",
+        "canonical-202612060000.sqlite",
+        "canonical-202612071200.sqlite",
+      ];
+      names.forEach((f, i) => {
+        makeDb(join(dst, f), f);
+        age(join(dst, f), names.length - i); // newest 1d old → no copy due
+      });
+      // A fresh lookalike: matches the old broad pattern but is not a copy
+      // this job wrote. It must neither suppress copies nor be pruned.
+      writeFileSync(join(dst, "canonical-evil.sqlite"), "x");
+      const logs: string[] = [];
+      const res = await runWeeklyOffdiskCopy({
+        backupsDir: src,
+        targetDir: dst,
+        dataDir: src,
+        keep: 4,
+        logger: (m) => logs.push(m),
+        quickCheck: async () => ({ ok: true as const }),
+      });
+      expect(res.copied).toBeNull();
+      expect(res.pruned).toEqual(["canonical-202612030000.sqlite"]);
+      expect(existsSync(join(dst, "canonical-evil.sqlite"))).toBe(true);
+      expect(readdirSync(dst)).toHaveLength(5); // 4 exact survivors + the ignored lookalike
+    } finally {
+      rmSync(src, { recursive: true, force: true });
+      rmSync(dst, { recursive: true, force: true });
+    }
+  });
+
+  it("review #3: refuses a target inside the data dir — no copy, no prune, nothing created", async () => {
+    const root = mkdtempSync(join(tmpdir(), "nlm-offdisk-guard-"));
+    try {
+      const backups = join(root, "backups");
+      mkdirSync(backups, { recursive: true });
+      makeDb(join(backups, "canonical-202612071200.sqlite"), "new");
+      const target = join(backups, "evil-target");
+      const logs: string[] = [];
+      const res = await runWeeklyOffdiskCopy({
+        backupsDir: backups,
+        targetDir: target,
+        dataDir: root,
+        logger: (m) => logs.push(m),
+      });
+      expect(res.copied).toBeNull();
+      expect(res.pruned).toEqual([]);
+      expect(res.refused ?? res.skipped).toMatch(/data dir|backups dir/i);
+      expect(existsSync(target)).toBe(false);
+      expect(readdirSync(backups)).toEqual(["canonical-202612071200.sqlite"]);
+      expect(logs.some((l) => /refus/i.test(l))).toBe(true);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("review #3 resolveWeeklyDir", () => {
+  const roots = { dataDir: "/Users/e/.nlm", backupsDir: "/Users/e/.nlm/backups", home: "/Users/e" };
+  it("refuses relative paths", () => {
+    expect(resolveWeeklyDir("mnt/nas/nlm", roots).ok).toBe(false);
+  });
+  it("refuses /, $HOME, the data dir, the backups dir, and anything inside the data dir", () => {
+    for (const t of [
+      "/",
+      "/Users/e",
+      "/Users/e/",
+      "/Users/e/.nlm",
+      "/Users/e/.nlm/backups",
+      "/Users/e/.nlm/backups/x",
+      "/Users/e/.nlm/evil",
+    ]) {
+      expect(resolveWeeklyDir(t, roots).ok).toBe(false);
+    }
+  });
+  it("accepts a resolved off-disk target and normalizes it", () => {
+    expect(resolveWeeklyDir("/Volumes/Promise RAID/Backups/MSM5/nlm/", roots)).toEqual({
+      ok: true,
+      dir: "/Volumes/Promise RAID/Backups/MSM5/nlm",
+    });
+  });
+  it("accepts a path that merely shares a string prefix with the data dir", () => {
+    expect(resolveWeeklyDir("/Users/e/.nlm2", roots).ok).toBe(true);
   });
 });
 

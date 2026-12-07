@@ -36,7 +36,7 @@ import { chmodSync, mkdirSync, readdirSync, renameSync, rmSync, statSync, writeF
 import { basename, dirname, join } from "node:path";
 import { backupDir } from "./backup-rotation.js";
 import { runQuickCheckOnFile, type BackupCheckResult } from "./backup-check.js";
-import { offdiskDir, removeWithSidecars, runPredeployRetention, runWeeklyOffdiskCopy, weeklyKeep } from "./predeploy-retention.js";
+import { offdiskDir, predeployKeepDays, removeWithSidecars, runPredeployRetention, runWeeklyOffdiskCopy, weeklyKeep } from "./predeploy-retention.js";
 
 /** This job's own outputs. The older date-stamped canonical-YYYY-MM-DD.sqlite
  *  snapshots from `nlm backup` share the retention window (see
@@ -293,14 +293,15 @@ export async function runScheduledBackup(deps: BackupRunDeps): Promise<BackupRun
   // configured. Best-effort: a retention failure must not fail a verified
   // backup.
   try {
-    runPredeployRetention(dataDir, { logger: log });
+    const pre = runPredeployRetention(dataDir, { keepDays: predeployKeepDays(env), logger: log });
+    if (pre.refused) log(`[backup] WARN ${pre.refused}`);
   } catch (e) {
     log(`[backup] WARN pre-deploy retention skipped: ${e instanceof Error ? e.message : String(e)}`);
   }
   const weeklyDir = offdiskDir(env);
   if (weeklyDir !== null) {
     try {
-      await runWeeklyOffdiskCopy({ backupsDir: dir, targetDir: weeklyDir, keep: weeklyKeep(env), logger: log });
+      await runWeeklyOffdiskCopy({ backupsDir: dir, targetDir: weeklyDir, dataDir, keep: weeklyKeep(env), logger: log });
     } catch (e) {
       log(`[backup] WARN weekly off-disk copy skipped: ${e instanceof Error ? e.message : String(e)}`);
     }

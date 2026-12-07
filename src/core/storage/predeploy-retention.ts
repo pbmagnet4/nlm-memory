@@ -20,8 +20,9 @@
  * verified snapshot is copied only when the target holds nothing fresher.
  */
 
-import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync } from "node:fs";
-import { basename, dirname, join } from "node:path";
+import { chmodSync, copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync } from "node:fs";
+import { homedir } from "node:os";
+import { basename, dirname, isAbsolute, join, resolve, sep } from "node:path";
 import { runQuickCheckOnFile, type BackupCheckResult } from "./backup-check.js";
 import { pickNewestBackup } from "./restore-drill.js";
 
@@ -32,7 +33,6 @@ const DAY_MS = 86_400_000;
 
 const SIDECAR_RE = /-(shm|wal)$/;
 const PREDEPLOY_RE = /^canonical\.sqlite\.bak-(\d{8})-(.+)$/;
-const SNAPSHOT_RE = /^canonical-.*\.sqlite$/;
 
 function stampToMs(stamp: string): number {
   return Date.UTC(
@@ -91,14 +91,15 @@ function predeployKeepDays(env: NodeJS.ProcessEnv): number {
 
 /**
  * The pre-deploy files to delete (base files and their sidecars).
- * Pure: the newest group is never listed, and a failed verification
- * (integrity present with ok:false) refuses everything.
+ * Pure and fail-closed: the newest group is never listed, and anything
+ * but a verified ok:true integrity record refuses everything — a missing
+ * or unreadable state deletes nothing.
  */
 export function predeployBackupsToPrune(
   filenames: ReadonlyArray<string>,
   opts: PredeployPruneOpts,
 ): string[] {
-  if (opts.integrity && !opts.integrity.ok) return [];
+  if (!opts.integrity || !opts.integrity.ok) return [];
   const keepDays = opts.keepDays ?? PREDEPLOY_KEEP_DAYS_DEFAULT;
   const groups = groupPredeployBackups(filenames);
   if (groups.length === 0) return [];
@@ -133,8 +134,8 @@ export interface PredeployRetentionResult {
 
 /**
  * Delete expired pre-deploy groups in `dataDir` (the dir holding
- * canonical.sqlite), logging every deletion. Never throws for missing
- * state; a failed verification refuses all deletions.
+ * canonical.sqlite), logging every deletion. Fail-closed: a missing,
+ * unreadable, or failed integrity record deletes nothing.
  */
 export function runPredeployRetention(
   dataDir: string,
@@ -143,7 +144,13 @@ export function runPredeployRetention(
   const log = opts.logger ?? ((m: string) => console.error(m));
   const nowMs = opts.nowMs ?? Date.now();
   const integrity = readIntegrity(dataDir);
-  if (integrity && !integrity.ok) {
+  if (!integrity) {
+    const reason =
+      "pre-deploy retention refused: no verified integrity record (backup-integrity.json missing or unreadable) — keeping everything";
+    log(`[backup] ${reason}`);
+    return { pruned: [], keptNewest: null, refused: reason };
+  }
+  if (!integrity.ok) {
     const reason =
       `pre-deploy retention refused: last verification failed on ${integrity.backup} — keeping everything`;
     log(`[backup] ${reason}`);
@@ -164,9 +171,6 @@ export function runPredeployRetention(
   for (const victim of pruned) {
     rmSync(join(dataDir, victim), { force: true });
     log(`[backup] pruned pre-deploy copy ${victim}`);
-  }
-  if (integrity === null && groups.length > 0) {
-    log("[backup] no backup-integrity.json: newest pre-deploy copy kept, the rest past the window pruned");
   }
   return { pruned, keptNewest: groups.length > 0 ? groups[groups.length - 1]!.base : null };
 }
@@ -206,24 +210,69 @@ export function removeWithSidecars(p: string): void {
   for (const f of [p, `${p}-shm`, `${p}-wal`]) rmSync(f, { force: true });
 }
 
+/** Exact names this job writes off-disk: both nightly snapshot generations. */
+const WEEKLY_COPY_RE = /^canonical-(\d{12}|\d{4}-\d{2}-\d{2})\.sqlite$/;
+
+export interface WeeklyDirRoots {
+  readonly dataDir: string;
+  readonly backupsDir: string;
+  readonly home?: string;
+}
+
+export type WeeklyDirCheck =
+  | { readonly ok: true; readonly dir: string }
+  | { readonly ok: false; readonly reason: string };
+
+/**
+ * Validate an off-disk target before anything is created or deleted under
+ * it. Absolute path required; the filesystem root, $HOME itself, and the
+ * NLM data dir (including the backups dir) are refused — an operator typo
+ * must never turn the live store into a prune root. Returns the resolved
+ * dir so callers log and use one canonical path.
+ */
+export function resolveWeeklyDir(raw: string, roots: WeeklyDirRoots): WeeklyDirCheck {
+  if (!isAbsolute(raw)) {
+    return { ok: false, reason: `off-disk target must be an absolute path: ${raw}` };
+  }
+  const dir = resolve(raw);
+  const home = resolve(roots.home ?? homedir());
+  const dataDir = resolve(roots.dataDir);
+  const backupsDir = resolve(roots.backupsDir);
+  const inside = (p: string, root: string): boolean => p === root || p.startsWith(root + sep);
+  if (dir === sep) return { ok: false, reason: `refusing off-disk target at the filesystem root: ${dir}` };
+  if (dir === home) return { ok: false, reason: `refusing off-disk target at $HOME itself: ${dir}` };
+  if (inside(dir, backupsDir)) {
+    return { ok: false, reason: `refusing off-disk target inside the NLM backups dir: ${dir}` };
+  }
+  if (inside(dir, dataDir)) {
+    return { ok: false, reason: `refusing off-disk target inside the NLM data dir: ${dir}` };
+  }
+  return { ok: true, dir };
+}
+
 /**
  * Copy the newest snapshot into the off-disk target when it holds nothing
  * fresher than 7 days, then enforce retention: the newest `keep` verified
  * copies survive, older ones are deleted and each deletion is logged.
  *
- * Safety, in order: a missing target parent means the volume is not
- * mounted — fail soft without creating directories on the root volume; the
- * copy lands on a temp name and is promoted by rename only after
- * quick_check passes, so a half-written copy is never counted (the temp
- * name matches neither the snapshot pattern nor a future prune); a failed
- * copy or a failed verification discards the temp, keeps every existing
- * copy, and prunes nothing; pruning without a fresh verified copy first
- * re-verifies the newest target copy and refuses when that check fails.
- * Never throws: callers treat this as best-effort next to the local backup.
+ * Safety, in order: the target is validated first (absolute, outside the
+ * data dir, not `/` or `$HOME`) — a refused target copies and prunes
+ * nothing; a missing target parent means the volume is not mounted — fail
+ * soft without creating directories on the root volume; the copy lands on
+ * a temp name at 0600 and is promoted by rename only after quick_check
+ * passes, so a half-written copy is never counted (the temp name matches
+ * neither the snapshot pattern nor a future prune); a failed copy or a
+ * failed verification discards the temp, keeps every existing copy, and
+ * prunes nothing; pruning without a fresh verified copy first re-verifies
+ * the newest target copy and refuses when that check fails. Only exact
+ * weekly-pattern names are ever counted or pruned. Never throws: callers
+ * treat this as best-effort next to the local backup.
  */
 export async function runWeeklyOffdiskCopy(opts: {
   readonly backupsDir: string;
   readonly targetDir: string;
+  /** Guard root: the NLM data dir. The target must resolve outside it. */
+  readonly dataDir: string;
   readonly keep?: number;
   readonly nowMs?: number;
   readonly logger?: (msg: string) => void;
@@ -235,27 +284,33 @@ export async function runWeeklyOffdiskCopy(opts: {
   const keep = opts.keep ?? WEEKLY_KEEP_DEFAULT;
   const quickCheck = opts.quickCheck ?? runQuickCheckOnFile;
   const copyFile = opts.copyFile ?? copyFileSync;
-  if (!existsSync(dirname(opts.targetDir))) {
-    const skipped = `off-disk target volume not mounted (parent missing): ${opts.targetDir}`;
+  const checked = resolveWeeklyDir(opts.targetDir, { dataDir: opts.dataDir, backupsDir: opts.backupsDir });
+  if (!checked.ok) {
+    log(`[backup] ERROR weekly off-disk copy refused: ${checked.reason} (no copy, no prune)`);
+    return { copied: null, skipped: checked.reason, pruned: [], refused: checked.reason };
+  }
+  const targetDir = checked.dir;
+  if (!existsSync(dirname(targetDir))) {
+    const skipped = `off-disk target volume not mounted (parent missing): ${targetDir}`;
     log(`[backup] WARN weekly off-disk copy skipped: ${skipped}`);
     return { copied: null, skipped, pruned: [] };
   }
-  mkdirSync(opts.targetDir, { recursive: true });
+  mkdirSync(targetDir, { recursive: true });
   // Stale temps from an interrupted pass are never valid copies.
-  for (const f of readdirSync(opts.targetDir)) {
-    if (/\.partial(-shm|-wal)?$/.test(f)) removeWithSidecars(join(opts.targetDir, f));
+  for (const f of readdirSync(targetDir)) {
+    if (/\.partial(-shm|-wal)?$/.test(f)) removeWithSidecars(join(targetDir, f));
   }
   const snapshots = (): { name: string; mtimeMs: number }[] => {
     let names: string[];
     try {
-      names = readdirSync(opts.targetDir).filter((f) => SNAPSHOT_RE.test(f));
+      names = readdirSync(targetDir).filter((f) => WEEKLY_COPY_RE.test(f));
     } catch {
       return [];
     }
     const out: { name: string; mtimeMs: number }[] = [];
     for (const n of names) {
       try {
-        out.push({ name: n, mtimeMs: statSync(join(opts.targetDir, n)).mtimeMs });
+        out.push({ name: n, mtimeMs: statSync(join(targetDir, n)).mtimeMs });
       } catch {
         // A file that vanished mid-listing is not fresh evidence.
       }
@@ -269,9 +324,10 @@ export async function runWeeklyOffdiskCopy(opts: {
   let copied: string | null = null;
   if (nowMs - freshest >= WEEKLY_COPY_INTERVAL_MS) {
     const name = basename(newest);
-    const temp = join(opts.targetDir, `${name}.partial`);
+    const temp = join(targetDir, `${name}.partial`);
     try {
       copyFile(newest, temp);
+      chmodSync(temp, 0o600);
     } catch (e) {
       removeWithSidecars(temp);
       const skipped = `copy failed: ${errText(e)} (existing copies kept, nothing pruned)`;
@@ -291,11 +347,12 @@ export async function runWeeklyOffdiskCopy(opts: {
       log(`[backup] ERROR weekly off-disk copy ${skipped}`);
       return { copied: null, skipped, pruned: [] };
     }
-    renameSync(temp, join(opts.targetDir, name));
-    // The check may have left sidecars next to the temp name.
+    renameSync(temp, join(targetDir, name));
+    // The check may have left sidecars next to the temp name. Rename
+    // preserves the 0600 mode, so the promoted file needs no second chmod.
     removeWithSidecars(temp);
     copied = name;
-    log(`[backup] weekly off-disk copy ${name} → ${opts.targetDir}`);
+    log(`[backup] weekly off-disk copy ${name} → ${targetDir}`);
   }
   const after = snapshots();
   if (after.length <= keep) {
@@ -307,7 +364,7 @@ export async function runWeeklyOffdiskCopy(opts: {
     // shrinking the window.
     let check: BackupCheckResult;
     try {
-      check = await quickCheck(join(opts.targetDir, after[0]!.name));
+      check = await quickCheck(join(targetDir, after[0]!.name));
     } catch (e) {
       check = { ok: false, error: errText(e) };
     }
@@ -323,9 +380,10 @@ export async function runWeeklyOffdiskCopy(opts: {
       };
     }
   }
+  log(`[backup] weekly off-disk target ${targetDir}: keeping newest ${keep}`);
   const victims = after.slice(keep).map((s) => s.name).sort();
   for (const v of victims) {
-    rmSync(join(opts.targetDir, v), { force: true });
+    rmSync(join(targetDir, v), { force: true });
     log(`[backup] pruned off-disk copy ${v}`);
   }
   return { copied, skipped: copied ? "" : "off-disk target already fresh (<7d)", pruned: victims };

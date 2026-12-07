@@ -62,7 +62,7 @@ import { listBackupDates, resolveBackup, runRollingBackup } from "../core/storag
 import { backupDir } from "../core/storage/backup-rotation.js";
 import { backupIntervalMs, nextScheduledBackupDelayMs, runScheduledBackup, scheduledBackupEnabled } from "../core/storage/scheduled-backup.js";
 import { pickNewestBackup, runRestoreDrill } from "../core/storage/restore-drill.js";
-import { offdiskDir, runPredeployRetention, runWeeklyOffdiskCopy, weeklyKeep } from "../core/storage/predeploy-retention.js";
+import { offdiskDir, predeployKeepDays, runPredeployRetention, runWeeklyOffdiskCopy, weeklyKeep } from "../core/storage/predeploy-retention.js";
 import { createDiskGuard } from "../core/health/disk-guard.js";
 import { fileBackedDbPath } from "../core/storage/one-shot-worker.js";
 import { createWalPredrainer, WAL_PREDRAIN_CHECK_INTERVAL_MS } from "../core/storage/wal-predrain.js";
@@ -3713,7 +3713,7 @@ const backupCommand = program
       // bak-* copies older than 7d go, the newest always stays, and a
       // failed verification refuses everything. Then the weekly off-disk
       // copy when NLM_BACKUP_WEEKLY_DIR is configured.
-      const pre = runPredeployRetention(dirname(dbPath()));
+      const pre = runPredeployRetention(dirname(dbPath()), { keepDays: predeployKeepDays(process.env) });
       if (pre.pruned.length > 0) console.log(`Pruned ${pre.pruned.length} pre-deploy ${pre.pruned.length === 1 ? "copy" : "copies"} older than 7d (newest kept)`);
       if (pre.refused) console.log(pre.refused);
       const weeklyDir = offdiskDir(process.env);
@@ -3721,6 +3721,7 @@ const backupCommand = program
         const weekly = await runWeeklyOffdiskCopy({
           backupsDir: backupDir(dbPath()),
           targetDir: weeklyDir,
+          dataDir: dirname(dbPath()),
           keep: weeklyKeep(process.env),
         });
         if (weekly.copied) console.log(`Weekly off-disk copy: ${weekly.copied} → ${weeklyDir}`);
