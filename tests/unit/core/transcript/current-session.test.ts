@@ -79,6 +79,53 @@ describe("findCurrentSession", () => {
     const res = await findCurrentSession({ adapters: [broken, adapter("claude-code", [newer])], cwd: "/repo" });
     expect(res?.session.runtimeSessionId).toBe("b");
   });
+
+  it("pinned lookup uses resolveSession and parses only the target (T3335)", async () => {
+    const target = chunk({ id: "muse_t", runtimeSessionId: "t", sourcePath: "/t" });
+    const other = chunk({ runtimeSessionId: "o", sourcePath: "/o" });
+    const parsed: string[] = [];
+    let discovered = 0;
+    const base = adapter("muse", [target, other]);
+    const fast = {
+      ...base,
+      resolveSession: async (id: string) => (id === "t" || id === "muse_t" ? "/t" : null),
+      discover: async () => {
+        discovered++;
+        return ["/t", "/o"];
+      },
+      parseSession: async (path: string) => {
+        parsed.push(path);
+        return [target, other].find((s) => s.sourcePath === path) ?? null;
+      },
+    };
+    const res = await findCurrentSession({ adapters: [fast as TranscriptAdapter], sessionId: "t" });
+    expect(res?.session.runtimeSessionId).toBe("t");
+    expect(res?.selection).toBe("exact-session-id");
+    expect(parsed).toEqual(["/t"]);
+    expect(discovered).toBe(0);
+  });
+
+  it("pinned lookup with resolveSession returning null finds nothing without a full scan (T3335)", async () => {
+    const only = chunk({ runtimeSessionId: "o", sourcePath: "/o" });
+    let discovered = 0;
+    let parsed = 0;
+    const base = adapter("muse", [only]);
+    const fast = {
+      ...base,
+      resolveSession: async () => null,
+      discover: async () => {
+        discovered++;
+        return ["/o"];
+      },
+      parseSession: async () => {
+        parsed++;
+        return null;
+      },
+    };
+    expect(await findCurrentSession({ adapters: [fast as TranscriptAdapter], sessionId: "zzz" })).toBeNull();
+    expect(discovered).toBe(0);
+    expect(parsed).toBe(0);
+  });
 });
 
 describe("runtimeAdapterNames", () => {

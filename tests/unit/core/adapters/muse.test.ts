@@ -92,6 +92,93 @@ describe("MuseAdapter.discover", () => {
   });
 });
 
+describe("MuseAdapter.resolveSession — pinned lookup touches only the target (T3335)", () => {
+  const META =
+    '{"recorded_at":1750000000000000,"payload_type":"runtime.session.metadata","payload":{"record":{"workspace_root":"/tmp/proj","model":"m"}}}\n';
+  const sessionBody = (q: string, a: string, ts = 1750000000000000): string =>
+    `${META}` +
+    `{"recorded_at":${ts},"payload_type":"runtime.user_intent.accepted","payload":{"surface":"main","refill_blocks":[{"kind":"text","text":"${q}"}]}}\n` +
+    `{"recorded_at":${ts + 1000},"payload_type":"runtime.session","payload":{"event":{"kind":"assistant_message_committed","text":"${a}"}}}\n`;
+
+  function layout(): { dir: string; target: string; other: string } {
+    const dir = mkdtempSync(join(tmpdir(), "muse-resolve-"));
+    const targetDir = join(dir, "2026", "12", "07", "target-id");
+    const otherDir = join(dir, "2026", "12", "06", "other-id");
+    mkdirSync(targetDir, { recursive: true });
+    mkdirSync(otherDir, { recursive: true });
+    const target = join(targetDir, "session.jsonl");
+    const other = join(otherDir, "session.jsonl");
+    writeFileSync(target, sessionBody("target question", "target answer"));
+    writeFileSync(other, sessionBody("other question", "other answer"));
+    return { dir, target, other };
+  }
+
+  it("resolves a top-level session id to its session.jsonl", async () => {
+    const { dir, target } = layout();
+    try {
+      const adapter = new MuseAdapter({ sessionsPath: dir });
+      expect(await adapter.resolveSession("target-id")).toBe(target);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("accepts the muse_-prefixed id form", async () => {
+    const { dir, target } = layout();
+    try {
+      const adapter = new MuseAdapter({ sessionsPath: dir });
+      expect(await adapter.resolveSession("muse_target-id")).toBe(target);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("resolves a <parent>/agent-<sub> id to the subagent session.jsonl", async () => {
+    const { dir } = layout();
+    try {
+      const subDir = join(dir, "2026", "12", "07", "target-id", "subagent", "sub-1");
+      mkdirSync(subDir, { recursive: true });
+      const subFile = join(subDir, "session.jsonl");
+      writeFileSync(subFile, sessionBody("sub question", "sub answer"));
+      const adapter = new MuseAdapter({ sessionsPath: dir });
+      expect(await adapter.resolveSession("target-id/agent-sub-1")).toBe(subFile);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("returns null for an unknown id", async () => {
+    const { dir } = layout();
+    try {
+      const adapter = new MuseAdapter({ sessionsPath: dir });
+      expect(await adapter.resolveSession("nope")).toBeNull();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("a pinned findCurrentSession parses only the resolved file", async () => {
+    const { dir } = layout();
+    try {
+      const adapter = new MuseAdapter({ sessionsPath: dir });
+      const seen: string[] = [];
+      const orig = adapter.parseSession.bind(adapter);
+      adapter.parseSession = async (path: string, pacing = {}) => {
+        seen.push(path);
+        return orig(path, pacing);
+      };
+      const { findCurrentSession } = await import("../../../../src/core/transcript/current-session.js");
+      const res = await findCurrentSession({ adapters: [adapter], sessionId: "target-id" });
+      expect(res?.selection).toBe("exact-session-id");
+      expect(res?.session.text).toContain("target question");
+      expect(res?.session.text).not.toContain("other question");
+      expect(seen).toHaveLength(1);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
 describe("museRuntimeSessionId", () => {
   it("uses the session directory for a top-level session", () => {
     expect(museRuntimeSessionId("/s/2026/09/17/01a0-top/session.jsonl")).toBe("01a0-top");

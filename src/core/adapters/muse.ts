@@ -117,6 +117,60 @@ export class MuseAdapter implements TranscriptAdapter {
     return found.map((f) => f.path);
   }
 
+  /**
+   * T3335: locate one pinned session by directory name without reading any
+   * other session's file. Layout is
+   * `<sessions>/YYYY/MM/DD/<session-id>/session.jsonl`, with subagent runs at
+   * `<parent>/subagent/<sub-id>/session.jsonl` (runtime id
+   * `<parent>/agent-<sub-id>`). Only readdir + one stat on the match; the
+   * 4 GB store is never materialised. Accepts the `muse_`-prefixed chunk id
+   * too. Null when this store holds no such session.
+   */
+  async resolveSession(sessionId: string): Promise<string | null> {
+    const raw = sessionId.startsWith("muse_") ? sessionId.slice("muse_".length) : sessionId;
+    if (!raw || raw.includes("..") || raw.includes("\0")) return null;
+    const slash = raw.indexOf("/");
+    if (slash >= 0) {
+      const parent = raw.slice(0, slash);
+      const leaf = raw.slice(slash + 1);
+      const sub = leaf.startsWith("agent-") ? leaf.slice("agent-".length) : leaf;
+      if (!parent || !sub || parent.includes("/") || sub.includes("/")) return null;
+      return this.findSessionDir(
+        (dir) =>
+          basename(dir) === sub &&
+          basename(dirname(dir)) === "subagent" &&
+          basename(dirname(dirname(dir))) === parent,
+      );
+    }
+    return this.findSessionDir((dir) => basename(dir) === raw);
+  }
+
+  /** Directory-name walk for resolveSession: no file contents are read. */
+  private async findSessionDir(match: (dir: string) => boolean): Promise<string | null> {
+    const stack: string[] = [this.sessionsPath];
+    while (stack.length > 0) {
+      const dir = stack.pop() as string;
+      let entries;
+      try {
+        entries = await fs.readdir(dir, { withFileTypes: true });
+      } catch {
+        continue;
+      }
+      if (match(dir)) {
+        const candidate = join(dir, "session.jsonl");
+        try {
+          if ((await fs.stat(candidate)).isFile()) return candidate;
+        } catch {
+          // Matched a same-named dir without the transcript; keep looking.
+        }
+      }
+      for (const ent of entries) {
+        if (ent.isDirectory()) stack.push(join(dir, ent.name));
+      }
+    }
+    return null;
+  }
+
   async parseSession(path: string, pacing: JsonlParsePacing = {}): Promise<SessionChunk | null> {
     const turns: Turn[] = [];
     let startedAt = "";
