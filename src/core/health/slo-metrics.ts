@@ -65,7 +65,7 @@ export const SLO_TARGETS = {
   recallP95Ms: 1000,
   /** Longest tolerated synchronous event-loop block. */
   maxStallMs: 250,
-  /** Oldest pending transcript, in minutes. */
+  /** Oldest wait past ingest eligibility (last write + idle window), in minutes. */
   lagMinutes: 15,
 } as const;
 
@@ -99,7 +99,7 @@ export interface SloStageSample {
 
 export interface SloIngestSample {
   readonly sampledAt: number;
-  /** Oldest pending transcript at sample time; null when nothing was pending. */
+  /** Oldest wait past ingest eligibility at sample time; null when nothing was pending. */
   readonly lagMinutes: number | null;
   /** Minutes since the classifier last progressed; null when never. */
   readonly classifyLagMinutes: number | null;
@@ -341,20 +341,27 @@ export function buildSloResponse(
   return { window, targets, actual, breaches: sloBreaches(actual, targets) };
 }
 
-/** Reduce an /api/health/ingest report to the minute gauges the SLO reads. */
+/**
+ * Reduce an /api/health/ingest report to the minute gauges the SLO reads.
+ * lagMinutes is the wait past eligibility (eligibility = last write + idle
+ * window), not the age since last write — the idle gate is expected
+ * quiescence, so the idle floor must not read as a breach. Persisted samples
+ * keep the same shape; values sampled before the T3331 follow-up are
+ * mtime-based and read ~idleMinutes higher than post-change ones.
+ */
 export function computeIngestSample(report: IngestLagReport, nowMs: number): SloIngestSample {
-  let oldest: number | null = null;
+  let oldestEligible: number | null = null;
   for (const lag of Object.values(report.adapters)) {
-    if (lag.oldest_pending_at === null) continue;
-    const ms = Date.parse(lag.oldest_pending_at);
-    if (Number.isFinite(ms) && (oldest === null || ms < oldest)) oldest = ms;
+    if (lag.oldest_eligible_at === null) continue;
+    const ms = Date.parse(lag.oldest_eligible_at);
+    if (Number.isFinite(ms) && (oldestEligible === null || ms < oldestEligible)) oldestEligible = ms;
   }
   const progressAt = report.last_progress_at !== null ? Date.parse(report.last_progress_at)
     : report.last_success_at !== null ? Date.parse(report.last_success_at)
     : null;
   return {
     sampledAt: nowMs,
-    lagMinutes: oldest === null ? null : round1((nowMs - oldest) / 60_000),
+    lagMinutes: oldestEligible === null ? null : round1((nowMs - oldestEligible) / 60_000),
     classifyLagMinutes: progressAt === null || !Number.isFinite(progressAt)
       ? null
       : round1((nowMs - progressAt) / 60_000),

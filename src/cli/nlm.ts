@@ -3540,7 +3540,7 @@ program
         for (const r of dangling) console.log(danglingRepairLine("would fix I5b (--fix):", r));
         const stale = storage instanceof PgStorage ? await planStaleAdapterStatePruneOnPg(storage.pgPool()) : planStaleAdapterStatePrune((storage as SqliteStorage).rawDb());
         if (stale.length > 0) {
-          console.log(`would prune ${stale.length} stale adapter_state row(s) (--fix): failed source whose file and directory are both gone`);
+          console.log(`would prune ${stale.length} stale adapter_state row(s) (--fix): source whose file and directory are both gone`);
           for (const r of stale.slice(0, 5)) console.log(`  ${r.adapterName} ${r.sourcePath}`);
         }
       }

@@ -759,12 +759,12 @@ export async function planDanglingRepairsOnPg(pool: Pool): Promise<DanglingRepai
 }
 
 /**
- * T3331 stale adapter_state row: a source the scheduler failed on
- * (`failure_count > 0`) whose transcript file AND containing directory are
- * both gone — the source tree moved away with the prior workstation (1,956
- * such rows for the old project-slug prefix on 2026-12-07).
- * A bare deleted file keeps its row (a recreated transcript resumes instead
- * of re-ingesting) and rows without failures are left alone.
+ * T3331 stale adapter_state row: a source whose transcript file AND
+ * containing directory are both gone — the source tree moved away (e.g. the
+ * prior-workstation checkout: 1,956 failure rows plus ~14k ingested rows for
+ * the old project-slug prefix on 2026-12-07). A bare deleted file keeps its
+ * row (a recreated transcript resumes instead of re-ingesting); only rows
+ * whose whole tree is gone are pruned.
  */
 export interface StaleAdapterStateRow {
   readonly adapterName: string;
@@ -774,7 +774,6 @@ export interface StaleAdapterStateRow {
 const SQL_STALE_ADAPTER_STATE = `
   SELECT adapter_name, source_path
   FROM adapter_state
-  WHERE COALESCE(failure_count, 0) > 0
 `;
 
 function filterStaleAdapterState(

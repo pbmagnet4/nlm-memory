@@ -2,11 +2,10 @@
  * T3331 — prune stale prior-workstation adapter_state rows through the normal code
  * path (`nlm doctor --fix`).
  *
- * Prunable: a row with failure_count > 0 whose transcript file is gone AND
- * whose containing directory is gone (the source tree moved away with the
- * prior workstation). A bare deleted file keeps its row so a recreated
- * transcript resumes instead of re-ingesting, and rows without failures are
- * left alone.
+ * Prunable: a row whose transcript file AND containing directory are both
+ * gone (the source tree moved away with the prior workstation). A bare
+ * deleted file keeps its row so a recreated transcript resumes instead of
+ * re-ingesting.
  */
 
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
@@ -38,45 +37,49 @@ describe("stale adapter_state prune", () => {
     rmSync(tmp, { recursive: true, force: true });
   });
 
-  function seed(): { goneFile: string; keptNoFile: string; keptFile: string; keptOk: string } {
+  function seed(): { prunable: string[]; kept: string[] } {
     const db = storage.sessions.rawDb();
-    // Failure row, file + dir gone (prior-workstation shape): prunable.
+    // File + dir gone (prior-workstation shape): prunable, failed or not.
     const goneFile = join(tmp, "old-root", "proj", "s1.jsonl");
-    // Failure row, file gone but dir alive: kept (may come back).
+    const goneOk = join(tmp, "old-root", "proj", "ok.jsonl");
+    // File gone but dir alive: kept (may come back).
     const keptNoFile = join(tmp, "live-root", "gone.jsonl");
+    const keptNoFileOk = join(tmp, "live-root", "gone-ok.jsonl");
     mkdirSync(dirname(keptNoFile), { recursive: true });
-    // Failure row, file present: kept.
+    // File present: kept.
     const keptFile = join(tmp, "live-root", "here.jsonl");
+    const keptFileOk = join(tmp, "live-root", "here-ok.jsonl");
     writeFileSync(keptFile, "{}\n");
-    // Success row, everything gone: kept (only failure rows are pruned).
-    const keptOk = join(tmp, "old-root", "proj", "ok.jsonl");
+    writeFileSync(keptFileOk, "{}\n");
     recordFailed(db, "claude-code", goneFile, 100);
     recordFailed(db, "claude-code", keptNoFile, 100);
     recordFailed(db, "claude-code", keptFile, 100);
-    recordClassified(db, "claude-code", keptOk, "sess_ok", 50);
-    return { goneFile, keptNoFile, keptFile, keptOk };
+    recordClassified(db, "claude-code", goneOk, "sess_gone_ok", 50);
+    recordClassified(db, "claude-code", keptNoFileOk, "sess_kept_nofile", 50);
+    recordClassified(db, "claude-code", keptFileOk, "sess_kept_file", 50);
+    return { prunable: [goneFile, goneOk], kept: [keptNoFile, keptFile, keptNoFileOk, keptFileOk] };
   }
 
-  it("plans exactly the failure rows whose file and dir are both gone", () => {
+  it("plans exactly the rows whose file and dir are both gone", () => {
     const db = storage.sessions.rawDb();
     const s = seed();
     const plan = planStaleAdapterStatePrune(db);
-    expect(plan.map((r) => r.sourcePath)).toEqual([s.goneFile]);
-    expect(plan[0]).toMatchObject({ adapterName: "claude-code" });
+    expect(plan.map((r) => r.sourcePath).sort()).toEqual(s.prunable.sort());
+    for (const r of plan) expect(r).toMatchObject({ adapterName: "claude-code" });
   });
 
   it("--fix deletes the planned rows and reports the count", () => {
     const db = storage.sessions.rawDb();
     const s = seed();
     const report = applyFixOnSqlite(db, {});
-    expect(report.prunedStaleAdapterState).toBe(1);
+    expect(report.prunedStaleAdapterState).toBe(2);
     const remaining = db
       .prepare<[], { source_path: string }>("SELECT source_path FROM adapter_state")
       .all()
       .map((r) => r.source_path)
       .sort();
-    expect(remaining).toEqual([s.keptFile, s.keptNoFile, s.keptOk].sort());
-    expect(fixReportLines(report).join("\n")).toContain("pruned 1 stale row(s)");
+    expect(remaining).toEqual(s.kept.sort());
+    expect(fixReportLines(report).join("\n")).toContain("pruned 2 stale row(s)");
   });
 
   it("leaves everything when nothing is stale", () => {
