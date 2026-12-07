@@ -29,6 +29,7 @@ import Database from "better-sqlite3";
 import * as sqliteVec from "sqlite-vec";
 import type { LLMClient } from "@ports/llm-client.js";
 import { LLMUnreachableError } from "@ports/llm-client.js";
+import { NXTLOGS_LESSON_RUNTIME } from "@core/sources/nxtlogs-inbox.js";
 import { chunkSessionText } from "@core/embedding/chunk-body.js";
 import { SqliteEmbeddingConfigStore } from "@core/storage/sqlite-embedding-config.js";
 import type { EmbeddingLaneConfig } from "@core/embedding/embedding-config.js";
@@ -240,10 +241,10 @@ export async function reembedCorpus(opts: BackfillOptions): Promise<BackfillRepo
     // The state file dedupes across runs so partial completion resumes cleanly.
     const sql =
       "SELECT s.id, s.label, s.summary, s.body FROM sessions s " +
-      "WHERE s.body IS NOT NULL OR s.summary IS NOT NULL OR s.label IS NOT NULL " +
+      "WHERE s.runtime <> ? AND (s.body IS NOT NULL OR s.summary IS NOT NULL OR s.label IS NOT NULL) " +
       "ORDER BY s.started_at" +
       (opts.limit ? ` LIMIT ${Math.trunc(opts.limit)}` : "");
-    const rows = db.prepare<[], SessionRow>(sql).all();
+    const rows = db.prepare<[string], SessionRow>(sql).all(NXTLOGS_LESSON_RUNTIME);
     const total = rows.length;
 
     const done = stateData.done;

@@ -43,6 +43,7 @@ import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js"
 import { FactRecallService } from "../core/recall-facts/fact-recall-service.js";
 import { RecallService } from "../core/recall/recall-service.js";
 import { ProviderRegistry } from "../core/providers/provider-registry.js";
+import { scanNxtLogsInbox } from "../core/sources/nxtlogs-inbox.js";
 import type { SourceRegistryPort } from "../core/sources/source-registry.js";
 import { SqliteStorage } from "../core/storage/sqlite-storage.js";
 import { SqliteSessionStore } from "../core/storage/sqlite-session-store.js";
@@ -1235,6 +1236,23 @@ program
 
     try {
       if (opts.scheduler !== false && workTracker.isAccepting()) {
+        const lessonInbox = process.env["NLM_NXTLOGS_LESSON_INBOX"];
+        if (lessonInbox && storage instanceof SqliteStorage) {
+          let scanningLessons = false;
+          const queueLessonScan = () => {
+            if (scanningLessons || !workTracker.isAccepting()) return;
+            scanningLessons = true;
+            void timedJob("nxtlogs-inbox", async () => {
+              if (await diskGuard.shouldSkip("nxtlogs-inbox")) return;
+              await scanNxtLogsInbox(lessonInbox, storage.sessions, DEFAULT_TEAM_ID);
+            }).catch((error: unknown) => {
+              console.error(`[nxtlogs-inbox] ${error instanceof Error ? error.message : String(error)}`);
+            }).finally(() => { scanningLessons = false; });
+          };
+          managedTimers.interval(queueLessonScan, opts.intervalMin * 60_000).unref();
+          queueLessonScan();
+        }
+
         const adapters = await buildAdapters(sources, DEFAULT_TEAM_ID);
         if (!workTracker.isAccepting()) {
           // A shutdown requested while adapter discovery was in progress.

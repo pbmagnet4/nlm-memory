@@ -44,6 +44,7 @@ import { join } from "node:path";
 import { askClef, clefSettingsFromEnv, type ClefAnswer, type ClefQuestion, type ClefSettings } from "../../llm/clef-client.js";
 import { hookLogPath, readTailText } from "@core/recall/hook-recall-log.js";
 import { tenantStatePath } from "@core/tenancy/tenant-state-path.js";
+import { NXTLOGS_LESSON_RUNTIME } from "@core/sources/nxtlogs-inbox.js";
 import { DEFAULT_TEAM_ID } from "@core/tenancy/default-team.js";
 import type { SloRelevanceSample } from "./slo-metrics.js";
 
@@ -278,7 +279,7 @@ export interface RelevanceSessionReader {
   getByIds(
     tenantId: string,
     ids: ReadonlyArray<string>,
-  ): Promise<ReadonlyArray<{ id: string; label: string | null; summary: string | null }>>;
+  ): Promise<ReadonlyArray<{ id: string; runtime?: string; label: string | null; summary: string | null }>>;
 }
 
 /** Expand ids to label + summary in ID_BATCH-sized reads. Ids the store does
@@ -295,6 +296,7 @@ export async function expandMemories(
   for (let i = 0; i < ids.length; i += ID_BATCH) {
     const batch = ids.slice(i, i + ID_BATCH);
     for (const s of await reader.getByIds(tenantId, batch)) {
+      if (s.runtime === NXTLOGS_LESSON_RUNTIME) continue;
       found.set(s.id, {
         id: s.id,
         label: s.label ?? "",

@@ -55,6 +55,7 @@ import { MAX_CHUNK_EMBED_ATTEMPTS, type ChunkRef, type StuckChunk } from "@core/
 import { storedBatchWinners } from "./fact-batch.js";
 import type { FactJudge } from "@core/facts/write-judge.js";
 import { tenantClause } from "@core/tenancy/tenant-clause.js";
+import { NXTLOGS_LESSON_RUNTIME } from "@core/sources/nxtlogs-inbox.js";
 import { DEFAULT_TEAM_ID } from "@core/tenancy/default-team.js";
 import { recordEmbedFailure } from "@core/health/embed-failure-state.js";
 import { tryAcquire, release } from "@core/health/embed-inflight.js";
@@ -377,13 +378,14 @@ export class SqliteSessionStore implements SessionStore {
   ): Promise<void> {
     record = { ...record, body: record.body === null ? null : persistedText(record.body) };
     const db = this.db;
+    const localLesson = record.runtime === NXTLOGS_LESSON_RUNTIME;
     // The transaction body takes the pre-resolved origin as a parameter so
     // the disabled/no-directory lane commits synchronously with zero
     // awaits before it — exactly the old ordering. The enabled lane
     // serializes preflight+commit per session below.
     const runTxn = (propertyOrigin: ResolvedRepositoryOrigin) => db.transaction(() => {
 
-      db.prepare(`
+      const result = db.prepare(`
         INSERT INTO sessions (
           id, runtime, runtime_session_id, started_at, ended_at, duration_min,
           label, summary, body, body_version, status,
@@ -397,7 +399,7 @@ export class SqliteSessionStore implements SessionStore {
           @classifierProvider, @classifierModel, @classifierConfidence,
           @scope, @agentPersona, @parentSessionId,
           @primaryModel, @totalTokens, @skill, @tenantId)
-        ON CONFLICT(id) DO UPDATE SET
+        ON CONFLICT(id) ${localLesson ? "DO NOTHING" : `DO UPDATE SET
           ended_at = excluded.ended_at,
           duration_min = excluded.duration_min,
           label = excluded.label,
@@ -414,7 +416,7 @@ export class SqliteSessionStore implements SessionStore {
           primary_model = COALESCE(excluded.primary_model, primary_model),
           total_tokens = COALESCE(excluded.total_tokens, total_tokens),
           skill = COALESCE(excluded.skill, skill),
-          updated_at = datetime('now')
+          updated_at = datetime('now')`}
       `).run({
         id: record.id,
         runtime: record.runtime,
@@ -442,6 +444,7 @@ export class SqliteSessionStore implements SessionStore {
         skill: record.skill ?? null,
         tenantId,
       });
+      if (result.changes === 0) return;
 
       db.prepare("DELETE FROM markers WHERE session_id = ?").run(record.id);
       const markerStmt = db.prepare(
@@ -560,6 +563,18 @@ export class SqliteSessionStore implements SessionStore {
     const needsAsync = propertyAssociationsEnabled() && !!record.projectDir && isAbsolute(record.projectDir);
     const key = JSON.stringify([tenantId, record.id]);
     const pending = this.insertChains.get(key);
+    if (localLesson) {
+      // The inbox acknowledgement may survive a power loss, so sync its commit
+      // even on installs where SQLite defaults to WAL synchronous=NORMAL.
+      const previousSync = db.pragma("synchronous", { simple: true }) as number;
+      db.pragma("synchronous = FULL");
+      try {
+        runTxn({ origin: null, catalog: null });
+      } finally {
+        db.pragma(`synchronous = ${previousSync}`);
+      }
+      return;
+    }
     if (!needsAsync && !pending) {
       runTxn({ origin: null, catalog: null });
     } else {
