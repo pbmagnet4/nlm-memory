@@ -74,6 +74,7 @@ describe("rolling windows", () => {
   const state: SloState = {
     savedAt: NOW,
     stageSamples: [],
+    mcpRecall: [],
     recall: [
       { ts: NOW - 1 * HOUR, outcome: "ok" },
       { ts: NOW - 2 * HOUR, outcome: "timeout" },
@@ -169,6 +170,7 @@ describe("buildSloResponse", () => {
     const state: SloState = {
       savedAt: NOW,
       stageSamples: [],
+      mcpRecall: [],
       recall: [
         { ts: NOW - HOUR, outcome: "timeout" },
         { ts: NOW - HOUR, outcome: "ok", latencyMs: 1500 },
@@ -184,7 +186,7 @@ describe("buildSloResponse", () => {
   });
 
   it("no outcomes / no latency / no stalls / no ingest -> nothing breaches", () => {
-    const res = buildSloResponse({ savedAt: 0, recall: [], stalls: [], stageSamples: [], ingest: null, relevance: null }, "7d", NOW);
+    const res = buildSloResponse({ savedAt: 0, recall: [], mcpRecall: [], stalls: [], stageSamples: [], ingest: null, relevance: null }, "7d", NOW);
     expect(res.breaches).toEqual([]);
     expect(res.actual.outcomes.timeoutRate).toBeNull();
     expect(res.actual.recallLatency.p95Ms).toBeNull();
@@ -446,6 +448,7 @@ describe("computeSloActual — recallStages", () => {
   const state = (overrides: Partial<SloState> = {}): SloState => ({
     savedAt: NOW,
     recall: [],
+    mcpRecall: [],
     stalls: [],
     stageSamples: [],
     ingest: null,
@@ -567,7 +570,7 @@ describe("pruneSloState — stage sample retention cap", () => {
       timingsMs: { total: i },
     }));
     const pruned = pruneSloState({
-      savedAt: NOW, recall: [], stalls: [], stageSamples, ingest: null, relevance: null,
+      savedAt: NOW, recall: [], mcpRecall: [], stalls: [], stageSamples, ingest: null, relevance: null,
     }, NOW);
     expect(pruned.stageSamples).toHaveLength(5_000);
     // Appended in poll order, so the cap drops the 100 oldest and keeps the newest.

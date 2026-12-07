@@ -84,6 +84,36 @@ export interface SloRecallEvent {
   readonly latencyMs?: number;
 }
 
+/** Outcomes for directly-recorded recall calls (T3332: MCP recall_* tools and
+ *  the HTTP recall routes). Distinct from the hook-lane RECALL_OUTCOMES above:
+ *  hook outcomes arrive via the hook-log tail; these are recorded in-process by
+ *  the caller and carry their tool + source labels. `degraded` means the call
+ *  returned evidence with a lane down (modeUnavailable / partial coverage). */
+export const MCP_RECALL_OUTCOMES = ["ok", "timeout", "error", "degraded"] as const;
+export type McpRecallOutcome = (typeof MCP_RECALL_OUTCOMES)[number];
+
+function isMcpRecallOutcome(v: unknown): v is McpRecallOutcome {
+  return typeof v === "string" && (MCP_RECALL_OUTCOMES as readonly string[]).includes(v);
+}
+
+export const MCP_RECALL_SOURCES = ["mcp", "http"] as const;
+export type McpRecallSource = (typeof MCP_RECALL_SOURCES)[number];
+
+function isMcpRecallSource(v: unknown): v is McpRecallSource {
+  return typeof v === "string" && (MCP_RECALL_SOURCES as readonly string[]).includes(v);
+}
+
+export interface SloMcpRecallEvent {
+  readonly ts: number;
+  /** Recall entry point: recall_sessions, recall_context, recall_facts, ... */
+  readonly tool: string;
+  readonly source: McpRecallSource;
+  readonly outcome: McpRecallOutcome;
+  readonly latencyMs: number;
+  /** Degraded reason (modeUnavailable, partial-coverage reason). */
+  readonly reason?: string;
+}
+
 export interface SloStallEvent {
   readonly ts: number;
   readonly ms: number;
@@ -124,6 +154,9 @@ export interface SloRelevanceSample {
 export interface SloState {
   readonly savedAt: number;
   readonly recall: readonly SloRecallEvent[];
+  /** Directly-recorded recall calls (T3332), labelled by tool + source. The
+   *  hook-lane `recall` array above is untouched, so hook stats stay separate. */
+  readonly mcpRecall: readonly SloMcpRecallEvent[];
   readonly stalls: readonly SloStallEvent[];
   /** Per-stage recall timings from the hook-sourced query_log tail (T1770). */
   readonly stageSamples: readonly SloStageSample[];
@@ -137,9 +170,14 @@ const MAX_WINDOW_MS = SLO_WINDOW_MS["7d"];
  *  7d of hook recall is well under this in practice; the cap bounds the state
  *  file if a daemon was down for days and re-tails a busy log. */
 const MAX_STAGE_SAMPLES = 5_000;
+/** Retention cap for directly-recorded recall events (T3332). Agent recall
+ *  volume is far higher than hook fires; the cap bounds the state file while
+ *  7d of MCP traffic stays well under it in practice. */
+const MAX_MCP_RECALL_EVENTS = 5_000;
 const EMPTY_STATE: SloState = {
   savedAt: 0,
   recall: [],
+  mcpRecall: [],
   stalls: [],
   stageSamples: [],
   ingest: null,
@@ -156,9 +194,14 @@ function round1(v: number): number {
 export function pruneSloState(state: SloState, nowMs: number): SloState {
   const cutoff = nowMs - MAX_WINDOW_MS;
   const stageSamples = state.stageSamples.filter((e) => e.ts >= cutoff);
+  const mcpRecall = state.mcpRecall.filter((e) => e.ts >= cutoff);
   return {
     savedAt: state.savedAt,
     recall: state.recall.filter((e) => e.ts >= cutoff),
+    // Appended in record order (≈ ts order), so dropping the oldest is a slice.
+    mcpRecall: mcpRecall.length > MAX_MCP_RECALL_EVENTS
+      ? mcpRecall.slice(mcpRecall.length - MAX_MCP_RECALL_EVENTS)
+      : mcpRecall,
     stalls: state.stalls.filter((e) => e.ts >= cutoff),
     // Appended in poll order (≈ ts order), so dropping the oldest is a slice.
     stageSamples: stageSamples.length > MAX_STAGE_SAMPLES
@@ -171,6 +214,15 @@ export function pruneSloState(state: SloState, nowMs: number): SloState {
 
 // ── computation (pure) ────────────────────────────────────────────────
 
+/** Per-tool MCP-path recall stats (T3332). */
+export interface SloMcpToolActual {
+  readonly samples: number;
+  readonly p50Ms: number | null;
+  readonly p95Ms: number | null;
+  /** timeouts/total, null when the tool has no samples in the window. */
+  readonly timeoutRate: number | null;
+}
+
 export interface SloActual {
   readonly outcomes: {
     readonly total: number;
@@ -182,6 +234,18 @@ export interface SloActual {
     readonly samples: number;
     /** Nearest-rank p95; null when no latency sample exists (older hook builds). */
     readonly p95Ms: number | null;
+  };
+  /** Recall p50/p95 + timeout rate over the MCP path (T3332), keyed from
+   *  directly-recorded recall_* calls labelled source "mcp". The hook-lane
+   *  `outcomes`/`recallLatency` above are untouched, so hook stats stay
+   *  separate. HTTP-source recalls are recorded in the same store but excluded
+   *  here — this section is the MCP agent path only. */
+  readonly mcpRecall: {
+    readonly samples: number;
+    readonly p50Ms: number | null;
+    readonly p95Ms: number | null;
+    readonly timeoutRate: number | null;
+    readonly byTool: Readonly<Record<string, SloMcpToolActual>>;
   };
   readonly stalls: {
     readonly count: number;
@@ -249,6 +313,29 @@ export function computeSloActual(state: SloState, window: SloWindow, nowMs: numb
     }
   }
   const stalls = state.stalls.filter((e) => e.ts >= from && e.ts <= nowMs);
+  const mcpEvents = (state.mcpRecall ?? []).filter((e) => e.ts >= from && e.ts <= nowMs && e.source === "mcp");
+  const mcpLatencies = mcpEvents.map((e) => e.latencyMs);
+  const mcpTimeouts = mcpEvents.filter((e) => e.outcome === "timeout").length;
+  const mcpToolAcc = new Map<string, { latencies: number[]; timeouts: number }>();
+  for (const e of mcpEvents) {
+    let acc = mcpToolAcc.get(e.tool);
+    if (!acc) {
+      acc = { latencies: [], timeouts: 0 };
+      mcpToolAcc.set(e.tool, acc);
+    }
+    acc.latencies.push(e.latencyMs);
+    if (e.outcome === "timeout") acc.timeouts += 1;
+  }
+  const mcpToolActual: Record<string, SloMcpToolActual> = {};
+  for (const [tool, acc] of mcpToolAcc) {
+    mcpToolActual[tool] = {
+      samples: acc.latencies.length,
+      p50Ms: p50(acc.latencies),
+      p95Ms: p95(acc.latencies),
+      timeoutRate: acc.latencies.length === 0 ? null : round1((acc.timeouts / acc.latencies.length) * 10000) / 10000,
+    };
+  }
+  const mcpTimeoutRate = mcpEvents.length === 0 ? null : round1((mcpTimeouts / mcpEvents.length) * 10000) / 10000;
   const stageValues = new Map<string, number[]>();
   for (const s of state.stageSamples) {
     if (s.ts < from || s.ts > nowMs) continue;
@@ -295,6 +382,13 @@ export function computeSloActual(state: SloState, window: SloWindow, nowMs: numb
       timeoutRate: recall.length === 0 ? null : round1((byOutcome.timeout / recall.length) * 10000) / 10000,
     },
     recallLatency: { samples: latencies.length, p95Ms: p95(latencies) },
+    mcpRecall: {
+      samples: mcpEvents.length,
+      p50Ms: p50(mcpLatencies),
+      p95Ms: p95(mcpLatencies),
+      timeoutRate: mcpTimeoutRate,
+      byTool: mcpToolActual,
+    },
     stalls: {
       count: stalls.length,
       maxMs: stalls.length === 0 ? null : Math.max(...stalls.map((e) => e.ms)),
@@ -405,6 +499,16 @@ interface PersistedState {
     model: string;
     phrasing: string;
   } | null;
+  /** Absent in files written before T3332; read back as empty. Additive, so
+   *  schemaVersion stays 1 and an upgrade never discards live counters. */
+  mcpRecall?: {
+    ts: string;
+    tool: string;
+    source?: string;
+    outcome?: string;
+    latencyMs?: number;
+    reason?: string;
+  }[];
 }
 
 function serialize(state: SloState, hookCursor: HookCursor | null): string {
@@ -438,6 +542,14 @@ function serialize(state: SloState, hookCursor: HookCursor | null): string {
       model: state.relevance.model,
       phrasing: state.relevance.phrasing,
     },
+    mcpRecall: (state.mcpRecall ?? []).map((e) => ({
+      ts: new Date(e.ts).toISOString(),
+      tool: e.tool,
+      source: e.source,
+      outcome: e.outcome,
+      latencyMs: e.latencyMs,
+      ...(e.reason !== undefined ? { reason: e.reason } : {}),
+    })),
   };
   return JSON.stringify(out);
 }
@@ -512,10 +624,27 @@ function deserialize(raw: string): { state: SloState; hookCursor: HookCursor | n
       relevance = { at, value, pairs, threshold, model: p.relevance.model, phrasing: p.relevance.phrasing };
     }
   }
+  const mcpRecall: SloMcpRecallEvent[] = [];
+  for (const e of p.mcpRecall ?? []) {
+    const ts = Date.parse(e?.ts ?? "");
+    if (!Number.isFinite(ts)) continue;
+    if (typeof e.tool !== "string" || e.tool.length === 0) continue;
+    if (!isMcpRecallOutcome(e.outcome)) continue;
+    if (typeof e.latencyMs !== "number" || !Number.isFinite(e.latencyMs) || e.latencyMs < 0) continue;
+    mcpRecall.push({
+      ts,
+      tool: e.tool,
+      source: isMcpRecallSource(e.source) ? e.source : "mcp",
+      outcome: e.outcome,
+      latencyMs: e.latencyMs,
+      ...(typeof e.reason === "string" && e.reason.length > 0 ? { reason: e.reason.slice(0, 200) } : {}),
+    });
+  }
   return {
     state: {
       savedAt: Number.isFinite(savedAt) ? savedAt : 0,
       recall,
+      mcpRecall,
       stalls,
       stageSamples,
       ingest,
@@ -598,6 +727,15 @@ export interface SloMetricsDeps {
   readonly statePath?: string;
 }
 
+/** Shared SLO surface (T3332): the daemon hands the same store to the MCP
+ *  layer (writer) and the HTTP layer (reader + writer). Capabilities are
+ *  independently optional so the stdio transport (no store) and fixture fakes
+ *  keep compiling, and so one deps object serves both layers in tests. */
+export interface SloSink {
+  readonly snapshot?: () => SloState;
+  readonly recordRecall?: SloMetricsStore["recordRecall"];
+}
+
 export interface SloMetricsStore {
   /** Load the persisted file (missing/corrupt starts empty). Idempotent. */
   load(): void;
@@ -617,6 +755,15 @@ export interface SloMetricsStore {
    *  fails. Reported as `actual.relevancePrecision`, never compared to a
    *  target. */
   recordRelevance(sample: SloRelevanceSample): void;
+  /** One directly-observed recall call (T3332: MCP recall_* tools, HTTP recall
+   *  routes), labelled by tool + source. Reported under `actual.mcpRecall`
+   *  for source "mcp"; hook stats stay in the hook-log tail. Never throws. */
+  recordRecall(
+    tool: string,
+    outcome: McpRecallOutcome,
+    latencyMs: number,
+    opts?: { readonly source?: McpRecallSource; readonly reason?: string; readonly ts?: number },
+  ): void;
   snapshot(): SloState;
   /** Atomic write of the pruned state. Best-effort, never throws. */
   persist(): void;
@@ -768,6 +915,28 @@ export function createSloMetricsStore(deps: SloMetricsDeps = {}): SloMetricsStor
     recordRelevance(sample: SloRelevanceSample): void {
       if (!Number.isFinite(sample.at) || !Number.isFinite(sample.value)) return;
       state = { ...state, relevance: sample };
+    },
+
+    recordRecall(
+      tool: string,
+      outcome: McpRecallOutcome,
+      latencyMs: number,
+      opts?: { readonly source?: McpRecallSource; readonly reason?: string; readonly ts?: number },
+    ): void {
+      if (typeof tool !== "string" || tool.length === 0) return;
+      if (!isMcpRecallOutcome(outcome)) return;
+      if (!Number.isFinite(latencyMs) || latencyMs < 0) return;
+      const ts = opts?.ts ?? now();
+      if (!Number.isFinite(ts)) return;
+      const event: SloMcpRecallEvent = {
+        ts,
+        tool,
+        source: opts?.source !== undefined && isMcpRecallSource(opts.source) ? opts.source : "mcp",
+        outcome,
+        latencyMs,
+        ...(typeof opts?.reason === "string" && opts.reason.length > 0 ? { reason: opts.reason.slice(0, 200) } : {}),
+      };
+      state = { ...state, mcpRecall: [...(state.mcpRecall ?? []), event] };
     },
 
     snapshot(): SloState {

@@ -9,6 +9,7 @@ const HOUR = 3_600_000;
 // inside target, latency under p95 target.
 const STATE: SloState = {
   savedAt: NOW,
+  mcpRecall: [],
   stageSamples: [
     { ts: NOW - 1 * HOUR, timingsMs: { embed: 300, keyword: 4, total: 900 } },
     { ts: NOW - 2 * HOUR, timingsMs: { embed: 700, keyword: 6, total: 1500 } },
@@ -144,6 +145,7 @@ function shifted(state: SloState): SloState {
     savedAt: state.savedAt + delta,
     stageSamples: state.stageSamples.map((e) => ({ ts: e.ts + delta, timingsMs: e.timingsMs })),
     recall: state.recall.map((e) => ({ ...e, ts: e.ts + delta })),
+    mcpRecall: state.mcpRecall.map((e) => ({ ...e, ts: e.ts + delta })),
     stalls: state.stalls.map((e) => ({ ...e, ts: e.ts + delta })),
     ingest: state.ingest && { ...state.ingest, sampledAt: state.ingest.sampledAt + delta },
     relevance: state.relevance && { ...state.relevance, at: state.relevance.at + delta },

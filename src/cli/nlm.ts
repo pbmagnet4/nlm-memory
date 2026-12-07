@@ -711,6 +711,7 @@ program
       ...(hasMcpToken
         ? {
             mcpDeps: {
+              slo: sloMetrics,
               recall,
               store,
               factRecall,
