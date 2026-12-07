@@ -92,6 +92,12 @@ describe("chunk-embed operator requeue", () => {
   /** Ingest while the embedder is down, then burn the sweep's attempts on it. */
   async function exhaust(id: string, tenant = TENANT, body?: string): Promise<void> {
     await storage.sessions.insertSession(tenant, record(id, body), down as never, null);
+    // Initial enqueue uses the wall clock. Start the deterministic sweep clock
+    // from the same reference point without changing what ingest enqueued.
+    const initial = storage.rawDb()
+      .prepare("UPDATE chunk_embed_pending SET next_attempt_at = ? WHERE session_id = ?")
+      .run(NOW.toISOString(), id);
+    expect(initial.changes).toBeGreaterThan(0);
     for (let i = 1; i < MAX_CHUNK_EMBED_ATTEMPTS; i++) {
       const r = await sweepChunkEmbeddings({ store: storage.sessions, embedder: down as never, now: later(24 * i) });
       expect(r.attempted).toBeGreaterThan(0);
