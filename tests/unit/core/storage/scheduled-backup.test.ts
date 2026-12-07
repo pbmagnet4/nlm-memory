@@ -230,6 +230,17 @@ describe("runScheduledBackup (real sqlite)", () => {
     }
   });
 
+  it("review #4: NLM_PREDEPLOY_KEEP_DAYS flows into pre-deploy retention", async () => {
+    writeFileSync(join(tmp, "canonical.sqlite.bak-20200101-old"), "old");
+    writeFileSync(join(tmp, "canonical.sqlite.bak-20261110-rc11-public"), "recent");
+    const res = await runScheduledBackup(deps({ env: { NLM_PREDEPLOY_KEEP_DAYS: "3650" } }));
+    expect(res.status).toBe("ok");
+    const top = readdirSync(tmp);
+    // A 6-year-old group the default 7d window would prune survives the override.
+    expect(top).toContain("canonical.sqlite.bak-20200101-old");
+    expect(top).toContain("canonical.sqlite.bak-20261110-rc11-public");
+  });
+
   it("prunes only after a verified success: a failed check keeps every existing snapshot", async () => {
     const dir = join(tmp, "backups");
     mkdirSync(dir, { recursive: true });

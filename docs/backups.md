@@ -27,16 +27,21 @@ themselves:
 - **Pre-deploy copies** (`canonical.sqlite.bak-<yyyymmdd>-<label>`, written
   by the deploy script): groups older than `NLM_PREDEPLOY_KEEP_DAYS`
   (default 7d) are deleted with their `-shm`/`-wal` sidecars; the newest
-  group always survives, so at least one restorable copy remains. When the
-  last verification failed (`backup-integrity.json` ok:false) nothing is
-  deleted — shrinking the recovery window on top of a failed check is how
-  a bad week becomes data loss. Every deletion is logged.
+  group always survives, so at least one restorable copy remains. Fail
+  closed: anything but a verified ok:true `backup-integrity.json` record
+  — missing file, unreadable JSON, or a failed check — deletes nothing.
+  Shrinking the recovery window on top of an unverified state is how
+  a bad week becomes data loss. Every deletion is logged. The window is
+  `NLM_PREDEPLOY_KEEP_DAYS` (default 7).
 - **Weekly off-disk copy**: when `NLM_BACKUP_WEEKLY_DIR` points at an
   off-disk target (e.g. `/Volumes/Promise RAID/Backups/MSM5/nlm`), the
   newest snapshot is copied at most once per 7 days — atomically (temp
-  name, then rename after quick_check passes, so a half-written copy is
-  never counted) — and the target keeps the newest `NLM_BACKUP_WEEKLY_KEEP`
+  name at 0600, then rename after quick_check passes, so a half-written copy
+  is never counted) — and the target keeps the newest `NLM_BACKUP_WEEKLY_KEEP`
   (default 4) verified copies; older ones are deleted with a log line each.
+  The target must be an absolute path outside the NLM data dir (never `/`
+  or `$HOME` itself); anything else is refused with no copy and no prune,
+  and only exact snapshot names are ever counted or pruned.
   A failed copy or failed verification discards the temp, keeps every
   existing copy, and prunes nothing; pruning without a fresh verified copy
   re-verifies the newest target copy first and refuses on failure. A missing
