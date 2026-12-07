@@ -52,6 +52,7 @@ import {
   recordLearningEvent,
 } from "@core/learner/service.js";
 import { truncateSummary } from "@core/hook/pointer-block.js";
+import { withActiveJob } from "@core/scheduler/loop-monitor.js";
 import type {
   FactKind,
   FactRecallQuery,
@@ -1400,11 +1401,11 @@ function trackDetached<T>(deps: McpDeps, work: Promise<T>): Promise<T> {
 }
 
 function trackTool<T>(deps: McpDeps, run: () => Promise<T>): Promise<T> {
-  if (!deps.workTracker) return run();
+  if (!deps.workTracker) return withActiveJob("mcp", run);
   const done = deps.workTracker.beginRequest();
   if (!done) return Promise.reject(new Error("server shutting down"));
   try {
-    return run().finally(done);
+    return withActiveJob("mcp", () => run().finally(done));
   } catch (error) {
     done();
     throw error;

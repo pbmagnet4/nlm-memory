@@ -766,7 +766,7 @@ program
       // Use the same threshold for SLO counting and rate-limited job
       // attribution, so even short breaches can appear in the daemon log.
       stallThresholdMs: SLO_TARGETS.maxStallMs,
-      onStallObserved: (ms) => sloMetrics.recordStall(ms),
+      onStallObserved: (ms, jobs) => sloMetrics.recordStall(ms, undefined, jobs),
     });
     // T1757: every daemon job registers itself in the process-wide active-job
     // set whether or not timing is on, so the `[loop] stall <ms>ms during: ..`
@@ -818,7 +818,7 @@ program
           const WAL_CHECKPOINT_INTERVAL_MS = 5 * 60_000;
           const sqliteStore = store as import("../core/storage/sqlite-session-store.js").SqliteSessionStore;
           try {
-            sqliteStore.checkpoint();
+            await withActiveJob("wal-checkpoint", () => sqliteStore.checkpoint());
           } catch {
             // Boot checkpoint can lose a race with readers — the interval retries.
           }

@@ -87,6 +87,8 @@ export interface SloRecallEvent {
 export interface SloStallEvent {
   readonly ts: number;
   readonly ms: number;
+  /** Active-job snapshot at the stall (T3330). Absent on records written before T3330. */
+  readonly jobs?: readonly string[];
 }
 
 /** One hook-sourced query_log line carrying per-stage recall timings (T1770).
@@ -366,7 +368,7 @@ export function computeIngestSample(report: IngestLagReport, nowMs: number): Slo
 
 // ── persistence (epoch in memory, ISO in the file) ───────────────────
 
-interface PersistedEvent { ts: string; outcome?: string; latencyMs?: number; ms?: number }
+interface PersistedEvent { ts: string; outcome?: string; latencyMs?: number; ms?: number; jobs?: unknown }
 /** Byte offset into hook-log.jsonl plus the file identity it belongs to
  *  (T1769). `dev`/`ino` bind the offset to one file: a new inode means the
  *  log rotated and the offset restarts at zero; `size < offset` on the same
@@ -417,7 +419,11 @@ function serialize(state: SloState, hookCursor: HookCursor | null): string {
       outcome: e.outcome,
       ...(e.latencyMs !== undefined ? { latencyMs: e.latencyMs } : {}),
     })),
-    stalls: state.stalls.map((e) => ({ ts: new Date(e.ts).toISOString(), ms: e.ms })),
+    stalls: state.stalls.map((e) => ({
+      ts: new Date(e.ts).toISOString(),
+      ms: e.ms,
+      ...(e.jobs ? { jobs: [...e.jobs] } : {}),
+    })),
     stageSamples: state.stageSamples.map((e) => ({
       ts: new Date(e.ts).toISOString(),
       timingsMs: { ...e.timingsMs },
@@ -474,7 +480,10 @@ function deserialize(raw: string): { state: SloState; hookCursor: HookCursor | n
   for (const e of p.stalls) {
     const ts = Date.parse(e?.ts ?? "");
     if (!Number.isFinite(ts) || typeof e.ms !== "number" || !Number.isFinite(e.ms)) continue;
-    stalls.push({ ts, ms: e.ms });
+    const jobs = Array.isArray(e.jobs) && e.jobs.every((j) => typeof j === "string")
+      ? (e.jobs as string[]).slice(0, 8)
+      : undefined;
+    stalls.push({ ts, ms: e.ms, ...(jobs && jobs.length > 0 ? { jobs } : {}) });
   }
   const stageSamples: SloStageSample[] = [];
   for (const e of p.stageSamples ?? []) {
@@ -609,7 +618,7 @@ export interface SloMetricsStore {
    *  Never throws. */
   pollQueryLog(): number;
   /** One observed event-loop stall in ms (from the lag monitor observer). */
-  recordStall(ms: number, ts?: number): void;
+  recordStall(ms: number, ts?: number, jobs?: readonly string[]): void;
   /** Stash the latest /api/health/ingest report as minute gauges. */
   recordIngestReport(report: IngestLagReport): void;
   /** Stash one nightly Clef relevance sample (T1782). Whole-night only — the
@@ -756,9 +765,13 @@ export function createSloMetricsStore(deps: SloMetricsDeps = {}): SloMetricsStor
       return consumeStageLines(chunk);
     },
 
-    recordStall(ms: number, ts?: number): void {
+    recordStall(ms: number, ts?: number, jobs?: readonly string[]): void {
       if (!Number.isFinite(ms) || ms < 0) return;
-      state = { ...state, stalls: [...state.stalls, { ts: ts ?? now(), ms }] };
+      const clean = Array.isArray(jobs) ? jobs.filter((j): j is string => typeof j === "string").slice(0, 8) : undefined;
+      state = {
+        ...state,
+        stalls: [...state.stalls, { ts: ts ?? now(), ms, ...(clean && clean.length > 0 ? { jobs: clean } : {}) }],
+      };
     },
 
     recordIngestReport(report: IngestLagReport): void {
