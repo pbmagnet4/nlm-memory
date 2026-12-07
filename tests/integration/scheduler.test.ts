@@ -14,6 +14,7 @@ import type { SqliteSessionStore } from "../../src/core/storage/sqlite-session-s
 import { SqliteStorage } from "../../src/core/storage/sqlite-storage.js";
 import { ClaudeCodeAdapter } from "../../src/core/adapters/claude-code.js";
 import { ScanScheduler } from "../../src/core/scheduler/scheduler.js";
+import { applyFixOnSqlite } from "../../src/core/integrity/check-invariants.js";
 import { MAX_CLASSIFY_FAILURES } from "../../src/core/scheduler/scan-once.js";
 import { classifyOutcomesSnapshot, resetClassifyOutcomes } from "../../src/core/health/classify-outcomes.js";
 import { StubClassifier, StubEmbedder } from "../fixtures/llm-stubs.js";
@@ -125,6 +126,78 @@ describe("ScanScheduler.tick", () => {
     const report = await scheduler.tick();
     expect(report.chunksSeen).toBe(0);
     expect(report.inserted).toBe(0);
+  });
+
+  it("second tick scans incrementally: full discover first, pruned discover after", async () => {
+    const inner = new ClaudeCodeAdapter({ projectsPath: projects, idleMinutes: 15 });
+    const calls: Array<import("../../src/ports/transcript-adapter.js").DiscoverOptions | undefined> = [];
+    const adapter: import("../../src/ports/transcript-adapter.js").TranscriptAdapter = {
+      name: inner.name,
+      runtimeVersion: inner.runtimeVersion,
+      transcriptKind: inner.transcriptKind,
+      detect: () => inner.detect(),
+      discover: async (o) => {
+        calls.push(o);
+        return inner.discover(o);
+      },
+      parseSession: (p) => inner.parseSession(p),
+    };
+    const scheduler = new ScanScheduler({
+      store, adapters: [adapter], classifier: new StubClassifier(), embedder: new StubEmbedder(), logger: () => {},
+    });
+
+    await scheduler.tick();
+    expect(calls[0]).toBeUndefined();
+    const second = await scheduler.tick();
+    expect(second.chunksSeen).toBe(0);
+    expect(calls[1]?.pruneUnchangedDirs).toBe(true);
+    expect(calls[1]?.since).toBeInstanceOf(Date);
+    // Ticks 3-5 stay incremental; every 6th tick is a full scan again.
+    await scheduler.tick();
+    await scheduler.tick();
+    await scheduler.tick();
+    expect(calls[4]?.pruneUnchangedDirs).toBe(true);
+    await scheduler.tick();
+    expect(calls[5]).toBeUndefined();
+  });
+
+  it("re-discovers a pruned-then-restored file as the same session without duplicating", async () => {
+    const adapter = new ClaudeCodeAdapter({ projectsPath: projects, idleMinutes: 15 });
+    const classifier = new StubClassifier();
+    const embedder = new StubEmbedder();
+    const scheduler = new ScanScheduler({
+      store, adapters: [adapter], classifier, embedder, logger: () => {},
+    });
+
+    const first = await scheduler.tick();
+    expect(first.inserted).toBe(1);
+    const before = store.rawDb().prepare<[], { id: string }>("SELECT id FROM sessions").all();
+    expect(before).toHaveLength(1);
+
+    // The whole tree goes away and the prune drops the state row.
+    rmSync(join(projects, "project_a"), { recursive: true, force: true });
+    const fix = applyFixOnSqlite(store.rawDb(), {
+      staleSources: [{ adapterName: "claude-code", root: projects }],
+      pruneStaleAll: true,
+    });
+    expect(fix.prunedStaleAdapterState).toBe(1);
+
+    // The tree is restored with identical content.
+    mkdirSync(join(projects, "project_a"), { recursive: true });
+    copyFileSync(
+      join(FIXTURES, "standard_iso.jsonl"),
+      join(projects, "project_a", "fixture.jsonl"),
+    );
+    ageFiles(projects, 60 * 60 * 1000);
+    const callsBefore = classifier.calls;
+    const second = await scheduler.tick();
+    expect(second.inserted).toBe(1);
+    const after = store.rawDb().prepare<[], { id: string }>("SELECT id FROM sessions").all();
+    expect(after).toHaveLength(1);
+    expect(after[0]?.id).toBe(before[0]?.id);
+    // The classifier runs again on re-discovery (one wasted call, same
+    // verdict, upserted in place) — reported, not hidden.
+    expect(classifier.calls).toBe(callsBefore + 1);
   });
 
   it("skips chunks below the confidence floor", async () => {

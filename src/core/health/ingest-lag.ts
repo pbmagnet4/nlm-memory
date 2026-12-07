@@ -1,13 +1,19 @@
 /**
  * Ingest-lag health: how many source files the adapters discover that the
- * scheduler has not yet ingested, how old the oldest of them is, and whether
- * the classifier is making progress. Stat-only (no transcript reads), bounded
- * to recently modified files, cached for 60s.
+ * scheduler has not yet ingested, how long the oldest has waited past
+ * eligibility, and whether the classifier is making progress. Stat-only (no
+ * transcript reads), bounded to recently modified files, cached for 60s.
  *
  * "Pending" mirrors scan-once.ts: a discovered file the scheduler would parse
  * on its next tick — no adapter_state row, or a size that differs from the
  * recorded one — and that is past the idle gate. Files parked at
  * MAX_CLASSIFY_FAILURES (same size as when they failed) are counted apart.
+ *
+ * Lag is measured from eligibility (last write + idle window), not from last
+ * write: a file still inside its idle gate is not late, so the idle floor
+ * (15 min by default) must not read as a breach. `oldest_pending_at` keeps
+ * the oldest pending file's mtime; `oldest_eligible_at` is that mtime plus
+ * the idle window, and every age below derives from the latter.
  */
 
 import { statSync } from "node:fs";
@@ -45,6 +51,8 @@ export interface AdapterLag {
   /** Sources whose stat threw (busy, mid-sync or corrupt DB); retried every pass. */
   readonly unreadable: number;
   readonly oldest_pending_at: string | null;
+  /** Oldest pending file's eligibility time (last write + idle window); null when nothing is pending. */
+  readonly oldest_eligible_at: string | null;
 }
 
 export interface IngestLagReport {
@@ -199,6 +207,7 @@ function formatAge(ms: number): string {
 }
 
 export async function computeIngestLag(deps: IngestLagDeps, now: number = Date.now()): Promise<IngestLagReport> {
+  const idleMs = deps.idleMinutes * 60_000;
   // Several sources can share an adapter name (one hermes-agent per remote DB): aggregate by name.
   const byName = new Map<string, { pending: number; parked: number; unreadable: number; oldestMs: number | null }>();
   let totalPending = 0;
@@ -216,27 +225,34 @@ export async function computeIngestLag(deps: IngestLagDeps, now: number = Date.n
     totalUnreadable += lag.unreadable;
     if (lag.oldestMs !== null && (oldestMs === null || lag.oldestMs < oldestMs)) oldestMs = lag.oldestMs;
   }
+  const eligibleAt = (ms: number | null): number | null =>
+    ms === null ? null : Math.max(0, now - (ms + idleMs));
   const adapters: Record<string, AdapterLag> = {};
   for (const [name, { oldestMs: adapterOldest, ...counts }] of byName) {
     adapters[name] = {
       ...counts,
       oldest_pending_at: adapterOldest === null ? null : new Date(adapterOldest).toISOString(),
+      oldest_eligible_at: adapterOldest === null ? null : new Date(adapterOldest + idleMs).toISOString(),
     };
   }
 
   const outcomes = classifyOutcomesSnapshot(now);
-  const oldestAgeMs = oldestMs === null ? null : now - oldestMs;
-  // Stalled: a file has waited three ticks and three ticks passed without progress.
-  // Ticks that find nothing do not record progress, so a quiet period alone must not trip this.
+  // Wait past eligibility, not age since last write: the idle window is
+  // expected quiescence, not lateness. Same file is oldest either way (the
+  // idle window is uniform per computation).
+  const eligibleAgeMs = eligibleAt(oldestMs);
+  // Stalled: a file has waited three ticks past eligibility and three ticks
+  // passed without progress. Ticks that find nothing do not record progress,
+  // so a quiet period alone must not trip this.
   const stallMs = 3 * deps.schedulerIntervalMs;
   const stalled =
-    oldestAgeMs !== null &&
-    oldestAgeMs > stallMs &&
+    eligibleAgeMs !== null &&
+    eligibleAgeMs > stallMs &&
     now - (outcomes.lastProgressAt ?? outcomes.startedAt) > stallMs;
-  const lagging = (oldestAgeMs !== null && oldestAgeMs > deps.thresholdHours * 3_600_000) || stalled;
+  const lagging = (eligibleAgeMs !== null && eligibleAgeMs > deps.thresholdHours * 3_600_000) || stalled;
   const summary =
     `${totalPending} pending, ` +
-    (oldestAgeMs === null ? "" : `oldest ${formatAge(oldestAgeMs)}, `) +
+    (eligibleAgeMs === null ? "" : `oldest ${formatAge(eligibleAgeMs)}, `) +
     `${outcomes.successes1h} ok/1h` +
     (totalUnreadable > 0 ? `, ${totalUnreadable} unreadable` : "");
 

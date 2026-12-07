@@ -45,6 +45,16 @@ export interface SessionChunk {
 
 export interface DiscoverOptions {
   readonly since?: Date;
+  /**
+   * T3331 incremental scan: skip directories whose mtime predates `since`
+   * (no entry was created or removed there, so no *new* file can hide
+   * inside). Content appends to known files do not bump dir mtime (APFS
+   * included), so callers must union the result with their known paths and
+   * stat those unconditionally. Adapters that do not implement pruning
+   * ignore the flag and keep the file-level `since` filter. Absent/false
+   * preserves the exact pre-T3331 behavior (used by ingest-lag).
+   */
+  readonly pruneUnchangedDirs?: boolean;
 }
 
 export interface TranscriptAdapter {

@@ -36,7 +36,7 @@ import type {
   SessionChunk,
   TranscriptAdapter,
 } from "@ports/transcript-adapter.js";
-import { durationMinutes, normalizeTimestamp, safeSessionId } from "./common.js";
+import { dirChangedSince, durationMinutes, normalizeTimestamp, safeSessionId } from "./common.js";
 import { forEachJsonLinePaced, type JsonlParsePacing } from "./jsonl-paced.js";
 
 const TOOL_RESULT_PREVIEW_CHARS = 240;
@@ -110,8 +110,13 @@ export class MuseAdapter implements TranscriptAdapter {
 
     const found: { mtime: number; path: string }[] = [];
     const seen = new Set<string>();
+    // T3331 incremental scan: prune date-subtrees untouched since the high-
+    // water mark (no new session can hide there); per-file `since` filtering
+    // is off in prune mode — the caller unions with known paths. Without the
+    // flag this is the old behavior exactly.
+    const prune = options.pruneUnchangedDirs === true && options.since !== undefined;
 
-    await this.walk(this.sessionsPath, seen, found, options.since);
+    await this.walk(this.sessionsPath, seen, found, options.since, prune);
 
     found.sort((a, b) => a.mtime - b.mtime);
     return found.map((f) => f.path);
@@ -251,7 +256,13 @@ export class MuseAdapter implements TranscriptAdapter {
     seen: Set<string>,
     out: { mtime: number; path: string }[],
     since: Date | undefined,
+    prune = false,
+    depth = 0,
   ): Promise<void> {
+    // The sessions root itself is never pruned: year dirs appear once a year,
+    // so its mtime is almost always older than the mark while its children
+    // change daily.
+    if (prune && since && depth > 0 && !dirChangedSince(dir, since.getTime())) return;
     let entries;
     try {
       entries = await fs.readdir(dir, { withFileTypes: true });
@@ -261,7 +272,7 @@ export class MuseAdapter implements TranscriptAdapter {
     for (const ent of entries) {
       const full = join(dir, ent.name);
       if (ent.isDirectory()) {
-        await this.walk(full, seen, out, since);
+        await this.walk(full, seen, out, since, prune, depth + 1);
       } else if (ent.isFile() && ent.name === "session.jsonl") {
         if (seen.has(full)) continue;
         seen.add(full);
@@ -272,7 +283,7 @@ export class MuseAdapter implements TranscriptAdapter {
           continue;
         }
         if (st.size === 0) continue;
-        if (since && st.mtime < since) continue;
+        if (!prune && since && st.mtime < since) continue;
         out.push({ mtime: st.mtimeMs, path: full });
       }
     }

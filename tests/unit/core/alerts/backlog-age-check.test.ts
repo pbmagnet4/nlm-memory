@@ -32,7 +32,7 @@ const FRESH = new Date(NOW.getTime() - 5 * MIN).toISOString();
 function ingestReport(pending: number): IngestLagReport {
   return {
     adapters: {
-      "claude-code": { pending, parked: 0, unreadable: 0, oldest_pending_at: OLD },
+      "claude-code": { pending, parked: 0, unreadable: 0, oldest_pending_at: OLD, oldest_eligible_at: OLD },
     },
     last_success_at: null,
     last_progress_at: null,

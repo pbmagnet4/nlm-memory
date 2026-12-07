@@ -200,8 +200,8 @@ describe("computeIngestSample", () => {
   it("reduces an ingest report to minute gauges", () => {
     const report: IngestLagReport = {
       adapters: {
-        claude: { pending: 2, parked: 0, unreadable: 0, oldest_pending_at: new Date(NOW - 10 * 60_000).toISOString() },
-        codex: { pending: 1, parked: 0, unreadable: 0, oldest_pending_at: new Date(NOW - 25 * 60_000).toISOString() },
+        claude: { pending: 2, parked: 0, unreadable: 0, oldest_pending_at: new Date(NOW - 25 * 60_000).toISOString(), oldest_eligible_at: new Date(NOW - 10 * 60_000).toISOString() },
+        codex: { pending: 1, parked: 0, unreadable: 0, oldest_pending_at: new Date(NOW - 40 * 60_000).toISOString(), oldest_eligible_at: new Date(NOW - 25 * 60_000).toISOString() },
       },
       last_success_at: new Date(NOW - 60_000).toISOString(),
       last_progress_at: new Date(NOW - 4 * 60_000).toISOString(),
@@ -314,7 +314,7 @@ describe("createSloMetricsStore — persistence", () => {
     writeFileSync(logPath, hookLine(NOW - HOUR, "ok", { latencyMs: 800 }) + "\n", "utf8");
     s.pollHookLog();
     s.recordIngestReport({
-      adapters: { a: { pending: 1, parked: 0, unreadable: 0, oldest_pending_at: new Date(NOW - 4 * HOUR).toISOString() } },
+      adapters: { a: { pending: 1, parked: 0, unreadable: 0, oldest_pending_at: new Date(NOW - 4 * HOUR).toISOString(), oldest_eligible_at: new Date(NOW - 4 * HOUR + 15 * 60_000).toISOString() } },
       last_success_at: null,
       last_progress_at: null,
       timeouts_1h: 0,
@@ -329,7 +329,7 @@ describe("createSloMetricsStore — persistence", () => {
     const st = s2.snapshot();
     expect(st.recall).toEqual([{ ts: NOW - HOUR, outcome: "ok", latencyMs: 800 }]);
     expect(st.stalls).toEqual([{ ts: NOW - 2 * HOUR, ms: 410.5 }]);
-    expect(st.ingest?.lagMinutes).toBe(240);
+    expect(st.ingest?.lagMinutes).toBe(225);
 
     const d7 = buildSloResponse(st, "7d", NOW);
     expect(d7.breaches).toEqual(["maxStallMs", "lagMinutes"]);

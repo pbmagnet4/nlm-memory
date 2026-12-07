@@ -19,6 +19,11 @@ import {
   type AdapterStateEntry,
   type IngestLagDeps,
 } from "../../../../src/core/health/ingest-lag.js";
+import {
+  buildSloResponse,
+  computeIngestSample,
+  createSloMetricsStore,
+} from "../../../../src/core/health/slo-metrics.js";
 import { MAX_CLASSIFY_FAILURES, recordClassified } from "../../../../src/core/scheduler/scan-once.js";
 import { SqliteSessionStore } from "../../../../src/core/storage/sqlite-session-store.js";
 
@@ -87,9 +92,10 @@ describe("computeIngestLag", () => {
       parked: 1,
       unreadable: 0,
       oldest_pending_at: new Date(NOW - 4 * HOUR).toISOString(),
+      oldest_eligible_at: new Date(NOW - 4 * HOUR + 15 * 60_000).toISOString(),
     });
     expect(report.lagging).toBe(false);
-    expect(report.summary).toBe("3 pending, oldest 4h, 1 ok/1h");
+    expect(report.summary).toBe("3 pending, oldest 3h, 1 ok/1h");
   });
 
   it("reports per adapter and ignores vanished files", async () => {
@@ -129,6 +135,7 @@ describe("computeIngestLag", () => {
       parked: 0,
       unreadable: 0,
       oldest_pending_at: new Date(NOW - 3 * HOUR).toISOString(),
+      oldest_eligible_at: new Date(NOW - 3 * HOUR + 15 * 60_000).toISOString(),
     });
   });
 
@@ -144,7 +151,7 @@ describe("computeIngestLag", () => {
     } as unknown as TranscriptAdapter;
     const report = await computeIngestLag(deps([flaky]), NOW);
     expect(report.adapters["hermes-agent"]).toMatchObject({ pending: 1, unreadable: 1 });
-    expect(report.summary).toBe("1 pending, oldest 2h, 0 ok/1h, 1 unreadable");
+    expect(report.summary).toBe("1 pending, oldest 1h, 0 ok/1h, 1 unreadable");
   });
 
   it("is caught up with no pending files", async () => {
@@ -152,17 +159,64 @@ describe("computeIngestLag", () => {
     expect(report).toMatchObject({ lagging: false, last_success_at: null, summary: "0 pending, 0 ok/1h" });
   });
 
+  describe("eligibility-based lag (T3331 follow-up)", () => {
+    it("measures wait past the idle gate, not since last write", async () => {
+      // Last write 19 min ago: 15 min idle-gated, 4 min eligible-and-waiting.
+      const f = file("s", 10, 19 * 60_000);
+      const report = await computeIngestLag(deps([adapter("cc", [f])]), NOW);
+      expect(report.adapters["cc"]).toEqual({
+        pending: 1,
+        parked: 0,
+        unreadable: 0,
+        oldest_pending_at: new Date(NOW - 19 * 60_000).toISOString(),
+        oldest_eligible_at: new Date(NOW - 4 * 60_000).toISOString(),
+      });
+      expect(report.summary).toBe("1 pending, oldest 4m, 0 ok/1h");
+      expect(report.lagging).toBe(false);
+      // The SLO gauge reads the same wait: under the 10-min tick, not 19.
+      expect(computeIngestSample(report, NOW).lagMinutes).toBe(4);
+    });
+
+    it("a session ingested on the next tick drops out of the lag", async () => {
+      const f = file("s", 10, 19 * 60_000);
+      const report = await computeIngestLag(
+        deps([adapter("cc", [f])], { cc: { [f]: { fileSize: 10, failureCount: 0 } } }),
+        NOW,
+      );
+      expect(report.adapters["cc"]?.pending).toBe(0);
+      expect(computeIngestSample(report, NOW).lagMinutes).toBeNull();
+    });
+
+    it("a genuinely stuck session still breaches the 15-min SLO", async () => {
+      const f = file("stuck", 10, 2 * HOUR + 15 * 60_000);
+      const report = await computeIngestLag(deps([adapter("cc", [f])], {}, 1), NOW);
+      expect(computeIngestSample(report, NOW).lagMinutes).toBe(120);
+      expect(report.lagging).toBe(true);
+      const store = createSloMetricsStore({ hookLogPath: join(dir, "hook.log"), statePath: join(dir, "slo.json"), now: () => NOW });
+      store.recordIngestReport(report);
+      expect(buildSloResponse(store.snapshot(), "24h", NOW).breaches).toContain("lagMinutes");
+    });
+  });
+
   describe("lagging thresholds", () => {
-    it("is not lagging when the oldest pending file is exactly at the threshold", async () => {
+    it("is not lagging when the oldest wait past eligibility is exactly at the threshold", async () => {
       recordIngestProgress(NOW - 1000);
-      const f = file("f", 1, 6 * HOUR);
+      const f = file("f", 1, 6 * HOUR + 15 * 60_000);
       expect((await computeIngestLag(deps([adapter("pi", [f])]), NOW)).lagging).toBe(false);
     });
 
-    it("is lagging when the oldest pending file is past the threshold", async () => {
+    it("is lagging when the oldest wait past eligibility is past the threshold", async () => {
       recordIngestProgress(NOW - 1000);
-      const f = file("f", 1, 6 * HOUR + 1000);
+      const f = file("f", 1, 6 * HOUR + 15 * 60_000 + 1000);
       expect((await computeIngestLag(deps([adapter("pi", [f])]), NOW)).lagging).toBe(true);
+    });
+
+    it("is not lagging when the mtime is past the threshold but eligibility is not", async () => {
+      recordIngestProgress(NOW - 1000);
+      const f = file("f", 1, 6 * HOUR + 10 * 60_000);
+      const report = await computeIngestLag(deps([adapter("pi", [f])]), NOW);
+      expect(report.adapters["pi"]?.pending).toBe(1);
+      expect(report.lagging).toBe(false);
     });
 
     it("honors a custom threshold", async () => {

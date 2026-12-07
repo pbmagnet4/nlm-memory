@@ -44,7 +44,7 @@ import type {
 import { PgSessionStore } from "@core/storage/pg-session-store.js";
 import type { PgFactStore } from "@core/storage/pg-fact-store.js";
 import type { Fact, Signal } from "@shared/types.js";
-import { MAX_CLASSIFY_FAILURES, recordClassified, recordClassifiedPg, recordFailed, recordFailedPg, recordSkipped, recordSkippedPg, scanOnce, scanOncePg, type ScanPacing } from "./scan-once.js";
+import { MAX_CLASSIFY_FAILURES, recordClassified, recordClassifiedPg, recordFailed, recordFailedPg, recordSkipped, recordSkippedPg, scanOnce, scanOncePg, SCAN_SINCE_SKEW_MS, type ScanIncremental, type ScanPacing } from "./scan-once.js";
 import type Database from "better-sqlite3";
 import type { Violation } from "@core/integrity/check-invariants.js";
 import { runCheapChecksOffLoop } from "@core/integrity/integrity-offloop.js";
@@ -81,7 +81,19 @@ function loadAliasToLabel(): Map<string, string> {
   }
 }
 
-const DEFAULT_INTERVAL_MS = 30 * 60 * 1000; // 30 min, matches Python default
+// T3331: 10 min. The SLO pages when the oldest pending transcript passes
+// 15 min, and a quiesced file waits up to one tick past the idle gate, so
+// the interval must sit comfortably under 15 min. Affordable because the
+// tick is incremental now (pruned discover + async stat + size-gated parse).
+const DEFAULT_INTERVAL_MS = 10 * 60 * 1000;
+
+/**
+ * T3331: every Nth tick is a full scan (no watermark). Bounds every residual
+ * hole the incremental pass cannot see — a transcript with a future mtime,
+ * a whole tree restored with backdated mtimes — to ~N ticks. At the 10 min
+ * interval this is hourly: 5 cheap ticks per full one.
+ */
+const FULL_SCAN_EVERY_TICKS = 6;
 const DEFER_BASE_MS = 30_000;
 const DEFER_CAP_MS = 10 * 60 * 1000;
 
@@ -248,6 +260,15 @@ export class ScanScheduler {
   private readonly classifiedHash = new Map<string, string>();
   /** Sources whose last attempt hit an infrastructure error; retried after `until` with doubling delay. */
   private readonly deferrals = new Map<string, { until: number; delayMs: number }>();
+  /**
+   * T3331 incremental scan: per-adapter end time of the last scanOnce pass.
+   * The next tick passes `since = lastEnd - idle - skew` so adapters can
+   * prune untouched directories. In-memory only: a restart starts from a
+   * full scan, which also heals anything appended while the daemon was down.
+   */
+  private readonly scanHighWater = new Map<string, number>();
+  /** Ticks completed (drives the periodic full scan). */
+  private tickCount = 0;
   private timer: NodeJS.Timeout | null = null;
   /** Set by start(); when false the tick wrapper skips timing so a stopped
    *  scheduler's manual tick() calls (tests, `nlm scan --once`) stay quiet. */
@@ -439,6 +460,11 @@ export class ScanScheduler {
     if (this.opts.diskGuard && (await this.opts.diskGuard.shouldSkip("scheduler-tick"))) {
       return { inserted: 0, gatedSkips: 0, skippedLowConfidence: 0, classifyFailures: 0, storageFailures: 0, chunksSeen: 0, deferred: 0 };
     }
+    this.tickCount += 1;
+    // T3331: first tick per adapter is a full scan (watermark empty); every
+    // FULL_SCAN_EVERY_TICKS-th tick is a full scan again (bounds the holes
+    // pruning cannot see). All other ticks prune untouched directories.
+    const fullScanTick = this.tickCount % FULL_SCAN_EVERY_TICKS === 0;
 
     let inserted = 0;
     let skippedLowConfidence = 0;
@@ -480,9 +506,21 @@ export class ScanScheduler {
       if (classifierDown) break;
       let results;
       try {
+        // T3331: first tick per adapter is a full scan (no watermark yet);
+        // later ticks prune untouched directories. The window reaches back
+        // past the idle gate plus skew so files that were still writing, or
+        // landed mid-scan, are re-examined next tick.
+        const lastEnd = this.scanHighWater.get(adapter.name);
+        const incremental: ScanIncremental | undefined = (lastEnd === undefined || fullScanTick)
+          ? undefined
+          : {
+            since: new Date(lastEnd - this.opts.idleMinutes * 60_000 - SCAN_SINCE_SKEW_MS),
+            pruneUnchangedDirs: true,
+          };
         results = await this.timed(`scan:${adapter.name}`, () => _pgPool
-          ? scanOncePg(adapter, this.opts.idleMinutes, _pgPool, Date.now(), this.opts.logger, this.scanPacing)
-          : scanOnce(adapter, this.opts.idleMinutes, sqliteDb!, Date.now(), this.opts.logger, this.scanPacing));
+          ? scanOncePg(adapter, this.opts.idleMinutes, _pgPool, Date.now(), this.opts.logger, this.scanPacing, incremental)
+          : scanOnce(adapter, this.opts.idleMinutes, sqliteDb!, Date.now(), this.opts.logger, this.scanPacing, incremental));
+        this.scanHighWater.set(adapter.name, Date.now());
       } catch (e) {
         this.opts.logger(
           `[scheduler] scanOnce error for ${adapter.name}: ${e instanceof Error ? e.message : String(e)}`,

@@ -23,9 +23,14 @@ export function fixReportLines(report: FixReport): string[] {
   }
   for (const r of report.supersededConflicts) lines.push(conflictRepairLine("fixed I5a: superseded", r));
   for (const r of report.repairedDangling) lines.push(danglingRepairLine("fixed I5b:", r));
+  if (report.prunedStaleAdapterState > 0) {
+    lines.push(`  fixed stale adapter_state: pruned ${report.prunedStaleAdapterState} stale row(s) (source whose file and directory are both gone)`);
+  }
+  for (const s of report.staleSkipped) lines.push(`  skipped stale prune: ${s.detail}`);
   if (
     report.deletedSelfLoops === 0 && report.restoredToClosed === 0 && report.deletedGhostEmbeddings === 0 &&
     report.deletedOrphanChunkIds.length === 0 && report.supersededConflicts.length === 0 && report.repairedDangling.length === 0 &&
+    report.prunedStaleAdapterState === 0 && report.staleSkipped.length === 0 &&
     !report.ghostGuardRefusal && !report.orphanChunkGuardRefusal
   ) {
     lines.push("  --fix: nothing to repair");
