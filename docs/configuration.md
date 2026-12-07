@@ -61,6 +61,20 @@
 | `NLM_RELEVANCE_STATE` | `~/.nlm/relevance-nightly.json` | When the job last *attempted* (not succeeded), so a night that fails against an offline judge costs one WARN a day instead of a retry every tick. |
 | `NLM_RELEVANCE_DIR` | `~/.nlm/relevance` | Directory for the nightly `<UTC date>.jsonl` dump of scored pairs (prompt preview, memory id/label, score, kept, threshold, model) for recalibration against labels. Keeps 14 nights. |
 
+### NxtLogs lesson inbox
+
+Set `NLM_NXTLOGS_LESSON_INBOX` to the absolute path of NxtLogs' private
+`nlm-inbox` directory beside its database, or to the directory configured
+with `NXT_LOGS_LESSON_INBOX` on the NxtLogs side. With SQLite and the scheduler
+enabled, `nlm start` checks it at startup and at the scheduler interval, even
+when no transcript adapters are detected. An unset variable or missing
+directory leaves lesson ingestion inactive.
+
+Lessons are available through keyword session recall. The importer skips
+classification, embeddings, and automated relevance judging. It moves
+stored lessons to `processed/` and places invalid notes or conflicting filename
+replays in `quarantine/` under a directory named for the reason.
+
 ### Changing the classifier from the UI
 
 The CLI env-vars above are one path; the running UI is the other. **Settings → Providers** is a full CRUD list of LLM endpoints (Ollama, DeepSeek, OpenAI, Anthropic, OpenRouter, or any OpenAI-compatible endpoint such as LM Studio, llama.cpp, vLLM, text-generation-webui). Click **Add provider**, point it at your local server, hit **Save & test**. Then in **Settings → Classifier**, pick that provider and model. No env-var editing required, and the DeepSeek row can be disabled or deleted from the same screen.

@@ -7,7 +7,7 @@
 
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Pool } from "pg";
 import { PgStorage } from "../../src/core/storage/pg-storage.js";
 import type { IngestRecord } from "../../src/core/storage/sqlite-session-store.js";
@@ -89,8 +89,14 @@ describe.skipIf(!PG_TEST_URL)("Postgres chunk-embed operator requeue", () => {
   });
 
   beforeEach(async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(NOW);
     resetInflight();
     await pool.query("TRUNCATE TABLE session_chunk_map, session_embedding_chunks, chunk_embed_pending, sessions RESTART IDENTITY CASCADE");
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
   });
 
   it("dry run writes nothing; --apply requeues and lets the sweep repair", async () => {
