@@ -18,6 +18,7 @@ import type { Pool } from "pg";
 import type { LLMClient } from "@ports/llm-client.js";
 import { tryAcquire, release } from "@core/health/embed-inflight.js";
 import { normalizeDbTimestamp, type PendingBacklogAge } from "@core/facts/embed-missing.js";
+import { chunkOutageBreaker, isOutageEmbedError, type ChunkOutageBreaker } from "./chunk-outage.js";
 
 export const MAX_CHUNK_EMBED_ATTEMPTS = 5;
 
@@ -58,6 +59,13 @@ export interface ChunkRetryStore {
   /** Writes only while the chunk is still pending with `ifTextIs`; false when the write was dropped. */
   insertChunkEmbedding(sessionId: string, chunkIdx: number, vector: Float32Array, ifTextIs: string): boolean | Promise<boolean>;
   markChunkEmbedPending(sessionId: string, chunkIdx: number, error: string, now?: Date): void | Promise<void>;
+  /**
+   * T3333: push `next_attempt_at` out WITHOUT spending an attempt — the
+   * provider never answered (5xx/refused/timeout), so the chunk is not at
+   * fault. Optional so older fakes keep compiling; the sweep falls back to
+   * leaving the row untouched when it is absent.
+   */
+  deferChunkEmbedPending?(sessionId: string, chunkIdx: number, error: string, now?: Date): void | Promise<void>;
   clearChunkEmbedPending(sessionId: string, chunkIdx: number): void | Promise<void>;
 }
 
@@ -66,6 +74,10 @@ export interface ChunkSweepReport {
   readonly repaired: number;
   readonly failed: number;
   readonly shed: boolean;
+  /** T3333: due chunks deferred untouched because the provider is down. */
+  readonly deferred?: number | undefined;
+  /** T3333: true when the sweep stopped early (or never started) on outage. */
+  readonly outageOpen?: boolean | undefined;
 }
 
 export interface ChunkSweepOptions {
@@ -73,15 +85,27 @@ export interface ChunkSweepOptions {
   readonly embedder: LLMClient;
   readonly batchSize?: number;
   readonly now?: () => Date;
+  /** T3333 outage breaker; defaults to the process-wide chunkOutageBreaker. */
+  readonly breaker?: ChunkOutageBreaker;
+  /** Consecutive outage failures that stop the batch early. Default 3. */
+  readonly outageStopAfter?: number;
 }
 
 export async function sweepChunkEmbeddings(opts: ChunkSweepOptions): Promise<ChunkSweepReport> {
   const now = opts.now ?? (() => new Date());
+  const breaker = opts.breaker ?? chunkOutageBreaker();
+  const outageStopAfter = opts.outageStopAfter ?? 3;
   const due = await opts.store.listChunksDueForEmbedding(opts.batchSize ?? 10, now());
+  // A dead lane answers at once: do not even list work as attempted.
+  if (due.length > 0 && !breaker.allow()) {
+    return { attempted: 0, repaired: 0, failed: 0, shed: false, deferred: due.length, outageOpen: true };
+  }
   let attempted = 0;
   let repaired = 0;
   let failed = 0;
+  let deferred = 0;
   let shed = false;
+  let outageStreak = 0;
   for (const { sessionId, chunkIdx } of due) {
     const text = await opts.store.chunkText(sessionId, chunkIdx);
     if (text === null) {
@@ -98,14 +122,39 @@ export async function sweepChunkEmbeddings(opts: ChunkSweepOptions): Promise<Chu
       const { vector } = await opts.embedder.embed(text, "document");
       // A dropped write means a re-ingest replaced the chunk meanwhile: not a repair, not a failure.
       if (await opts.store.insertChunkEmbedding(sessionId, chunkIdx, vector, text)) repaired += 1;
+      outageStreak = 0;
+      breaker.success();
     } catch (err) {
-      failed += 1;
-      await opts.store.markChunkEmbedPending(sessionId, chunkIdx, String(err), now());
+      const msg = String(err);
+      const at = now();
+      if (isOutageEmbedError(err)) {
+        // Outage: the provider never answered, so the chunk is not at fault.
+        // Defer without spending an attempt; the breaker counts the storm.
+        breaker.failure(msg);
+        failed += 1;
+        deferred += 1;
+        if (opts.store.deferChunkEmbedPending) {
+          await opts.store.deferChunkEmbedPending(sessionId, chunkIdx, msg, at);
+        }
+        outageStreak += 1;
+        if (outageStreak >= outageStopAfter) {
+          // Storm confirmed: leave the rest of this batch untouched for the
+          // next tick's probe instead of burning their budgets now.
+          deferred += due.length - attempted;
+          break;
+        }
+      } else {
+        // The provider answered (400/401/empty reply): chunk-specific, spend.
+        failed += 1;
+        outageStreak = 0;
+        breaker.success();
+        await opts.store.markChunkEmbedPending(sessionId, chunkIdx, msg, at);
+      }
     } finally {
       release();
     }
   }
-  return { attempted, repaired, failed, shed };
+  return { attempted, repaired, failed, shed, deferred, outageOpen: deferred > 0 && repaired === 0 ? breaker.snapshot().state !== "closed" : undefined };
 }
 
 const STUCK_SQL = `

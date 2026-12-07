@@ -792,6 +792,17 @@ export class PgSessionStore implements SessionStore {
     }
   }
 
+  /** T3333 outage defer: reschedule without spending an attempt. */
+  async deferChunkEmbedPending(sessionId: string, chunkIdx: number, error: string, now: Date = new Date()): Promise<void> {
+    await this.pool.query(
+      `UPDATE chunk_embed_pending SET last_error = $3,
+         next_attempt_at = $4::timestamptz
+           + LEAST(interval '1 minute' * power(2, attempts), interval '6 hours')
+       WHERE session_id = $1 AND chunk_idx = $2`,
+      [sessionId, chunkIdx, error.slice(0, 300), now.toISOString()],
+    );
+  }
+
   /** See SqliteSessionStore.markChunkEmbedPending: 1 min backoff doubling to a 6 h cap. */
   async markChunkEmbedPending(sessionId: string, chunkIdx: number, error: string, now: Date = new Date()): Promise<void> {
     // created_at is first-enqueue time: passed on insert, preserved by the

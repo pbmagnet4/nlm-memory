@@ -133,7 +133,7 @@ describe("RecallService stage timings (T1770)", () => {
     const store = new InMemoryStore(corpus, [{ sessionId: "b", distance: 0.2, chunkIndex: 0 }]);
     const result = await service(new StubEmbedder(true), store)
       .search("team_local", { query: "pgvector", mode: "semantic" });
-    expect(result.modeUnavailable).toBe("ollama_unreachable");
+    expect(result.modeUnavailable).toBe("semantic_unavailable");
     const timings = result.timingsMs!;
     expect(timings.embed).toBeTypeOf("number"); // the failed leg ran and is paid for
     expect(timings.semantic).toBeUndefined(); // never reached the store

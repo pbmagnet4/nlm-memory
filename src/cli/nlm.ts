@@ -156,9 +156,8 @@ import type { EmbeddingConfigStore, EmbeddingLaneConfig } from "../core/embeddin
 import { backfillFacts } from "../core/facts/backfill-facts.js";
 import { adapterStateReader, createIngestLagMonitor, ingestLagThresholdHours } from "../core/health/ingest-lag.js";
 import { createSloMetricsStore, SLO_TARGETS } from "../core/health/slo-metrics.js";
-import { DEFAULT_IDLE_MINUTES, ScanScheduler, type IngestGate } from "../core/scheduler/scheduler.js";
-import { makeClefIngestGate, parseIngestGateMode } from "../core/classifier/ingest-gate.js";
-import { GATE_MODEL } from "../core/classifier/gate-model-params.js";
+import { DEFAULT_IDLE_MINUTES, ScanScheduler } from "../core/scheduler/scheduler.js";
+import { warnOnRetiredEnvKeysOnce } from "./retired-env.js";
 import { MemoSweepScheduler } from "../core/hook/memo-sweep.js";
 import { installTimestampedConsole } from "../core/logging/timestamped-console.js";
 import { isAgentLoaded, isBenignBootoutError } from "./launchctl-helpers.js";
@@ -191,24 +190,6 @@ const PG_MIGRATIONS_DIR = join(
 const UI_DIST = resolve(__dirname, "../../dist/ui");
 const DEFAULT_DB_PATH = resolve(homedir(), ".nlm/canonical.sqlite");
 
-/** NLM_INGEST_GATE=shadow|live consults Clef before the classifier; off (default) or missing credentials disable it. */
-function buildIngestGate(): IngestGate | null {
-  const mode = parseIngestGateMode();
-  if (mode === "off") return null;
-  const baseUrl = process.env["NLM_CLASSIFIER_BASE_URL"];
-  const apiKey = process.env["NLM_CLASSIFIER_API_KEY"];
-  if (!baseUrl || !apiKey) {
-    console.error(`  ingest gate: NLM_INGEST_GATE=${mode} ignored: NLM_CLASSIFIER_BASE_URL or NLM_CLASSIFIER_API_KEY unset`);
-    return null;
-  }
-  console.error(`  ingest gate: ${mode}, skip below P(stored) ${GATE_MODEL.threshold}`);
-  return {
-    mode,
-    threshold: GATE_MODEL.threshold,
-    judge: makeClefIngestGate({ baseUrl, apiKey }),
-    shadowLogPath: join(homedir(), ".nlm", "clef-shadow.jsonl"),
-  };
-}
 const DEFAULT_PORT = Number.parseInt(DEFAULT_NLM_PORT, 10);
 
 function dbPath(): string {
@@ -589,6 +570,7 @@ program
     // Generate NLM_MCP_TOKEN if missing so /api/* gets Bearer-protected for
     // non-browser callers. Idempotent: re-reads persisted token first.
     autoloadEnv();
+    warnOnRetiredEnvKeysOnce();
     const mcpToken = ensureMcpToken();
     const workTracker = new WorkTracker();
     const managedTimers = new ManagedTimers();
@@ -1272,13 +1254,12 @@ program
             codeEmbedder: codeEmb,
             workstreams: storage.workstreams,
             classifierDescriptor: { provider: classifier.provider, model: classifier.model },
-            ingestGate: buildIngestGate(),
             diskGuard,
             // T1782: the nightly relevance sample lands in the same store
             // /api/health/slo reads, persisted on record so the number survives a
             // restart before the next refresh tick. The scheduler owns the flag,
             // the once-a-night marker, the disk guard and the fact that this
-            // never blocks a tick; everything Clef-specific lives here.
+            // never blocks a tick; everything judge-specific lives here.
             relevanceNightly: {
               enabled: () => relevanceJudgeEnabled(),
               run: () =>

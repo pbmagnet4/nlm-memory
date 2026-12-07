@@ -179,6 +179,19 @@ export interface RecallHit {
   readonly supersededBy: string | null;
 }
 
+/**
+ * T3333: provider-neutral semantic-degrade label. `ollama_unreachable` is the
+ * retired B5 label — still accepted when read (old persisted rows, old daemon
+ * peers) but never written. Writers emit `semantic_unavailable`.
+ */
+export type ModeUnavailable = "semantic_unavailable" | "ollama_unreachable";
+
+/** Map any stored/peer label to the label callers report. */
+export function normalizeModeUnavailable(value: string | null | undefined): ModeUnavailable | undefined {
+  if (value === "semantic_unavailable" || value === "ollama_unreachable") return "semantic_unavailable";
+  return undefined;
+}
+
 export type MatchField = "label" | "decisions" | "open" | "summary" | "semantic";
 
 export interface RecallResult {
@@ -189,7 +202,7 @@ export interface RecallResult {
   readonly limit: number;
   readonly total: number;
   readonly results: ReadonlyArray<RecallHit>;
-  readonly modeUnavailable?: "ollama_unreachable";
+  readonly modeUnavailable?: ModeUnavailable;
   /**
    * Spec G.2: optional set of current high-confidence facts about the
    * entities in the top hits. Present only when the caller requested
@@ -306,7 +319,7 @@ export interface FactRecallResult {
   readonly limit: number;
   readonly total: number;
   readonly results: ReadonlyArray<FactHit>;
-  readonly modeUnavailable?: "ollama_unreachable";
+  readonly modeUnavailable?: ModeUnavailable;
 }
 
 /**

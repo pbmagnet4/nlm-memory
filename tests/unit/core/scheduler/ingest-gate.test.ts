@@ -1,5 +1,5 @@
 /**
- * Scheduler + Clef ingest gate: a gated session is stored without a classifier
+ * Scheduler + ingest gate: a gated session is stored without a classifier
  * call or workstream binding; every other path still classifies.
  */
 
@@ -57,7 +57,7 @@ function gate(mode: IngestGateMode, verdict: GateVerdict, shadowLogPath: string)
 
 const SKIP: GateVerdict = { score: 0.1, kind: "trivial", skip: true, ms: 3 };
 const KEEP: GateVerdict = { score: 0.8, kind: "coding", skip: false, ms: 3 };
-const ERROR: GateVerdict = { score: null, kind: null, skip: false, ms: 3, error: "clef HTTP 502" };
+const ERROR: GateVerdict = { score: null, kind: null, skip: false, ms: 3, error: "gate HTTP 502" };
 
 describe("ScanScheduler ingest gate", () => {
   beforeEach(() => { process.env["NLM_WORKSTREAM_BIND"] = "true"; });
@@ -77,7 +77,7 @@ describe("ScanScheduler ingest gate", () => {
     const row = s.storage.sessions.rawDb()
       .prepare("SELECT label, summary, body, classifier_provider, classifier_model, classifier_confidence FROM sessions WHERE id = ?")
       .get("pi_gate") as Record<string, unknown>;
-    expect(row).toMatchObject({ label: "what time is it", summary: "", classifier_provider: "clef-gate", classifier_model: "clef-oQ4e" });
+    expect(row).toMatchObject({ label: "what time is it", summary: "", classifier_provider: "ingest-gate", classifier_model: "gate" });
     expect(row["classifier_confidence"]).toBeCloseTo(0.1);
     expect(String(row["body"])).toContain("what time is it");
     expect(existsSync(join(s.tmp, "shadow.jsonl"))).toBe(false);
@@ -96,7 +96,7 @@ describe("ScanScheduler ingest gate", () => {
     await s.storage.close();
   });
 
-  it("live + Clef error: fails open to the classifier", async () => {
+  it("live + gate error: fails open to the classifier", async () => {
     const s = await setup();
     const g = gate("live", ERROR, join(s.tmp, "shadow.jsonl"));
     const report = await new ScanScheduler({

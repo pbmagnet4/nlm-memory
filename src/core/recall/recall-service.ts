@@ -201,12 +201,12 @@ export class RecallService {
     }
 
     let semNeighbors: ReadonlyArray<SemanticNeighbor> = [];
-    let semError: "ollama_unreachable" | null = null;
+    let semError: "semantic_unavailable" | null = null;
     if ((mode === "semantic" || mode === "hybrid") && semanticQuery) {
       if (laneHealth("prose") === "stale") {
-        semError = "ollama_unreachable";
+        semError = "semantic_unavailable";
       } else if (!tryAcquire()) {
-        semError = "ollama_unreachable";
+        semError = "semantic_unavailable";
       } else {
         try {
           const embedding = await timed("embed", () =>
@@ -224,7 +224,7 @@ export class RecallService {
           );
         } catch (err) {
           if (err instanceof LLMUnreachableError) {
-            semError = "ollama_unreachable";
+            semError = "semantic_unavailable";
           } else {
             throw err;
           }
@@ -432,7 +432,7 @@ interface SemanticHit {
  *
  * keywordScore and semanticScore stay populated as min-max normalized
  * informational values so the UI can show "how strong was each leg." When
- * semantic is unavailable (Ollama down) semHits is empty and this degrades to
+ * semantic is unavailable (semantic leg down) semHits is empty and this degrades to
  * pure keyword, preserving the graceful-degradation contract.
  */
 function mergeHybrid(

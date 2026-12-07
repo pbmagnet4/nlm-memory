@@ -169,7 +169,7 @@ export interface SchedulerOptions {
   readonly workstreams?: WorkstreamStore | null;
   /** Provider and model name of the active classifier, for provenance stamping. */
   readonly classifierDescriptor?: { readonly provider: string; readonly model: string };
-  /** Clef importance gate consulted before the classifier. In "shadow" it only
+  /** Retired importance gate consulted before the classifier. In "shadow" it only
    *  logs; in "live" a below-threshold session is stored without classification. */
   readonly ingestGate?: IngestGate | null;
   readonly intervalMs?: number;
@@ -187,7 +187,7 @@ export interface SchedulerOptions {
    *  tick needs so tests pass a plain fake. See core/health/disk-guard.ts. */
   readonly diskGuard?: { shouldSkip(job: string): Promise<boolean> } | null;
   /** T1782 nightly relevance-precision judge (core/health/relevance-judge.ts).
-   *  The daemon owns what it means — Clef's configuration, which store to
+   *  The daemon owns what it means — the gate's configuration, which store to
    *  expand ids from, where the sample lands — and the scheduler owns when it
    *  may run (once per 24 h), that the disk guard gets the first say, and that
    *  a minutes-long network job never blocks a tick. Absent or `enabled() ===
@@ -239,7 +239,7 @@ export class ScanScheduler {
   /** Periodic background passes (dream lane), run from the tick tail. */
   private readonly dreamPasses: DreamPassSpec[] = [];
   private readonly dreamPassLastRun = new Map<string, number>();
-  /** One nightly Clef judge at a time — it outlives the tick that fired it. */
+  /** One nightly relevance judge at a time — it outlives the tick that fired it. */
   private relevanceRunning = false;
   private relevanceTask: Promise<void> | null = null;
   private readonly activeTicks = new Set<Promise<TickReport>>();
@@ -338,7 +338,7 @@ export class ScanScheduler {
       try {
         appendShadowLine(gate.shadowLogPath, { id: chunk.id, runtime: chunk.runtime, chars: chunk.text.length, threshold: gate.threshold, ...verdict });
       } catch (e) {
-        this.opts.logger(`[scheduler] clef shadow log write failed: ${e instanceof Error ? e.message : String(e)}`);
+        this.opts.logger(`[scheduler] gate shadow log write failed: ${e instanceof Error ? e.message : String(e)}`);
       }
       return null;
     }
@@ -400,7 +400,7 @@ export class ScanScheduler {
 
   /**
    * T1782: fire the nightly relevance sample. Deliberately *not* awaited — the
-   * job is minutes of network time (measured p95 20 s per Clef call), and a tick
+   * job is minutes of network time (measured p95 20 s per judge call), and a tick
    * that waits on an inference host is the exact shape the loop monitor exists
    * to catch; it would also sit inside `withActiveJob("scheduler-tick")` and get
    * blamed for stalls it does not cause. Gates, cheapest first: the flag, the
@@ -520,7 +520,7 @@ export class ScanScheduler {
         if (gated) {
           gatedSkips += 1;
           classification = gatedClassification(chunk.label);
-          this.opts.logger(`[scheduler] clef gate skipped classifier for ${chunk.id} (P(stored) ${gated.score?.toFixed(3)})`);
+          this.opts.logger(`[scheduler] gate skipped classifier for ${chunk.id} (P(stored) ${gated.score?.toFixed(3)})`);
         } else {
           // In-flight age (T1769): tracked at the scheduler boundary only —
           // one-shot classifyAdaptive callers (reprocess, reclassify-oversized)
@@ -621,7 +621,7 @@ export class ScanScheduler {
           totalTokens: transcriptDerivables.totalTokens,
           skill: transcriptDerivables.skill,
           ...(gated
-            ? { classifier: { provider: "clef-gate", model: "clef-oQ4e", confidence: gated.score ?? 0 } }
+            ? { classifier: { provider: "ingest-gate", model: "gate", confidence: gated.score ?? 0 } }
             : this.opts.classifierDescriptor !== undefined
               ? { classifier: { ...this.opts.classifierDescriptor, confidence: classification.confidence } }
               : {}),
