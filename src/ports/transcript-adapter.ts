@@ -62,6 +62,15 @@ export interface TranscriptAdapter {
   parseSession(path: string): Promise<SessionChunk | null>;
 
   /**
+   * Locate the exact source ref for a runtime session ID without a full
+   * discover scan. Pinned `transcript current --session-id` uses it first:
+   * adapters over multi-GB stores (muse) must not parse every other session
+   * to find one. Adapters without this keep the legacy discover+parse-all
+   * path. Null means this adapter holds no such session.
+   */
+  resolveSession?(sessionId: string): Promise<string | null>;
+
+  /**
    * For adapters whose discovered sources are not files (rows in a runtime's
    * own database). scanOnce uses it in place of statSync: `mtimeMs` drives
    * the idle gate, `size` is a change marker compared against adapter_state.

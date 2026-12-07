@@ -102,6 +102,26 @@ export async function findCurrentSession(options: CurrentSessionOptions): Promis
   const candidates: { adapterName: string; session: SessionChunk }[] = [];
   await Promise.all(
     options.adapters.map(async (adapter) => {
+      if (options.sessionId && adapter.resolveSession) {
+        // T3335 pinned path: resolve the one session directly. A null means
+        // this adapter holds no such session — never fall back to a full
+        // discover+parse-all scan of a multi-GB store.
+        let ref: string | null;
+        try {
+          ref = await adapter.resolveSession(options.sessionId);
+        } catch {
+          return; // one broken runtime store must not hide the others
+        }
+        if (!ref) return;
+        let session: SessionChunk | null;
+        try {
+          session = await adapter.parseSession(ref);
+        } catch {
+          return;
+        }
+        if (session) candidates.push({ adapterName: adapter.name, session });
+        return;
+      }
       let refs: ReadonlyArray<string>;
       try {
         refs = await adapter.discover(options.sessionId || !options.since ? {} : { since: options.since });
