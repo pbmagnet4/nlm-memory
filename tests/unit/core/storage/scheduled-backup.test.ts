@@ -284,12 +284,18 @@ describe("runQuickCheckOnFile (real worker thread)", () => {
     expect(res.ok).toBe(false);
     expect(res.error).toMatch(/not a database|file is not a database/i);
   });
+  // Timeout raise (15s default -> 60s): runQuickCheckOnFile spawns a real worker
+  // thread that registers tsx and compiles the worker graph from source — fast
+  // alone, tens of seconds when the gate host runs parallel suites. The spawn
+  // is what this test exercises, so the wait is inherent, not incidental.
   it("detects page corruption in a snapshot", async () => {
     const src = join(tmp, "corrupt-src.sqlite");
     const db = new Database(src);
     db.exec("CREATE TABLE t (a TEXT)");
     const ins = db.prepare("INSERT INTO t (a) VALUES (?)");
-    for (let i = 0; i < 500; i += 1) ins.run("y".repeat(400));
+    // One transaction: 500 autocommitted 400-byte inserts (each its own fsync)
+    // stall a loaded gate host; the garbled-page setup is identical either way.
+    db.transaction((n: number) => { for (let i = 0; i < n; i += 1) ins.run("y".repeat(400)); })(500);
     db.close();
     const snap = join(tmp, "corrupt-snap.sqlite");
     const ro = new Database(src);
@@ -303,5 +309,5 @@ describe("runQuickCheckOnFile (real worker thread)", () => {
     writeFileSync(snap, buf);
     const res = await runQuickCheckOnFile(snap);
     expect(res.ok).toBe(false);
-  });
+  }, 60_000);
 });

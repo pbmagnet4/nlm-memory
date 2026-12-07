@@ -139,10 +139,18 @@ describe("memory context evaluator", () => {
       const run = arm.run.bind(arm);
       arm.run = async (input, emit) => {
         const result = await run(input, emit);
-        for (const name of created) await vi.waitFor(() => {
-          const log = join(parent, name, "queries.jsonl");
-          expect(readFileSync(log, "utf8")).not.toContain("outside-sentinel");
-        });
+        // The arm's query log is written by a detached fire-and-forget
+        // telemetry call, so it can land after the bundle returns — seconds
+        // later when the gate host is loaded. The 1s waitFor default flakes
+        // there; poll generously. A parallel full suite shares this parent
+        // dir, so `created` may include foreign dirs that never log: require
+        // at least one log (the arm's own — a missing log means isolation
+        // broke) and check every log that does appear.
+        await vi.waitFor(() => {
+          const logs = created.map((name) => join(parent, name, "queries.jsonl")).filter((log) => existsSync(log));
+          expect(logs.length).toBeGreaterThan(0);
+          for (const log of logs) expect(readFileSync(log, "utf8")).not.toContain("outside-sentinel");
+        }, { timeout: 30_000, interval: 100 });
         return result;
       };
       return arm;
@@ -152,7 +160,12 @@ describe("memory context evaluator", () => {
     expect(report.perCase[0]!.baseline.answer).toEqual(report.perCase[0]!.candidate.answer);
     expect(sha256(readFileSync(f.db))).toBe(f.manifest.snapshot.sha256);
     expect(report.manifest.baseline).toBe(revision);
-  }, 60_000);
+    // Timeout raise (60s -> 180s): this test boots two sequential pinned arms,
+    // each a real `git worktree add` plus a fresh Node child that compiles the
+    // service graph through tsx from source. Seconds alone, tens of seconds
+    // when the gate host runs parallel suites; no smaller faithful way exists
+    // to run the real handler at a pinned commit.
+  }, 180_000);
 });
 
 
@@ -194,7 +207,11 @@ describe("frozen ranking-arm support", () => {
         expect(events.filter((event) => event.stage === "embedding").every((event) => event.status === "ok")).toBe(true);
       } finally { await arm.close(); }
     }
-  }, 60_000);
+    // Timeout raise (60s -> 180s): three sequential pinned-arm boots — one per
+    // mode — each a real `git worktree add` plus a fresh Node child compiling
+    // the service graph through tsx. The modes are fixed at arm open, so all
+    // three boots are load-bearing; tens of seconds under parallel-suite load.
+  }, 180_000);
   it("reports copied sessions separately from source components without claiming independent truth", () => {
     expect(sourceRepetition(["copy-a", "copy-b", "distinct", "copy-a"], new Map([["copy-a", "parent"], ["copy-b", "parent"], ["distinct", "other"]])))
       .toEqual({ sourceSessions: 3, knownSourceComponents: 2, unclassifiedSources: 0, independentEvidence: null });

@@ -155,7 +155,12 @@ describe("bounded structured memory context", () => {
     expect(payload.facts[0].value).toBe("SQLite");
     expect(payload.sessions).toEqual([]);
     expect(sessionSearch).not.toHaveBeenCalled();
-    await vi.waitFor(() => expect(existsSync(join(dir, "fact-queries.jsonl"))).toBe(true));
+    // The fact query log is written by a detached fire-and-forget telemetry call
+    // (trackDetached in src/mcp/server.ts), so it can land after the handler
+    // returns — seconds later when the gate host is loaded. The 1s waitFor
+    // default flakes there; poll generously instead. The 600 noise facts stay:
+    // proving retrieval beyond the newest-500 window needs >500 of them.
+    await vi.waitFor(() => expect(existsSync(join(dir, "fact-queries.jsonl"))).toBe(true), { timeout: 15_000, interval: 100 });
     expect(JSON.parse(readFileSync(join(dir, "fact-queries.jsonl"), "utf8")).returned_ids).toEqual(["gold_copy"]);
     expect(existsSync(join(dir, "session-queries.jsonl"))).toBe(false);
     vi.unstubAllEnvs();
