@@ -443,8 +443,9 @@ export interface LoopLagMonitorOptions {
   readonly activeJobs?: () => readonly string[];
   /** T1771: called for *every* observed block over `stallObserveMs`, independent
    *  of the attribution line — the metrics sink behind /api/health/slo. Fires
-   *  from the sampler callback, so it must not throw or block. */
-  readonly onStallObserved?: (blockMs: number) => void;
+   *  from the sampler callback, so it must not throw or block. T3330: also
+   *  receives the active-job snapshot so the stall record persists its author. */
+  readonly onStallObserved?: (blockMs: number, jobs: readonly string[]) => void;
   /** Threshold for `onStallObserved`; default `stallThresholdMs`, i.e. the
    *  observer sees exactly the blocks the `[loop] stall` line reports. The
    *  daemon passes the SLO's 250ms to count smaller blocks too. */
@@ -491,7 +492,10 @@ export function startLoopLagMonitor(opts: LoopLagMonitorOptions = {}): LoopLagMo
       blockThresholdMs: fireMs,
       onBlock: (blockMs: number) => {
         attributor?.observe(blockMs);
-        if (onStallObserved && blockMs >= observeMs) onStallObserved(blockMs);
+        if (onStallObserved && blockMs >= observeMs) {
+          const jobs = opts.activeJobs ? opts.activeJobs() : defaultActiveJobSet.active();
+          onStallObserved(blockMs, jobs);
+        }
       },
     };
   })());

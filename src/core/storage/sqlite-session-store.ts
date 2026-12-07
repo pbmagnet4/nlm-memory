@@ -55,6 +55,8 @@ import { MAX_CHUNK_EMBED_ATTEMPTS, type ChunkRef, type StuckChunk } from "@core/
 import { storedBatchWinners } from "./fact-batch.js";
 import type { FactJudge } from "@core/facts/write-judge.js";
 import { tenantClause } from "@core/tenancy/tenant-clause.js";
+import { applySqliteCacheSize } from "./sqlite-cache.js";
+import { timeSyncSlice } from "@core/scheduler/loop-monitor.js";
 import { NXTLOGS_LESSON_RUNTIME } from "@core/sources/nxtlogs-inbox.js";
 import { DEFAULT_TEAM_ID } from "@core/tenancy/default-team.js";
 import { recordEmbedFailure } from "@core/health/embed-failure-state.js";
@@ -263,6 +265,7 @@ export class SqliteSessionStore implements SessionStore {
     this.db = new Database(dbPath, opts.readonly ? { readonly: true } : {});
     this.db.pragma("foreign_keys = ON");
     this.db.pragma("journal_mode = WAL");
+    applySqliteCacheSize(this.db);
 
     sqliteVec.load(this.db);
 
@@ -282,7 +285,7 @@ export class SqliteSessionStore implements SessionStore {
    * interval. Synchronous — keep the WAL small so each call is cheap.
    */
   checkpoint(): void {
-    this.db.pragma("wal_checkpoint(TRUNCATE)");
+    timeSyncSlice("wal-checkpoint", "checkpoint", () => this.db.pragma("wal_checkpoint(TRUNCATE)"));
   }
 
   /** Raw db handle for ingest helpers (Scheduler, scanOnce). Avoid using
@@ -1074,21 +1077,23 @@ export class SqliteSessionStore implements SessionStore {
     }
     params.push(tc.param);
     params.push(k);
-    const rows = this.db
-      .prepare<unknown[], KeywordRow>(`
-        SELECT s.id AS session_id,
-               -rank AS score
-        FROM sessions_fts
-        JOIN sessions s ON s.rowid = sessions_fts.rowid
-        WHERE sessions_fts MATCH ?
-          AND rank MATCH 'bm25(10.0, 4.0, 1.0)'
-          ${statusFilter}
-          ${wsFilter}
-          AND ${tc.sql}
-        ORDER BY rank ASC
-        LIMIT ?
-      `)
-      .all(...params);
+    const rows = timeSyncSlice("fts", "keyword-search", () =>
+      this.db
+        .prepare<unknown[], KeywordRow>(`
+          SELECT s.id AS session_id,
+                 -rank AS score
+          FROM sessions_fts
+          JOIN sessions s ON s.rowid = sessions_fts.rowid
+          WHERE sessions_fts MATCH ?
+            AND rank MATCH 'bm25(10.0, 4.0, 1.0)'
+            ${statusFilter}
+            ${wsFilter}
+            AND ${tc.sql}
+          ORDER BY rank ASC
+          LIMIT ?
+        `)
+        .all(...params),
+    );
     return rows.map((r) => ({ sessionId: r.session_id, score: r.score }));
   }
 
@@ -1105,15 +1110,17 @@ export class SqliteSessionStore implements SessionStore {
   }
 
   private vocabDocFreq(terms: ReadonlyArray<string>): Map<string, number> {
-    const stmt = (this.vocabStmt ??= this.db.prepare<[string], { doc: number }>(
-      "SELECT doc FROM sessions_fts_vocab WHERE term = ?",
-    ));
-    const docFreq = new Map<string, number>();
-    for (const term of terms) {
-      const row = stmt.get(term);
-      if (row !== undefined) docFreq.set(term, row.doc);
-    }
-    return docFreq;
+    return timeSyncSlice("fts", "vocab-docfreq", () => {
+      const stmt = (this.vocabStmt ??= this.db.prepare<[string], { doc: number }>(
+        "SELECT doc FROM sessions_fts_vocab WHERE term = ?",
+      ));
+      const docFreq = new Map<string, number>();
+      for (const term of terms) {
+        const row = stmt.get(term);
+        if (row !== undefined) docFreq.set(term, row.doc);
+      }
+      return docFreq;
+    });
   }
 
   async resolveSuccessors(tenantId: string, ids: ReadonlyArray<string>): Promise<Map<string, string>> {
