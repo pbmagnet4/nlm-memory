@@ -6,7 +6,7 @@ Rolling daily snapshots make that recoverable.
 ## Commands
 
 ```
-nlm backup [--retention <days>]   # write ~/.nlm/backups/canonical-YYYY-MM-DD.sqlite, prune old (default 7d)
+nlm backup [--retention <days>]   # write ~/.nlm/backups/canonical-YYYY-MM-DD.sqlite, enforce retention (default 3d)
 nlm restore --list                # list available backup dates
 nlm restore --from <YYYY-MM-DD>   # stage that snapshot for restore
 nlm restart                       # apply the staged restore
@@ -14,7 +14,45 @@ nlm restart                       # apply the staged restore
 
 `nlm backup` uses `VACUUM INTO` — a live-consistent, defragmented, single-file
 snapshot safe to take while the daemon is ingesting. Snapshots older than the
-retention window are pruned; today's is never pruned.
+retention window are pruned; today's is never pruned. The daemon's scheduled
+job (`NLM_BACKUP_INTERVAL_HOURS`, default 24h) keeps the newest
+`NLM_BACKUP_KEEP` snapshots (default 3, T3201).
+
+## Retention policy (T3201)
+
+`~/.nlm` keeps the live DB plus the last 3 nightly snapshots locally.
+`nlm backup` and the scheduled job enforce the rest of the policy
+themselves:
+
+- **Pre-deploy copies** (`canonical.sqlite.bak-<yyyymmdd>-<label>`, written
+  by the deploy script): groups older than `NLM_PREDEPLOY_KEEP_DAYS`
+  (default 7d) are deleted with their `-shm`/`-wal` sidecars; the newest
+  group always survives, so at least one restorable copy remains. When the
+  last verification failed (`backup-integrity.json` ok:false) nothing is
+  deleted — shrinking the recovery window on top of a failed check is how
+  a bad week becomes data loss. Every deletion is logged.
+- **Weekly off-disk copy**: when `NLM_BACKUP_WEEKLY_DIR` points at an
+  off-disk target (e.g. `/Volumes/Promise RAID/Backups/MSM5/nlm`), the
+  newest snapshot is copied at most once per 7 days — atomically (temp
+  name, then rename after quick_check passes, so a half-written copy is
+  never counted) — and the target keeps the newest `NLM_BACKUP_WEEKLY_KEEP`
+  (default 4) verified copies; older ones are deleted with a log line each.
+  A failed copy or failed verification discards the temp, keeps every
+  existing copy, and prunes nothing; pruning without a fresh verified copy
+  re-verifies the newest target copy first and refuses on failure. A missing
+  target parent means the volume is not mounted: the run fails soft without
+  creating directories on the root volume. No target is configured in this
+  repo — set the env value to the mounted path rather than inventing one;
+  same-disk snapshots protect against bad migrations, not disk loss.
+
+## Environment
+
+- `NLM_BACKUP=off` — disable the scheduled job.
+- `NLM_BACKUP_INTERVAL_HOURS` — snapshot cadence (default 24).
+- `NLM_BACKUP_KEEP` — nightly snapshots kept locally (default 3).
+- `NLM_PREDEPLOY_KEEP_DAYS` — pre-deploy copy age-out (default 7).
+- `NLM_BACKUP_WEEKLY_DIR` — off-disk weekly target dir (unset by default).
+- `NLM_BACKUP_WEEKLY_KEEP` — verified copies kept off-disk (default 4).
 
 `nlm restore` is non-destructive: it validates the snapshot (integrity check +
 required tables), copies it to a pending slot, and the next `nlm restart`

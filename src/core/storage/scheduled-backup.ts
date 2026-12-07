@@ -8,7 +8,7 @@
  * copies page-by-page and yields to the event loop between steps, so unlike
  * a synchronous VACUUM the loop stays responsive throughout — to
  * `<dataDir>/backups/canonical-<UTC yyyymmddHHMM>.sqlite`, keeping the
- * newest `NLM_BACKUP_KEEP` (default 7). `NLM_BACKUP=off` disables the job.
+ * newest `NLM_BACKUP_KEEP` (default 3, T3201). `NLM_BACKUP=off` disables the job.
  *
  * Guards, in order, before copying:
  *  - fresh-backup skip: a *verified* backup newer than the interval makes
@@ -36,13 +36,16 @@ import { chmodSync, mkdirSync, readdirSync, renameSync, rmSync, statSync, writeF
 import { basename, dirname, join } from "node:path";
 import { backupDir } from "./backup-rotation.js";
 import { runQuickCheckOnFile, type BackupCheckResult } from "./backup-check.js";
+import { offdiskDir, removeWithSidecars, runPredeployRetention, runWeeklyOffdiskCopy, weeklyKeep } from "./predeploy-retention.js";
 
-/** Matches this job's outputs only — the older date-stamped
- *  canonical-YYYY-MM-DD.sqlite snapshots from `nlm backup` have their own
- *  day-granular rotation (backup-rotation.ts) and are never pruned here. */
+/** This job's own outputs. The older date-stamped canonical-YYYY-MM-DD.sqlite
+ *  snapshots from `nlm backup` share the retention window (see
+ *  nightlySnapshotsToPrune): both generations count as nightly backups. */
 const SCHEDULED_RE = /^canonical-(\d{12})\.sqlite$/;
+const LEGACY_RE = /^canonical-(\d{4}-\d{2}-\d{2})\.sqlite$/;
+const PARTIAL_RE = /\.partial(-shm|-wal)?$/;
 
-export const BACKUP_KEEP_DEFAULT = 7;
+export const BACKUP_KEEP_DEFAULT = 3;
 export const BACKUP_INTERVAL_HOURS_DEFAULT = 24;
 export const INTEGRITY_STATE_FILENAME = "backup-integrity.json";
 
@@ -74,14 +77,32 @@ function stampToMs(stamp: string): number {
   );
 }
 
-/** Given the scheduled filenames present and the keep count, the ones to
- *  delete (everything but the newest `keep`). Pure. */
-export function scheduledBackupsToPrune(filenames: ReadonlyArray<string>, keep: number): string[] {
-  const stamps = filenames
-    .map((f) => SCHEDULED_RE.exec(f)?.[1])
-    .filter((s): s is string => s !== undefined)
-    .sort();
-  return stamps.slice(0, Math.max(0, stamps.length - keep)).map((s) => `canonical-${s}.sqlite`);
+function legacyToMs(date: string): number {
+  return Date.parse(`${date}T00:00:00Z`);
+}
+
+/**
+ * T3201: the unified nightly prune set across both filename generations —
+ * scheduled `canonical-<yyyymmddHHMM>.sqlite` and legacy day-stamped
+ * `canonical-YYYY-MM-DD.sqlite` from `nlm backup`. The newest `keep`
+ * snapshots survive regardless of generation; everything else in either
+ * generation is listed. Non-snapshot names (sidecars, partials, notes)
+ * are never listed here — sidecars are removed with their base, stale
+ * partials by the pass itself (see runScheduledBackup). Pure.
+ */
+export function nightlySnapshotsToPrune(filenames: ReadonlyArray<string>, keep: number): string[] {
+  const dated: { name: string; ms: number }[] = [];
+  for (const f of filenames) {
+    const s = SCHEDULED_RE.exec(f)?.[1];
+    if (s !== undefined) {
+      dated.push({ name: f, ms: stampToMs(s) });
+      continue;
+    }
+    const d = LEGACY_RE.exec(f)?.[1];
+    if (d !== undefined) dated.push({ name: f, ms: legacyToMs(d) });
+  }
+  dated.sort((a, b) => a.ms - b.ms || (a.name < b.name ? -1 : 1));
+  return dated.slice(0, Math.max(0, dated.length - keep)).map((d) => d.name);
 }
 
 export interface IntegrityState {
@@ -166,13 +187,20 @@ export async function runScheduledBackup(deps: BackupRunDeps): Promise<BackupRun
   mkdirSync(dir, { recursive: true });
 
   const intervalMs = backupIntervalMs(env);
-  const present = (): string[] => readdirSync(dir).filter((f) => SCHEDULED_RE.test(f));
+  // Sweep stale partials from killed passes first: the promotion below
+  // removes only the current pass's `.partial`, so sidecars and partials
+  // from an interrupted pass would otherwise pile up. A `.partial*` file
+  // is never a valid snapshot.
+  for (const f of readdirSync(dir)) {
+    if (PARTIAL_RE.test(f)) rmSync(join(dir, f), { force: true });
+  }
+  const present = (): string[] => readdirSync(dir);
 
   // Freshness gate: newest scheduled snapshot still inside the interval.
   // Only quick_check-verified files ever carry the final name (a failed or
   // interrupted pass leaves at most a .partial, which SCHEDULED_RE does not
   // match), so "fresh" here always means "fresh *and* verified".
-  const newest = present().sort();
+  const newest = present().filter((f) => SCHEDULED_RE.test(f)).sort();
   if (newest.length > 0) {
     const newestName = newest[newest.length - 1]!;
     const stamp = SCHEDULED_RE.exec(newestName)![1]!;
@@ -200,7 +228,7 @@ export async function runScheduledBackup(deps: BackupRunDeps): Promise<BackupRun
   const name = `canonical-${backupStampUTC(nowFn())}.sqlite`;
   const dest = join(dir, name);
   const partial = `${dest}.partial`;
-  rmSync(partial, { force: true }); // stale partial from a killed pass; any existing verified final stays until the replacement is verified
+  removeWithSidecars(partial); // stale partial from a killed pass; any existing verified final stays until the replacement is verified
   // better-sqlite3's Online Backup API: copies in pages and yields the
   // event loop between steps by default — the whole point of using it here.
   // The copy lands on the .partial name; renameSync replaces a same-minute
@@ -212,7 +240,7 @@ export async function runScheduledBackup(deps: BackupRunDeps): Promise<BackupRun
     // Mid-copy failure (ENOSPC is the case this whole feature targets):
     // the half-written file must not outlive the pass, or it reads as a
     // fresh snapshot to the next one.
-    rmSync(partial, { force: true });
+    removeWithSidecars(partial);
     const reason = e instanceof Error ? e.message : String(e);
     log(`[backup] ERROR ${name}: copy failed: ${reason} (existing snapshots kept)`);
     return { status: "failed", reason };
@@ -237,19 +265,45 @@ export async function runScheduledBackup(deps: BackupRunDeps): Promise<BackupRun
     ...(check.error !== undefined ? { error: check.error } : {}),
   });
   if (!check.ok) {
-    rmSync(partial, { force: true });
+    removeWithSidecars(partial);
     log(`[backup] ERROR quick_check FAILED on ${name}: ${check.error ?? "unknown"}`);
     log(`[backup] ${name} ${mib(bytes)} in ${ms}ms check=FAILED pruned=0 (snapshot discarded, everything kept)`);
     return { status: "failed", bytes, ms, integrityOk: false, reason: check.error ?? "quick_check failed" };
   }
   renameSync(partial, dest);
+  // The check may have left sidecars next to the temp name; the promoted
+  // final must stand alone.
+  removeWithSidecars(partial);
   // Rotation runs only once the replacement is verified and promoted: a
   // failed pass (above) keeps every existing snapshot rather than trading
   // known-good copies for nothing.
-  const pruned = scheduledBackupsToPrune(present(), backupKeep(env));
+  // T3201: one retention window for both nightly generations — the day the
+  // operator runs `nlm backup` by hand must not escape the keep count.
+  const pruned = nightlySnapshotsToPrune(present(), backupKeep(env));
   for (const victim of pruned) {
     if (victim === name) continue;
-    rmSync(join(dir, victim), { force: true });
+    // Sidecars (`-shm`/`-wal` left next to a snapshot) die with their base.
+    for (const f of [victim, `${victim}-shm`, `${victim}-wal`]) {
+      rmSync(join(dir, f), { force: true });
+    }
+  }
+  // T3201: the backup job enforces the rest of the policy itself —
+  // pre-deploy bak-* cleanup (newest always kept, refused when the last
+  // verification failed) plus the weekly off-disk copy when a target is
+  // configured. Best-effort: a retention failure must not fail a verified
+  // backup.
+  try {
+    runPredeployRetention(dataDir, { logger: log });
+  } catch (e) {
+    log(`[backup] WARN pre-deploy retention skipped: ${e instanceof Error ? e.message : String(e)}`);
+  }
+  const weeklyDir = offdiskDir(env);
+  if (weeklyDir !== null) {
+    try {
+      await runWeeklyOffdiskCopy({ backupsDir: dir, targetDir: weeklyDir, keep: weeklyKeep(env), logger: log });
+    } catch (e) {
+      log(`[backup] WARN weekly off-disk copy skipped: ${e instanceof Error ? e.message : String(e)}`);
+    }
   }
   log(`[backup] ${name} ${mib(bytes)} in ${ms}ms check=ok pruned=${pruned.length}`);
   return { status: "ok", file: dest, bytes, ms, pruned, integrityOk: check.ok };

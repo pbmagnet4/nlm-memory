@@ -62,6 +62,7 @@ import { listBackupDates, resolveBackup, runRollingBackup } from "../core/storag
 import { backupDir } from "../core/storage/backup-rotation.js";
 import { backupIntervalMs, nextScheduledBackupDelayMs, runScheduledBackup, scheduledBackupEnabled } from "../core/storage/scheduled-backup.js";
 import { pickNewestBackup, runRestoreDrill } from "../core/storage/restore-drill.js";
+import { offdiskDir, runPredeployRetention, runWeeklyOffdiskCopy, weeklyKeep } from "../core/storage/predeploy-retention.js";
 import { createDiskGuard } from "../core/health/disk-guard.js";
 import { fileBackedDbPath } from "../core/storage/one-shot-worker.js";
 import { createWalPredrainer, WAL_PREDRAIN_CHECK_INTERVAL_MS } from "../core/storage/wal-predrain.js";
@@ -3690,8 +3691,8 @@ program
 
 const backupCommand = program
   .command("backup")
-  .description("Write a dated snapshot to ~/.nlm/backups/ and prune ones past the retention window")
-  .option("--retention <days>", "keep snapshots from the last N days", "7")
+  .description("Write a dated snapshot to ~/.nlm/backups/ and enforce retention (nightly + pre-deploy copies)")
+  .option("--retention <days>", "keep snapshots from the last N days", "3")
   .action(async (opts) => {
     const retention = Number.parseInt(opts.retention, 10);
     if (!Number.isFinite(retention) || retention < 1) {
@@ -3708,6 +3709,27 @@ const backupCommand = program
       const result = runRollingBackup((storage as SqliteStorage).rawDb(), dbPath(), today, retention);
       console.log(`Wrote ${result.written} (${(result.bytes / 1_048_576).toFixed(1)} MiB)`);
       if (result.pruned.length > 0) console.log(`Pruned ${result.pruned.length} snapshot(s) older than ${retention}d`);
+      // T3201: the backup job enforces the pre-deploy policy itself —
+      // bak-* copies older than 7d go, the newest always stays, and a
+      // failed verification refuses everything. Then the weekly off-disk
+      // copy when NLM_BACKUP_WEEKLY_DIR is configured.
+      const pre = runPredeployRetention(dirname(dbPath()));
+      if (pre.pruned.length > 0) console.log(`Pruned ${pre.pruned.length} pre-deploy ${pre.pruned.length === 1 ? "copy" : "copies"} older than 7d (newest kept)`);
+      if (pre.refused) console.log(pre.refused);
+      const weeklyDir = offdiskDir(process.env);
+      if (weeklyDir !== null) {
+        const weekly = await runWeeklyOffdiskCopy({
+          backupsDir: backupDir(dbPath()),
+          targetDir: weeklyDir,
+          keep: weeklyKeep(process.env),
+        });
+        if (weekly.copied) console.log(`Weekly off-disk copy: ${weekly.copied} → ${weeklyDir}`);
+        else console.log(`Weekly off-disk copy skipped: ${weekly.skipped}`);
+        if (weekly.pruned.length > 0) {
+          console.log(`Pruned ${weekly.pruned.length} off-disk ${weekly.pruned.length === 1 ? "copy" : "copies"} (keeping newest ${weeklyKeep(process.env)})`);
+        }
+        if (weekly.refused) console.log(weekly.refused);
+      }
     } finally {
       await storage.close();
     }
