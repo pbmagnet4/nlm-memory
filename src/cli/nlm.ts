@@ -156,8 +156,7 @@ import { backfillFacts } from "../core/facts/backfill-facts.js";
 import { adapterStateReader, createIngestLagMonitor, ingestLagThresholdHours } from "../core/health/ingest-lag.js";
 import { createSloMetricsStore, SLO_TARGETS } from "../core/health/slo-metrics.js";
 import { DEFAULT_IDLE_MINUTES, ScanScheduler, type IngestGate } from "../core/scheduler/scheduler.js";
-import { makeClefIngestGate, parseIngestGateMode } from "../core/classifier/ingest-gate.js";
-import { GATE_MODEL } from "../core/classifier/gate-model-params.js";
+import { parseIngestGateMode } from "../core/classifier/ingest-gate.js";
 import { MemoSweepScheduler } from "../core/hook/memo-sweep.js";
 import { installTimestampedConsole } from "../core/logging/timestamped-console.js";
 import { isAgentLoaded, isBenignBootoutError } from "./launchctl-helpers.js";
@@ -190,23 +189,20 @@ const PG_MIGRATIONS_DIR = join(
 const UI_DIST = resolve(__dirname, "../../dist/ui");
 const DEFAULT_DB_PATH = resolve(homedir(), ".nlm/canonical.sqlite");
 
-/** NLM_INGEST_GATE=shadow|live consults Clef before the classifier; off (default) or missing credentials disable it. */
+/**
+ * T3333: the Clef-backed ingest gate is retired fleet-wide. This always
+ * returns null; a non-off mode or a legacy NLM_CLEF_* key warns once instead
+ * of failing, so old configs keep booting with the gate simply absent.
+ */
+let warnedRetiredGate = false;
 function buildIngestGate(): IngestGate | null {
   const mode = parseIngestGateMode();
-  if (mode === "off") return null;
-  const baseUrl = process.env["NLM_CLASSIFIER_BASE_URL"];
-  const apiKey = process.env["NLM_CLASSIFIER_API_KEY"];
-  if (!baseUrl || !apiKey) {
-    console.error(`  ingest gate: NLM_INGEST_GATE=${mode} ignored: NLM_CLASSIFIER_BASE_URL or NLM_CLASSIFIER_API_KEY unset`);
-    return null;
+  const legacyClef = process.env["NLM_CLEF_BASE_URL"] ?? process.env["NLM_CLEF_MODEL"];
+  if ((mode !== "off" || legacyClef) && !warnedRetiredGate) {
+    warnedRetiredGate = true;
+    console.error("  ingest gate: retired (Clef fleet-wide); NLM_INGEST_GATE/NLM_CLEF_* ignored");
   }
-  console.error(`  ingest gate: ${mode}, skip below P(stored) ${GATE_MODEL.threshold}`);
-  return {
-    mode,
-    threshold: GATE_MODEL.threshold,
-    judge: makeClefIngestGate({ baseUrl, apiKey }),
-    shadowLogPath: join(homedir(), ".nlm", "clef-shadow.jsonl"),
-  };
+  return null;
 }
 const DEFAULT_PORT = Number.parseInt(DEFAULT_NLM_PORT, 10);
 
@@ -1277,7 +1273,7 @@ program
             // /api/health/slo reads, persisted on record so the number survives a
             // restart before the next refresh tick. The scheduler owns the flag,
             // the once-a-night marker, the disk guard and the fact that this
-            // never blocks a tick; everything Clef-specific lives here.
+            // never blocks a tick; everything judge-specific lives here.
             relevanceNightly: {
               enabled: () => relevanceJudgeEnabled(),
               run: () =>

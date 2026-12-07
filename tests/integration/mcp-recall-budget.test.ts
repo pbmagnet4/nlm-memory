@@ -121,9 +121,9 @@ describe("compact MCP session recall", () => {
 
   it("preserves explicit semantic-lane degradation and outside-window counts", async () => {
     deps = { recall: { search: async () => ({ mode: "semantic", entity: null, kind: null,
-      total: 20, results: [hit("only")], modeUnavailable: "ollama_unreachable" }) } } as unknown as McpDeps;
+      total: 20, results: [hit("only")], modeUnavailable: "semantic_unavailable" }) } } as unknown as McpDeps;
     const result = await recallSessionsHandler(deps, "team_local", { query: "SQLite", mode: "semantic", rewrite: false });
-    expect(JSON.parse(result.content[0]!.text)).toMatchObject({ modeUnavailable: "ollama_unreachable",
+    expect(JSON.parse(result.content[0]!.text)).toMatchObject({ modeUnavailable: "semantic_unavailable",
       availableResults: 1, outsideWindow: 19, has_more: false, nextCursor: null });
   });
 

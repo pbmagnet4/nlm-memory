@@ -3,20 +3,9 @@ import { mkdtempSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { appendShadowLine, gatedClassification, makeClefIngestGate, parseIngestGateMode } from "@core/classifier/ingest-gate.js";
-import { GATE_FEATURES } from "@core/classifier/gate-model.js";
 
-const scoreAnswer = (score: number) => ({ type: "score", score, confidence: 0.9, probabilities: { "0": 0.1, "1": 0.2, "2": 0.3, "3": 0.4 }, legend: {} });
-const noul = { type: "noul", noul: 0.5 };
-const reply = (importance: number, kind = "trivial"): typeof fetch =>
-  (async () => new Response(JSON.stringify({ answers: {
-    importance: scoreAnswer(importance), extractable: scoreAnswer(1),
-    kind: { type: "choice", choice: kind, confidence: 0.9, probabilities: { [kind]: 0.9 } },
-    decision: noul, abandoned: noul, failure: noul, unfinished: noul, facts: noul, outcome: noul, delegated: noul,
-  } }), { status: 200 })) as typeof fetch;
-
-// P(stored) = sigmoid(10 * importance / 3 - 5): importance 0.8 gives 0.09, importance 2.4 gives 0.95.
-const n = GATE_FEATURES.length;
-const model = { mean: Array(n).fill(0), std: Array(n).fill(1), weights: [10, ...Array(n - 1).fill(0)], bias: -5, threshold: 0.5 };
+// T3333: Clef is retired, so the Clef-backed gate is retired with it. The
+// factory stays (same signature) but never places a call: fail-open always.
 
 describe("ingest gate", () => {
   it("parses the mode and defaults to off", () => {
@@ -26,26 +15,15 @@ describe("ingest gate", () => {
     expect(parseIngestGateMode({ NLM_INGEST_GATE: "yes" })).toBe("off");
   });
 
-  it("skips when the fitted probability is below the model threshold", async () => {
-    const low = await makeClefIngestGate({ baseUrl: "http://gw", apiKey: "k", model, fetchImpl: reply(0.8) })("hi");
-    const high = await makeClefIngestGate({ baseUrl: "http://gw", apiKey: "k", model, fetchImpl: reply(2.4, "coding") })("work");
-    expect(low).toMatchObject({ kind: "trivial", skip: true });
-    expect(low.score).toBeCloseTo(1 / (1 + Math.exp(-(10 * 0.8 / 3 - 5))));
-    expect(high).toMatchObject({ kind: "coding", skip: false });
-    expect(high.score).toBeCloseTo(1 / (1 + Math.exp(-3)));
-  });
-
-  it("fails open on HTTP errors, bad replies and timeouts", async () => {
-    const http = (async () => new Response("x", { status: 502 })) as typeof fetch;
-    const bad = (async () => new Response(JSON.stringify({ answers: {} }), { status: 200 })) as typeof fetch;
-    const hang = ((_u: string, init: RequestInit) => new Promise((_r, rej) =>
-      init.signal?.addEventListener("abort", () => rej(new Error("aborted"))))) as typeof fetch;
-    for (const fetchImpl of [http, bad, hang]) {
-      const v = await makeClefIngestGate({ baseUrl: "http://gw", apiKey: "k", model, timeoutMs: 50, fetchImpl })("x");
-      expect(v.skip).toBe(false);
-      expect(v.score).toBeNull();
-      expect(v.error).toBeTruthy();
-    }
+  it("is retired: never calls, always fails open with a retired error", async () => {
+    let called = 0;
+    const fetchImpl = (async () => {
+      called += 1;
+      return new Response("{}", { status: 200 });
+    }) as typeof fetch;
+    const v = await makeClefIngestGate({ baseUrl: "http://gw", apiKey: "k", fetchImpl })("hi");
+    expect(called).toBe(0);
+    expect(v).toMatchObject({ score: null, kind: null, skip: false, error: "clef retired" });
   });
 
   it("builds an empty classification that keeps the label", () => {

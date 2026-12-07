@@ -182,13 +182,13 @@ describe("RecallService.search", () => {
     expect(result.results.map((r) => r.id)).not.toContain("c");
   });
 
-  it("semantic mode returns ollama_unreachable when the embedder fails", async () => {
+  it("semantic mode returns semantic_unavailable when the embedder fails", async () => {
     const svc = new RecallService({
       store: new InMemoryStore(corpus),
       llm: new StubEmbedder(true),
     });
     const result = await svc.search("team_local", { query: "anything", mode: "semantic" });
-    expect(result.modeUnavailable).toBe("ollama_unreachable");
+    expect(result.modeUnavailable).toBe("semantic_unavailable");
     expect(result.results).toEqual([]);
   });
 
@@ -196,7 +196,7 @@ describe("RecallService.search", () => {
     const store = new InMemoryStore(corpus, [], [{ sessionId: "b", score: 7 }]);
     const svc = new RecallService({ store, llm: new StubEmbedder(true) });
     const result = await svc.search("team_local", { query: "pgvector", mode: "hybrid" });
-    expect(result.modeUnavailable).toBe("ollama_unreachable");
+    expect(result.modeUnavailable).toBe("semantic_unavailable");
     expect(result.results).toHaveLength(1);
     expect(result.results[0]?.id).toBe("b");
   });
@@ -421,7 +421,7 @@ describe("RecallService.search", () => {
         llm: new StubEmbedder(),
       });
       const result = await svc.search("team_local", { query: "anything", mode: "semantic" });
-      expect(result.modeUnavailable).toBe("ollama_unreachable");
+      expect(result.modeUnavailable).toBe("semantic_unavailable");
       expect(result.results).toEqual([]);
     });
 
@@ -430,7 +430,7 @@ describe("RecallService.search", () => {
       const store = new InMemoryStore(corpus, [], [{ sessionId: "b", score: 7 }]);
       const svc = new RecallService({ store, llm: new StubEmbedder() });
       const result = await svc.search("team_local", { query: "pgvector", mode: "hybrid" });
-      expect(result.modeUnavailable).toBe("ollama_unreachable");
+      expect(result.modeUnavailable).toBe("semantic_unavailable");
       expect(result.results).toHaveLength(1);
       expect(result.results[0]?.id).toBe("b");
     });
@@ -470,7 +470,7 @@ describe("RecallService.search", () => {
       await vi.advanceTimersByTimeAsync(2001);
       const result = await searchPromise;
 
-      expect(result.modeUnavailable).toBe("ollama_unreachable");
+      expect(result.modeUnavailable).toBe("semantic_unavailable");
       expect(result.results).toHaveLength(1);
       expect(result.results[0]?.id).toBe("b");
     });
@@ -508,7 +508,7 @@ describe("RecallService.search", () => {
       const svc = new RecallService({ store, llm: stub });
       const result = await svc.search("team_local", { query: "pgvector", mode: "hybrid" });
 
-      expect(result.modeUnavailable).toBe("ollama_unreachable");
+      expect(result.modeUnavailable).toBe("semantic_unavailable");
       expect(stub.calls).toBe(0);
       expect(inflightSnapshot().shedTotal).toBe(1);
 
@@ -522,7 +522,7 @@ describe("RecallService.search", () => {
       const stub = new StubEmbedder();
       const store1 = new InMemoryStore(corpus, [], [{ sessionId: "b", score: 7 }]);
       const shed = await new RecallService({ store: store1, llm: stub }).search("team_local", { query: "x", mode: "semantic" });
-      expect(shed.modeUnavailable).toBe("ollama_unreachable");
+      expect(shed.modeUnavailable).toBe("semantic_unavailable");
       expect(stub.calls).toBe(0);
 
       release();

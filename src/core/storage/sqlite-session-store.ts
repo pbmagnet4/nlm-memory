@@ -708,11 +708,7 @@ export class SqliteSessionStore implements SessionStore {
    * MAX_CHUNK_EMBED_ATTEMPTS stays here for `nlm doctor` to report.
    */
   markChunkEmbedPending(sessionId: string, chunkIdx: number, error: string, now: Date = new Date()): void {
-    const prior = this.db
-      .prepare<[string, number], { attempts: number }>(
-        "SELECT attempts FROM chunk_embed_pending WHERE session_id = ? AND chunk_idx = ?",
-      )
-      .get(sessionId, chunkIdx)?.attempts ?? 0;
+    const prior = this.chunkPendingAttempts(sessionId, chunkIdx);
     const attempts = prior + 1;
     const delayMs = Math.min(60_000 * 2 ** (attempts - 1), 6 * 3_600_000);
     this.db
@@ -727,6 +723,30 @@ export class SqliteSessionStore implements SessionStore {
       // conflict clause (a retry never rejuvenates the row). Pre-migration
       // rows keep NULL and read as unknown (T1769).
       .run(sessionId, chunkIdx, attempts, error.slice(0, 300), new Date(now.getTime() + delayMs).toISOString(), now.toISOString(), sessionId);
+  }
+
+  private chunkPendingAttempts(sessionId: string, chunkIdx: number): number {
+    return this.db
+      .prepare<[string, number], { attempts: number }>(
+        "SELECT attempts FROM chunk_embed_pending WHERE session_id = ? AND chunk_idx = ?",
+      )
+      .get(sessionId, chunkIdx)?.attempts ?? 0;
+  }
+
+  /**
+   * T3333: outage defer — push `next_attempt_at` out WITHOUT spending an
+   * attempt. Same backoff ladder as a failure at the current attempt count,
+   * so a long storm still backs off while the budget stands still.
+   */
+  deferChunkEmbedPending(sessionId: string, chunkIdx: number, error: string, now: Date = new Date()): void {
+    const attempts = this.chunkPendingAttempts(sessionId, chunkIdx);
+    const delayMs = Math.min(60_000 * 2 ** attempts, 6 * 3_600_000);
+    this.db
+      .prepare(
+        `UPDATE chunk_embed_pending SET last_error = ?, next_attempt_at = ?
+         WHERE session_id = ? AND chunk_idx = ?`,
+      )
+      .run(error.slice(0, 300), new Date(now.getTime() + delayMs).toISOString(), sessionId, chunkIdx);
   }
 
   /** Pending chunks whose backoff elapsed, under the attempt cap, still unmapped. Oldest first. */

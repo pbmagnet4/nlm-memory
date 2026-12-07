@@ -1,14 +1,12 @@
 import { appendFileSync } from "node:fs";
-import { askClef } from "../../llm/clef-client.js";
 import type { ClassifyResult } from "@ports/llm-client.js";
-import { capState, gateQuestions } from "./triage-panel.js";
-import { gateFeatures, gateProbability, type GateModel } from "./gate-model.js";
+import type { GateModel } from "./gate-model.js";
 import { GATE_MODEL } from "./gate-model-params.js";
 
 export type IngestGateMode = "off" | "shadow" | "live";
 
 export interface GateVerdict {
-  /** Fitted probability that the classifier would store anything (T644); null on a Clef failure. */
+  /** Fitted probability that the classifier would store anything (T644); null when the gate did not run. */
   readonly score: number | null;
   readonly kind: string | null;
   readonly skip: boolean;
@@ -21,24 +19,24 @@ export function parseIngestGateMode(env: NodeJS.ProcessEnv = process.env): Inges
   return v === "shadow" || v === "live" ? v : "off";
 }
 
-export function makeClefIngestGate(o: {
+/**
+ * T3333: Clef is retired, so the Clef-backed ingest gate is retired with it.
+ * The factory stays (same signature) so old callers/tests compile, but the
+ * judge never places a call: every verdict is fail-open (`skip: false`) with
+ * a `retired` error, and the threshold still rides the fitted model params.
+ * The daemon no longer constructs this gate at all (see `buildIngestGate`).
+ */
+export function makeClefIngestGate(_o: {
   baseUrl: string; apiKey: string; model?: GateModel; timeoutMs?: number; fetchImpl?: typeof fetch;
 }): (text: string) => Promise<GateVerdict> {
-  const model = o.model ?? GATE_MODEL;
-  return async (text) => {
-    const t0 = Date.now();
-    try {
-      const { answers } = await askClef({ session: capState(text) }, gateQuestions(), {
-        baseUrl: o.baseUrl, apiKey: o.apiKey, timeoutMs: o.timeoutMs ?? 30_000,
-        ...(o.fetchImpl ? { fetchImpl: o.fetchImpl } : {}),
-      });
-      const p = gateProbability(model, gateFeatures(answers, text.length));
-      const kind = answers["kind"];
-      return { score: p, kind: kind?.type === "choice" ? kind.choice : null, skip: p < model.threshold, ms: Date.now() - t0 };
-    } catch (e) {
-      return { score: null, kind: null, skip: false, ms: Date.now() - t0, error: (e instanceof Error ? e.message : String(e)).slice(0, 120) };
-    }
-  };
+  void GATE_MODEL;
+  return async () => ({
+    score: null,
+    kind: null,
+    skip: false,
+    ms: 0,
+    error: "clef retired",
+  });
 }
 
 export function gatedClassification(label: string): ClassifyResult {

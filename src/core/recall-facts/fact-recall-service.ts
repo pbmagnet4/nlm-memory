@@ -169,16 +169,16 @@ export class FactRecallService {
     }
 
     let semHits: ReadonlyArray<SemanticHit> = [];
-    let semError: "ollama_unreachable" | null = null;
+    let semError: "semantic_unavailable" | null = null;
     if ((mode === "semantic" || mode === "hybrid") && queryText) {
       if (laneHealth("prose") === "stale") {
-        semError = "ollama_unreachable";
+        semError = "semantic_unavailable";
       } else {
         try {
           semHits = await this.runSemantic(tenantId, queryText, byId, accept, limit * SEMANTIC_OVERFETCH, eligibility, options);
         } catch (err) {
           if (err instanceof LLMUnreachableError) {
-            semError = "ollama_unreachable";
+            semError = "semantic_unavailable";
           } else {
             throw err;
           }
@@ -430,7 +430,7 @@ function scoreFact(
  * but a semantic-only hit is never pushed below the band. Keyword-only
  * hits — facts semantic never surfaced — backfill the lower band [0, 0.5).
  * Raw-score co-occurrence is NOT rewarded (that was the dilution source);
- * only ranks fuse. When semantic is unavailable (Ollama down) semHits is
+ * only ranks fuse. When semantic is unavailable (semantic leg down) semHits is
  * empty and this degrades to pure keyword, preserving the
  * graceful-degradation contract.
  */

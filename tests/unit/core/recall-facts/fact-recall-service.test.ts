@@ -266,7 +266,7 @@ describe("FactRecallService.search (semantic)", () => {
       llm: new StubEmbedder(true),
     });
     const result = await svc.search("team_local", { query: "anything", mode: "semantic" });
-    expect(result.modeUnavailable).toBe("ollama_unreachable");
+    expect(result.modeUnavailable).toBe("semantic_unavailable");
     expect(result.total).toBe(0);
   });
 
@@ -318,7 +318,7 @@ describe("FactRecallService.search stale prose lane", () => {
       llm: embedder,
     });
     const result = await svc.search("team_local", { query: "Hono", mode: "semantic" });
-    expect(result.modeUnavailable).toBe("ollama_unreachable");
+    expect(result.modeUnavailable).toBe("semantic_unavailable");
     expect(result.total).toBe(0);
     expect(embedder.calls).toBe(0);
   });
@@ -331,7 +331,7 @@ describe("FactRecallService.search stale prose lane", () => {
       llm: embedder,
     });
     const result = await svc.search("team_local", { query: "Hono", mode: "hybrid" });
-    expect(result.modeUnavailable).toBe("ollama_unreachable");
+    expect(result.modeUnavailable).toBe("semantic_unavailable");
     expect(embedder.calls).toBe(0);
     expect(result.results.map((r) => r.id)).toContain("f_hono");
   });
@@ -397,7 +397,7 @@ describe("FactRecallService.search (hybrid)", () => {
       llm: new StubEmbedder(true),
     });
     const result = await svc.search("team_local", { query: "Hono", mode: "hybrid" });
-    expect(result.modeUnavailable).toBe("ollama_unreachable");
+    expect(result.modeUnavailable).toBe("semantic_unavailable");
     // Keyword leg still returns the match — recall is not empty.
     expect(result.results.map((r) => r.id)).toContain("f_hono");
   });

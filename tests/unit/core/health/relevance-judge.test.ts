@@ -1,5 +1,5 @@
 /**
- * T1782 Part 2: the nightly Clef relevance judge.
+ * T1782 Part 2: the nightly relevance judge (T3333: classifier lane).
  *
  * What is load-bearing here and therefore tested: the sampling rule (which hook
  * records are judgeable at all, the 24 h window, the capped even stride), the
@@ -34,6 +34,10 @@ import {
   type ScoredPair,
 } from "../../../../src/core/health/relevance-judge.js";
 import type { ClefAnswer, ClefQuestion } from "../../../../src/llm/clef-client.js";
+import {
+  askViaClassifyLane,
+  classifierJudgeSettingsFromEnv,
+} from "../../../../src/core/health/relevance-judge.js";
 import type { SloRelevanceSample } from "../../../../src/core/health/slo-metrics.js";
 
 const NOW = Date.UTC(2026, 1, 5, 12, 0, 0, 0);
@@ -310,9 +314,8 @@ describe("runRelevanceNightly", () => {
 
   const ENV = {
     NLM_RELEVANCE_JUDGE: "on",
-    NLM_CLEF_BASE_URL: "http://127.0.0.1:8080",
-    NLM_CLEF_PATH: "/v1/systemone",
-    NLM_CLEF_MODEL: "clef-flash-oQ8e",
+    NLM_CLASSIFIER_BASE_URL: "http://127.0.0.1:4000",
+    NLM_CLASSIFIER_MODEL: "litellm-classifier",
   };
 
   beforeEach(() => {
@@ -356,22 +359,21 @@ describe("runRelevanceNightly", () => {
       // First prompt relevant, second not.
       return { answers: answersFor(seen.length === 1 ? [RELEVANCE_THRESHOLD_DEFAULT] : [0.4]) };
     });
-    expect(res).toEqual({ ran: true, value: 0.5, pairs: 2, model: "clef-flash-oQ8e", pairsPath: join(tmp, "relevance", "2026-02-05.jsonl") });
-    // One call per prompt, the prompt alone in state, the direct oMLX endpoint.
+    expect(res).toEqual({ ran: true, value: 0.5, pairs: 2, model: "litellm-classifier", pairsPath: join(tmp, "relevance", "2026-02-05.jsonl") });
+    // One call per prompt, the prompt alone in state, on the classifier lane.
     expect(seen).toHaveLength(2);
     expect(seen[0]!.state).toEqual({ prompt: "what did we decide about the slo endpoint" });
     expect(seen[0]!.keys).toEqual(["m0"]);
     expect(seen[0]!.opts).toMatchObject({
-      baseUrl: "http://127.0.0.1:8080",
-      path: "/v1/systemone",
-      model: "clef-flash-oQ8e",
+      baseUrl: "http://127.0.0.1:4000",
+      model: "litellm-classifier",
     });
     expect(recorded).toEqual([{
       at: NOW,
       value: 0.5,
       pairs: 2,
       threshold: RELEVANCE_THRESHOLD_DEFAULT,
-      model: "clef-flash-oQ8e",
+      model: "litellm-classifier",
       phrasing: "same",
     }]);
     expect(warns).toEqual([]);
@@ -389,7 +391,7 @@ describe("runRelevanceNightly", () => {
       score: RELEVANCE_THRESHOLD_DEFAULT,
       kept: true,
       threshold: RELEVANCE_THRESHOLD_DEFAULT,
-      model: "clef-flash-oQ8e",
+      model: "litellm-classifier",
     });
     expect(lines[1]).toMatchObject({ ts: new Date(NOW - 2 * HOUR).toISOString(), score: 0.4, kept: false });
   });
@@ -408,18 +410,18 @@ describe("runRelevanceNightly", () => {
       memos,
     );
     expect(keySets).toEqual([["m0", "m1", "m2", "m3", "m4", "m5", "m6", "m7"], ["m0", "m1"]]);
-    expect(res).toMatchObject({ ran: true, value: 1, pairs: 10, model: "clef-flash-oQ8e" });
+    expect(res).toMatchObject({ ran: true, value: 1, pairs: 10, model: "litellm-classifier" });
   });
 
-  it("a Clef error is one WARN and no sample: the previous night stands", async () => {
+  it("a judge error is one WARN and no sample: the previous night stands", async () => {
     writeFileSync(log, [recallLine(NOW - HOUR, ["s1"]), recallLine(NOW - 2 * HOUR, ["s1"])].join("\n") + "\n", "utf8");
     const res = await run(ENV, async () => {
-      throw new Error("clef HTTP 413");
+      throw new Error("judge HTTP 413");
     });
     expect(res.ran).toBe(false);
-    expect(res.ran === false && res.reason).toBe("clef-error");
+    expect(res.ran === false && res.reason).toBe("judge-error");
     expect(warns).toHaveLength(1);
-    expect(warns[0]).toContain("clef HTTP 413");
+    expect(warns[0]).toContain("judge HTTP 413");
     expect(warns[0]).toContain("skipping the night");
     expect(recorded).toEqual([]);
   });
@@ -427,7 +429,7 @@ describe("runRelevanceNightly", () => {
   it("a reply missing a score is the same failure, not a dropped pair", async () => {
     writeFileSync(log, recallLine(NOW - HOUR, ["s1"]) + "\n", "utf8");
     const res = await run(ENV, async () => ({ answers: { other: score(2) } }));
-    expect(res.ran === false && res.reason).toBe("clef-error");
+    expect(res.ran === false && res.reason).toBe("judge-error");
     expect(warns).toHaveLength(1);
     expect(warns[0]).toContain("no score for m0");
     expect(recorded).toEqual([]);
@@ -436,9 +438,9 @@ describe("runRelevanceNightly", () => {
   it("warns and skips when the judge was turned on with no endpoint", async () => {
     writeFileSync(log, recallLine(NOW - HOUR, ["s1"]) + "\n", "utf8");
     const res = await run({ NLM_RELEVANCE_JUDGE: "on" });
-    expect(res).toEqual({ ran: false, reason: "no-clef", detail: undefined });
+    expect(res).toEqual({ ran: false, reason: "no-judge", detail: undefined });
     expect(warns).toHaveLength(1);
-    expect(warns[0]).toContain("NLM_CLEF_BASE_URL");
+    expect(warns[0]).toContain("NLM_CLASSIFIER_BASE_URL");
     expect(recorded).toEqual([]);
   });
 
@@ -452,6 +454,49 @@ describe("runRelevanceNightly", () => {
     writeFileSync(log, recallLine(NOW - HOUR, ["deleted-1"]) + "\n", "utf8");
     expect(await run()).toEqual({ ran: false, reason: "no-pairs" });
     expect(recorded).toEqual([]);
+  });
+});
+
+describe("classifier judge lane (T3333)", () => {
+  it("resolves the daemon's classify lane: base URL required, model rides the classifier", () => {
+    expect(classifierJudgeSettingsFromEnv({})).toBeNull();
+    expect(classifierJudgeSettingsFromEnv({
+      NLM_CLASSIFIER_BASE_URL: "http://127.0.0.1:4000",
+      NLM_CLASSIFIER_MODEL: "litellm-classifier",
+    })).toMatchObject({ baseUrl: "http://127.0.0.1:4000", model: "litellm-classifier" });
+    // Explicit judge overrides win; the key rides the gateway vault value.
+    expect(classifierJudgeSettingsFromEnv({
+      NLM_CLASSIFIER_BASE_URL: "http://gw",
+      NLM_RELEVANCE_JUDGE_BASE_URL: "http://other",
+      NLM_RELEVANCE_JUDGE_MODEL: "judge-1",
+    })).toMatchObject({ baseUrl: "http://other", model: "judge-1" });
+  });
+
+  it("parses one m<i>: score line per memory from the lane reply", async () => {
+    const fetchImpl = (async () => new Response(JSON.stringify({
+      choices: [{ message: { content: "m0: 2\nm1: 0" } }],
+    }), { status: 200 })) as typeof fetch;
+    const { answers } = await askViaClassifyLane(
+      { prompt: "which session fixed the slo endpoint" },
+      relevanceQuestions([
+        { id: "s1", label: "SLO endpoint design", summary: "Chose a gauge." },
+        { id: "s2", label: "Unrelated", summary: "Grocery list." },
+      ], "same"),
+      { baseUrl: "http://gw", apiKey: "k", model: "litellm-classifier", timeoutMs: 1000, fetchImpl },
+    );
+    expect(answers["m0"]).toMatchObject({ type: "score", score: 2 });
+    expect(answers["m1"]).toMatchObject({ type: "score", score: 0 });
+  });
+
+  it("fails the night when the lane reply has no score line", async () => {
+    const fetchImpl = (async () => new Response(JSON.stringify({
+      choices: [{ message: { content: "both look fine" } }],
+    }), { status: 200 })) as typeof fetch;
+    await expect(askViaClassifyLane(
+      { prompt: "p" },
+      relevanceQuestions([{ id: "s1", label: "L", summary: "S" }], "same"),
+      { baseUrl: "http://gw", apiKey: "k", model: "m", timeoutMs: 1000, fetchImpl },
+    )).rejects.toThrow(/no score for m0/);
   });
 });
 
@@ -501,7 +546,7 @@ describe("the calibration pairs dump", () => {
     writeFileSync(hookLog, recallLine(NOW - HOUR, ["s1"]) + "\n", "utf8");
     const recorded: SloRelevanceSample[] = [];
     const res = await runRelevanceNightly({
-      env: { NLM_RELEVANCE_JUDGE: "on", NLM_CLEF_BASE_URL: "http://h" },
+      env: { NLM_RELEVANCE_JUDGE: "on", NLM_CLASSIFIER_BASE_URL: "http://h" },
       now: () => NOW,
       hookLog,
       pairsDir: blocker, // a file where the pairs directory should be

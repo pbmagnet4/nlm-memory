@@ -1,0 +1,114 @@
+import { describe, expect, it } from "vitest";
+import { isOutageEmbedError, createChunkOutageBreaker } from "../../../../src/core/embedding/chunk-outage.js";
+import { sweepChunkEmbeddings, type ChunkRetryStore } from "../../../../src/core/embedding/chunk-retry.js";
+import { LLMUnreachableError } from "../../../../src/ports/llm-client.js";
+
+function outage500() {
+  return new LLMUnreachableError("openai-embedder", "status 500");
+}
+
+function badInput400() {
+  return new LLMUnreachableError("openai-embedder", "status 400");
+}
+
+describe("isOutageEmbedError", () => {
+  it("treats gateway 500s as outage", () => {
+    expect(isOutageEmbedError(outage500())).toBe(true);
+    expect(isOutageEmbedError(new Error("fetch failed"))).toBe(true);
+    expect(isOutageEmbedError(new Error("ECONNREFUSED 127.0.0.1:4000"))).toBe(true);
+    expect(isOutageEmbedError(new Error("UND_ERR_CONNECT_TIMEOUT"))).toBe(true);
+    expect(isOutageEmbedError("status 503")).toBe(true);
+  });
+  it("treats bad input as chunk-specific, not outage", () => {
+    expect(isOutageEmbedError(badInput400())).toBe(false);
+    expect(isOutageEmbedError(new Error("status 400 bad input"))).toBe(false);
+    expect(isOutageEmbedError(new Error("status 401 unauthorized"))).toBe(false);
+    expect(isOutageEmbedError(new Error("empty embedding"))).toBe(false);
+  });
+});
+
+function fakeStore(ids: string[], error: unknown): ChunkRetryStore & { attempts: Map<string, number>; deferred: string[] } {
+  const attempts = new Map<string, number>(ids.map((id) => [id, 0]));
+  const deferred: string[] = [];
+  return {
+    attempts,
+    deferred,
+    async listChunksDueForEmbedding() {
+      return ids.map((id) => ({ sessionId: id, chunkIdx: 0 }));
+    },
+    async chunkText() {
+      return "hello world chunk text";
+    },
+    async insertChunkEmbedding() {
+      return true;
+    },
+    async markChunkEmbedPending(sessionId: string) {
+      attempts.set(sessionId, (attempts.get(sessionId) ?? 0) + 1);
+    },
+    async deferChunkEmbedPending(sessionId: string) {
+      deferred.push(sessionId);
+    },
+    async clearChunkEmbedPending() {},
+  };
+}
+
+describe("outage-aware chunk sweep", () => {
+  it("a 500 storm defers without spending per-chunk attempts", async () => {
+    const store = fakeStore(["s1", "s2", "s3", "s4", "s5", "s6", "s7", "s8"], outage500());
+    const embedder = {
+      embed: async () => {
+        throw outage500();
+      },
+    };
+    const breaker = createChunkOutageBreaker();
+    const report = await sweepChunkEmbeddings({
+      store,
+      embedder: embedder as never,
+      breaker: breaker as never,
+      batchSize: 10,
+    });
+    // The storm must not burn all 5 attempts per chunk: no chunk spends more
+    // than one attempt-equivalent, and most are deferred untouched.
+    for (const [, n] of store.attempts) expect(n).toBeLessThanOrEqual(1);
+    expect((report.deferred ?? 0)).toBeGreaterThan(0);
+    expect(breaker.snapshot().state).not.toBe("closed");
+  });
+
+  it("a chunk-specific 400 still exhausts normally", async () => {
+    const store = fakeStore(["s1"], badInput400());
+    const embedder = {
+      embed: async () => {
+        throw badInput400();
+      },
+    };
+    const breaker = createChunkOutageBreaker();
+    const report = await sweepChunkEmbeddings({
+      store,
+      embedder: embedder as never,
+      breaker: breaker as never,
+      batchSize: 10,
+    });
+    expect(report.failed).toBe(1);
+    expect(store.attempts.get("s1")).toBe(1);
+    expect(store.deferred).toHaveLength(0);
+    expect(breaker.snapshot().state).toBe("closed");
+  });
+
+  it("resumes after a probe succeeds", async () => {
+    const store = fakeStore(["s1", "s2", "s3"], outage500());
+    let failing = true;
+    const embedder = {
+      embed: async () => {
+        if (failing) throw outage500();
+        return { vector: new Float32Array([1, 2, 3]), model: "m" };
+      },
+    };
+    const breaker = createChunkOutageBreaker();
+    await sweepChunkEmbeddings({ store, embedder: embedder as never, breaker: breaker as never, batchSize: 10 });
+    expect(breaker.snapshot().state).not.toBe("closed");
+    failing = false;
+    breaker.success();
+    const report = await sweepChunkEmbeddings({ store, embedder: embedder as never, breaker: breaker as never, batchSize: 10 });
+    expect(report.repaired).toBe(3);
+  });
+});

@@ -17,7 +17,7 @@
  *   • Ingest/classify lag — the last /api/health/ingest report the daemon
  *     sampled (`recordIngestReport`), reduced to minute gauges. A gauge, not
  *     a counter: a sample older than the queried window reads as missing.
- *   • Relevance precision — the nightly Clef judge (T1782, see
+ *   • Relevance precision — the nightly relevance judge (T1782, see
  *     core/health/relevance-judge.ts) records the share of sampled injections
  *     it judged relevant. Also a gauge, and deliberately *not* a target: on the
  *     eval holdout the judge cannot both keep most of the relevant memories and
@@ -108,7 +108,7 @@ export interface SloIngestSample {
   readonly summary: string;
 }
 
-/** One night's Clef relevance measurement (T1782). `threshold`/`model`/
+/** One night's relevance measurement (T1782). `threshold`/`model`/
  *  `phrasing` travel with the value because the number is only comparable
  *  night to night while they stay fixed. */
 export interface SloRelevanceSample {
@@ -204,7 +204,7 @@ export interface SloActual {
     readonly timeouts1h: number;
     readonly summary: string;
   } | null;
-  /** Nightly Clef relevance-precision gauge; null when the last sample falls
+  /** Nightly relevance-precision gauge; null when the last sample falls
    *  outside the queried window (or the job is off). */
   readonly relevancePrecision: {
     readonly value: number;
@@ -612,7 +612,7 @@ export interface SloMetricsStore {
   recordStall(ms: number, ts?: number): void;
   /** Stash the latest /api/health/ingest report as minute gauges. */
   recordIngestReport(report: IngestLagReport): void;
-  /** Stash one nightly Clef relevance sample (T1782). Whole-night only — the
+  /** Stash one nightly relevance sample (T1782). Whole-night only — the
    *  judge records on success and leaves the previous sample standing when it
    *  fails. Reported as `actual.relevancePrecision`, never compared to a
    *  target. */
