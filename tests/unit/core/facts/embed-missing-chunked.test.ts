@@ -23,6 +23,7 @@ import {
   computeFactEmbedStatsChunked,
   FACT_COUNT_BATCH_ROWS,
 } from "../../../../src/core/facts/embed-missing.js";
+import { computeFactEmbedStatsOffLoop } from "../../../../src/core/facts/embed-stats-offloop.js";
 import { DEFAULT_TEAM_ID } from "../../../../src/core/tenancy/default-team.js";
 import { makeFact } from "../../../fixtures/facts.js";
 import { makeSession } from "../../../fixtures/sessions.js";
@@ -86,6 +87,20 @@ describe("computeFactEmbedStatsChunked", () => {
     expect(oracle.missing).toBeGreaterThan(0);
     expect(oracle.pending).toBeGreaterThan(0);
     expect(await computeFactEmbedStatsChunked(db)).toEqual(oracle);
+  });
+
+  it("reads the same committed fact counts on a separate connection", async () => {
+    await seed();
+    const db = storage.rawDb();
+    const committed = computeFactEmbedStats(db);
+    db.exec("BEGIN");
+    try {
+      db.prepare("UPDATE facts SET retired_at = datetime('now') WHERE id = 'f0'").run();
+      expect(computeFactEmbedStats(db).active).toBe(committed.active - 1);
+      expect(await computeFactEmbedStatsOffLoop(db)).toEqual(committed);
+    } finally {
+      db.exec("ROLLBACK");
+    }
   });
 
   it("equals the single-statement counts one row per window, with a yield between each", async () => {
