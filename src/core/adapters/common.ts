@@ -6,7 +6,24 @@
  * with the adapter.
  */
 
+import { statSync } from "node:fs";
 import type Database from "better-sqlite3";
+
+/**
+ * T3331 incremental discover: true when a directory may have gained or lost
+ * an entry since `sinceMs`. Creating, deleting or renaming an entry bumps
+ * dir mtime on POSIX/APFS; content appends to files inside do not (verified
+ * on APFS 2026-12-07), so this answers membership only — never freshness.
+ * A missing or unreadable dir reads as changed: the caller lists it and
+ * finds nothing, exactly as before.
+ */
+export function dirChangedSince(dir: string, sinceMs: number): boolean {
+  try {
+    return statSync(dir).mtimeMs >= sinceMs;
+  } catch {
+    return true;
+  }
+}
 
 export function normalizeTimestamp(ts: unknown): string {
   if (ts === null || ts === undefined || ts === "" || ts === 0) return "";

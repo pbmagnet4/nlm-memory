@@ -127,6 +127,39 @@ describe("ScanScheduler.tick", () => {
     expect(report.inserted).toBe(0);
   });
 
+  it("second tick scans incrementally: full discover first, pruned discover after", async () => {
+    const inner = new ClaudeCodeAdapter({ projectsPath: projects, idleMinutes: 15 });
+    const calls: Array<import("../../src/ports/transcript-adapter.js").DiscoverOptions | undefined> = [];
+    const adapter: import("../../src/ports/transcript-adapter.js").TranscriptAdapter = {
+      name: inner.name,
+      runtimeVersion: inner.runtimeVersion,
+      transcriptKind: inner.transcriptKind,
+      detect: () => inner.detect(),
+      discover: async (o) => {
+        calls.push(o);
+        return inner.discover(o);
+      },
+      parseSession: (p) => inner.parseSession(p),
+    };
+    const scheduler = new ScanScheduler({
+      store, adapters: [adapter], classifier: new StubClassifier(), embedder: new StubEmbedder(), logger: () => {},
+    });
+
+    await scheduler.tick();
+    expect(calls[0]).toBeUndefined();
+    const second = await scheduler.tick();
+    expect(second.chunksSeen).toBe(0);
+    expect(calls[1]?.pruneUnchangedDirs).toBe(true);
+    expect(calls[1]?.since).toBeInstanceOf(Date);
+    // Ticks 3-5 stay incremental; every 6th tick is a full scan again.
+    await scheduler.tick();
+    await scheduler.tick();
+    await scheduler.tick();
+    expect(calls[4]?.pruneUnchangedDirs).toBe(true);
+    await scheduler.tick();
+    expect(calls[5]).toBeUndefined();
+  });
+
   it("skips chunks below the confidence floor", async () => {
     const adapter = new ClaudeCodeAdapter({ projectsPath: projects, idleMinutes: 15 });
     const classifier = new StubClassifier({

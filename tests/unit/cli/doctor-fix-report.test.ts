@@ -9,6 +9,7 @@ const empty: FixReport = {
   repairedDangling: [],
   supersededConflicts: [],
   deletedOrphanChunkIds: [],
+  prunedStaleAdapterState: 0,
 };
 
 describe("fixReportLines", () => {

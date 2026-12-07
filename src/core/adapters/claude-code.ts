@@ -23,7 +23,7 @@ import type {
   SessionChunk,
   TranscriptAdapter,
 } from "@ports/transcript-adapter.js";
-import { durationMinutes, safeSessionId } from "./common.js";
+import { dirChangedSince, durationMinutes, safeSessionId } from "./common.js";
 
 const TOOL_RESULT_PREVIEW_CHARS = 240;
 
@@ -71,15 +71,25 @@ export class ClaudeCodeAdapter implements TranscriptAdapter {
     const found: { mtime: number; path: string }[] = [];
     const seen = new Set<string>();
 
+    // T3331 incremental scan: with pruning, an untouched project dir cannot
+    // hide a new file, so it is skipped without listing. In prune mode the
+    // per-file `since` filter is off: files in an entered dir are returned
+    // regardless of age, and the caller unions with its known paths (content
+    // appends never bump dir mtime). Without the flag this is byte-for-byte
+    // the old behavior.
+    const prune = options.pruneUnchangedDirs === true && options.since !== undefined;
+    const sinceMs = options.since?.getTime() ?? 0;
+
     // Top-level sessions: <projects>/<project>/<uuid>.jsonl
     const projects = await fs.readdir(this.projectsPath, { withFileTypes: true });
     for (const proj of projects) {
       if (!proj.isDirectory()) continue;
       const projDir = join(this.projectsPath, proj.name);
+      if (prune && !dirChangedSince(projDir, sinceMs)) continue;
       const entries = await fs.readdir(projDir, { withFileTypes: true });
       for (const ent of entries) {
         if (ent.isFile() && extname(ent.name) === ".jsonl") {
-          await this.maybeAdd(join(projDir, ent.name), seen, found, options.since);
+          await this.maybeAdd(join(projDir, ent.name), seen, found, prune ? undefined : options.since);
         } else if (ent.isDirectory()) {
           // Subagent transcripts: <project>/<uuid>/subagents/agent-<id>.jsonl
           const subDir = join(projDir, ent.name, "subagents");
@@ -87,7 +97,7 @@ export class ClaudeCodeAdapter implements TranscriptAdapter {
           const subEntries = await fs.readdir(subDir, { withFileTypes: true });
           for (const sub of subEntries) {
             if (sub.isFile() && extname(sub.name) === ".jsonl") {
-              await this.maybeAdd(join(subDir, sub.name), seen, found, options.since);
+              await this.maybeAdd(join(subDir, sub.name), seen, found, prune ? undefined : options.since);
             }
           }
         }

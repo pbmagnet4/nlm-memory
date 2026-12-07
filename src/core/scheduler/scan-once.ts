@@ -21,10 +21,11 @@
  *     the file is permanently skipped until new content arrives.
  */
 
-import { statSync } from "node:fs";
+import { promises as fsPromises, statSync } from "node:fs";
 import type Database from "better-sqlite3";
 import type { Pool } from "pg";
 import type {
+  DiscoverOptions,
   SessionChunk,
   SourceStat,
   TranscriptAdapter,
@@ -42,6 +43,23 @@ export interface ScanResult {
 }
 
 export const MAX_CLASSIFY_FAILURES = 3;
+
+/**
+ * T3331 incremental scan hint. `since` is the scheduler's high-water mark
+ * (last scan end minus the idle window and a skew margin); adapters may skip
+ * readdir of directories untouched since then. `pruneUnchangedDirs` opts
+ * into that pruning — without it, `since` keeps its old file-level meaning.
+ * Either way the scan unions discovery with the adapter_state known paths
+ * and stats those unconditionally: appends never bump dir mtime, so pruning
+ * alone would miss them.
+ */
+export interface ScanIncremental {
+  readonly since?: Date;
+  readonly pruneUnchangedDirs?: boolean;
+}
+
+/** Tick-overlap margin folded into the high-water mark (clock granularity). */
+export const SCAN_SINCE_SKEW_MS = 60_000;
 
 /**
  * parseSession returns null only for a source with nothing to classify; an I/O
@@ -95,6 +113,71 @@ class StatFailures {
   }
 }
 
+/**
+ * T3331: stat one candidate. Adapter-provided stat stays synchronous (live
+ * DB reads) and keeps the counted skip-on-throw behavior; files go through
+ * async stat so a 50k-file sweep is I/O-bound wall time, never a sync loop
+ * slice. A file that vanished mid-scan reads as null and is skipped, as the
+ * old statSync path did.
+ */
+async function statOne(
+  adapter: TranscriptAdapter,
+  failures: StatFailures,
+  path: string,
+): Promise<SourceStat | null> {
+  if (adapter.stat) return failures.stat(adapter, path);
+  try {
+    return await fsPromises.stat(path);
+  } catch {
+    return null;
+  }
+}
+
+/** Files statted per event-loop turn batch (T3331). 32 in flight keeps a
+ *  50k-file sweep to one wall-clock pass of concurrent I/O while every
+ *  batch boundary hands the loop back. */
+export const STAT_CONCURRENCY = 32;
+
+async function statCandidates(
+  adapter: TranscriptAdapter,
+  failures: StatFailures,
+  candidates: ReadonlyArray<string>,
+): Promise<Map<string, SourceStat>> {
+  const out = new Map<string, SourceStat>();
+  for (let i = 0; i < candidates.length; i += STAT_CONCURRENCY) {
+    const slice = candidates.slice(i, i + STAT_CONCURRENCY);
+    const stats = await Promise.all(slice.map((p) => statOne(adapter, failures, p)));
+    for (let j = 0; j < slice.length; j++) {
+      const st = stats[j];
+      if (st) out.set(slice[j]!, st);
+    }
+  }
+  return out;
+}
+
+/** Discovery plus the known-path union, in scan order: discovered paths in
+ *  adapter order, then known-but-undiscovered paths sorted. The union only
+ *  adds paths when the caller passed an incremental hint; a full scan keeps
+ *  exactly the old candidate set. */
+export function scanCandidates(
+  discovered: ReadonlyArray<string>,
+  knownPaths: Iterable<string>,
+  incremental: ScanIncremental | undefined,
+): string[] {
+  if (!incremental) return [...discovered];
+  const seen = new Set(discovered);
+  const extra = [...knownPaths].filter((p) => !seen.has(p)).sort();
+  return [...discovered, ...extra];
+}
+
+function discoverOptions(incremental: ScanIncremental | undefined): DiscoverOptions | undefined {
+  if (!incremental) return undefined;
+  return {
+    ...(incremental.since ? { since: incremental.since } : {}),
+    ...(incremental.pruneUnchangedDirs ? { pruneUnchangedDirs: true as const } : {}),
+  };
+}
+
 interface AdapterStateRow {
   source_path: string;
   file_size: number | null;
@@ -145,6 +228,7 @@ export async function scanOnce(
   now: number = Date.now(),
   log: (msg: string) => void = console.error,
   pacing: ScanPacing = DEFAULT_SCAN_PACING,
+  incremental?: ScanIncremental,
 ): Promise<ReadonlyArray<ScanResult>> {
   const idleMs = idleMinutes * 60 * 1000;
   const yieldFn = pacing.yieldFn ?? yieldToEventLoop;
@@ -166,13 +250,23 @@ export async function scanOnce(
   const byPath = new Map<string, AdapterStateRow>(stateRows.map((r) => [r.source_path, r]));
 
   const out: ScanResult[] = [];
-  const files = await adapter.discover();
+  const opts = discoverOptions(incremental);
+  const files = opts === undefined ? await adapter.discover() : await adapter.discover(opts);
+  // T3331: with a hint, union discovery with known paths (pruned dirs cannot
+  // hide new files, but appends to known files never bump dir mtime, so those
+  // are statted unconditionally). Without a hint the candidate set is exactly
+  // the old one.
+  const candidates = scanCandidates(files, byPath.keys(), incremental);
   const statFailures = new StatFailures();
+  // T3331: stat everything up front with bounded concurrency. File stat is
+  // async I/O now, so this phase never holds the loop; the process loop
+  // below keeps its yield positions.
+  const stats = await statCandidates(adapter, statFailures, candidates);
 
-  for (let i = 0; i < files.length; i++) {
+  for (let i = 0; i < candidates.length; i++) {
     if (shouldYield(i, batch)) await yieldFn();
-    const path = files[i]!;
-    const st = statFailures.stat(adapter, path);
+    const path = candidates[i]!;
+    const st = stats.get(path);
     if (!st) continue;
     const age = now - st.mtimeMs;
     if (age < idleMs) continue;
@@ -253,6 +347,7 @@ export async function scanOncePg(
   now: number = Date.now(),
   log: (msg: string) => void = console.error,
   pacing: ScanPacing = DEFAULT_SCAN_PACING,
+  incremental?: ScanIncremental,
 ): Promise<ScanResult[]> {
   const idleMs = idleMinutes * 60 * 1000;
   const stateRows = await pool.query<{
@@ -278,17 +373,21 @@ export async function scanOncePg(
     ]),
   );
 
-  const paths = await adapter.discover();
+  const pgOpts = discoverOptions(incremental);
+  const discovered = pgOpts === undefined ? await adapter.discover() : await adapter.discover(pgOpts);
+  // T3331: same union as the SQLite path — see scanOnce.
+  const paths = scanCandidates(discovered, stateMap.keys(), incremental);
   const results: ScanResult[] = [];
   const statFailures = new StatFailures();
   const yieldFn = pacing.yieldFn ?? yieldToEventLoop;
   const batch = Math.max(1, pacing.yieldEverySources ?? SCAN_BATCH_SOURCES);
+  const pgStats = await statCandidates(adapter, statFailures, paths);
 
   for (let i = 0; i < paths.length; i++) {
     if (shouldYield(i, batch)) await yieldFn();
     // Bug 1 fix: mtime gate — skip files still being written
     const sourcePath = paths[i]!;
-    const st = statFailures.stat(adapter, sourcePath);
+    const st = pgStats.get(sourcePath);
     if (!st) continue;
     if (now - st.mtimeMs < idleMs) continue;
 

@@ -173,7 +173,7 @@ import { installScope } from "../core/signals/install-scope.js";
 import { buildWorkDigest } from "../core/work-digest/build-work-digest.js";
 import { composeWorkDigest } from "../core/work-digest/compose-work-digest.js";
 import { defaultTopicProvider, aliasTopicProvider, type TopicProvider } from "../core/work-digest/topics.js";
-import { runChecksOnSqlite, runChecksOnPg, applyFixOnSqlite, applyFixOnPg, planConflictRepairsOnSqlite, planConflictRepairsOnPg, planDanglingRepairsOnSqlite, planDanglingRepairsOnPg } from "../core/integrity/check-invariants.js";
+import { runChecksOnSqlite, runChecksOnPg, applyFixOnSqlite, applyFixOnPg, planConflictRepairsOnSqlite, planConflictRepairsOnPg, planDanglingRepairsOnSqlite, planDanglingRepairsOnPg, planStaleAdapterStatePrune, planStaleAdapterStatePruneOnPg } from "../core/integrity/check-invariants.js";
 import { conflictRepairLine, danglingRepairLine, fixReportLines } from "./doctor-fix-report.js";
 import { resolveRecallScope } from "../core/recall/resolve-scope.js";
 import { suggestMerges } from "../core/entities/dedup-suggest.js";
@@ -575,7 +575,7 @@ program
   .command("start")
   .description("Boot the HTTP server + ingest scheduler")
   .option("--no-scheduler", "HTTP only; skip the ingest tick loop")
-  .option("--interval-min <n>", "scheduler tick interval (min, default 30)", (v) => Number.parseInt(v, 10), 30)
+  .option("--interval-min <n>", "scheduler tick interval (min, default 10)", (v) => Number.parseInt(v, 10), 10)
   .action(async (opts) => {
     // T1771: launchd routes the daemon's stdout/stderr to ~/.nlm/daemon.log /
     // daemon.err with no timestamps on any of the ~300 lines it writes. Only
@@ -3538,6 +3538,11 @@ program
         for (const r of plan) console.log(conflictRepairLine("would fix I5a (--fix): supersede", r));
         const dangling = storage instanceof PgStorage ? await planDanglingRepairsOnPg(storage.pgPool()) : planDanglingRepairsOnSqlite((storage as SqliteStorage).rawDb());
         for (const r of dangling) console.log(danglingRepairLine("would fix I5b (--fix):", r));
+        const stale = storage instanceof PgStorage ? await planStaleAdapterStatePruneOnPg(storage.pgPool()) : planStaleAdapterStatePrune((storage as SqliteStorage).rawDb());
+        if (stale.length > 0) {
+          console.log(`would prune ${stale.length} stale adapter_state row(s) (--fix): failed source whose file and directory are both gone`);
+          for (const r of stale.slice(0, 5)) console.log(`  ${r.adapterName} ${r.sourcePath}`);
+        }
       }
       if (storage instanceof PgStorage) {
         violations = await runChecksOnPg(storage.pgPool());

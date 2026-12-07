@@ -23,6 +23,8 @@
  *       only; a dropped embedding leaves a fact keyword-only, T732)
  */
 
+import { existsSync } from "node:fs";
+import { dirname } from "node:path";
 import type Database from "better-sqlite3";
 import type { Pool } from "pg";
 import { guardSweep } from "../util/sweep-guard.js";
@@ -756,10 +758,66 @@ export async function planDanglingRepairsOnPg(pool: Pool): Promise<DanglingRepai
   return planDanglingRepairs((await pool.query<DanglingCandidate>(SQL_I5B_REPAIR_CANDIDATES)).rows);
 }
 
+/**
+ * T3331 stale adapter_state row: a source the scheduler failed on
+ * (`failure_count > 0`) whose transcript file AND containing directory are
+ * both gone — the source tree moved away with the prior workstation (1,956
+ * such rows for the old project-slug prefix on 2026-12-07).
+ * A bare deleted file keeps its row (a recreated transcript resumes instead
+ * of re-ingesting) and rows without failures are left alone.
+ */
+export interface StaleAdapterStateRow {
+  readonly adapterName: string;
+  readonly sourcePath: string;
+}
+
+const SQL_STALE_ADAPTER_STATE = `
+  SELECT adapter_name, source_path
+  FROM adapter_state
+  WHERE COALESCE(failure_count, 0) > 0
+`;
+
+function filterStaleAdapterState(
+  rows: ReadonlyArray<{ adapter_name: string; source_path: string }>,
+  pathExists: (p: string) => boolean = existsSync,
+): StaleAdapterStateRow[] {
+  return rows
+    .filter((r) => !pathExists(r.source_path) && !pathExists(dirname(r.source_path)))
+    .map((r) => ({ adapterName: r.adapter_name, sourcePath: r.source_path }));
+}
+
+export function planStaleAdapterStatePrune(
+  db: Database.Database,
+  pathExists: (p: string) => boolean = existsSync,
+): StaleAdapterStateRow[] {
+  return filterStaleAdapterState(db.prepare<[], { adapter_name: string; source_path: string }>(SQL_STALE_ADAPTER_STATE).all(), pathExists);
+}
+
+export async function planStaleAdapterStatePruneOnPg(
+  pool: Pool,
+  pathExists: (p: string) => boolean = existsSync,
+): Promise<StaleAdapterStateRow[]> {
+  return filterStaleAdapterState(
+    (await pool.query<{ adapter_name: string; source_path: string }>(SQL_STALE_ADAPTER_STATE)).rows,
+    pathExists,
+  );
+}
+
+function deleteStaleAdapterState(
+  stale: ReadonlyArray<StaleAdapterStateRow>,
+  del: (adapterName: string, sourcePath: string) => number,
+): number {
+  let pruned = 0;
+  for (const r of stale) pruned += del(r.adapterName, r.sourcePath);
+  return pruned;
+}
+
 export interface FixReport {
   readonly deletedSelfLoops: number;
   readonly restoredToClosed: number;
   readonly deletedGhostEmbeddings: number;
+  /** Stale prior-workstation adapter_state rows pruned (file + dir both gone). */
+  readonly prunedStaleAdapterState: number;
   /** Dangling superseded_by pointers re-evaluated (I5b). */
   readonly repairedDangling: ReadonlyArray<DanglingRepair>;
   /** I5a groups collapsed under their newest fact. */
@@ -880,11 +938,19 @@ export function applyFixOnSqlite(db: Database.Database, guard: FixGuardOptions =
     }
   })();
 
+  // T3331: prior-workstation adapter_state rows whose tree is gone on this host.
+  const delStale = db.prepare("DELETE FROM adapter_state WHERE adapter_name = ? AND source_path = ?");
+  const prunedStaleAdapterState = deleteStaleAdapterState(
+    planStaleAdapterStatePrune(db),
+    (adapterName, sourcePath) => Number(delStale.run(adapterName, sourcePath).changes),
+  );
+
   return {
     deletedSelfLoops: deleteResult.changes,
     restoredToClosed: updateSuperseded.changes + updateReplaced.changes,
     deletedGhostEmbeddings,
     deletedOrphanChunkIds,
+    prunedStaleAdapterState,
     supersededConflicts,
     repairedDangling,
     ...(ghostDecision.mode === "refused" ? { ghostGuardRefusal: ghostDecision.reason } : {}),
@@ -941,11 +1007,23 @@ export async function applyFixOnPg(pool: Pool): Promise<FixReport> {
     await pool.query("DELETE FROM fact_embeddings WHERE fact_id = ANY($1)", [dropped]);
   }
 
+  // T3331: same stale-row prune as the SQLite path.
+  const stale = await planStaleAdapterStatePruneOnPg(pool);
+  let prunedStaleAdapterState = 0;
+  for (const r of stale) {
+    const del = await pool.query(
+      "DELETE FROM adapter_state WHERE adapter_name = $1 AND source_path = $2",
+      [r.adapterName, r.sourcePath],
+    );
+    prunedStaleAdapterState += del.rowCount ?? 0;
+  }
+
   return {
     deletedSelfLoops: deleteResult.rowCount ?? 0,
     restoredToClosed: (updateSuperseded.rowCount ?? 0) + (updateReplaced.rowCount ?? 0),
     deletedGhostEmbeddings: ghostEmbResult.rowCount ?? 0,
     deletedOrphanChunkIds: orphanChunks.rows.map((r) => r.chunk_id),
+    prunedStaleAdapterState,
     supersededConflicts,
     repairedDangling,
   };
