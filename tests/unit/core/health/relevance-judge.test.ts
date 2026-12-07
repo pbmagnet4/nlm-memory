@@ -33,7 +33,7 @@ import {
   type RelevanceMemory,
   type ScoredPair,
 } from "../../../../src/core/health/relevance-judge.js";
-import type { ClefAnswer, ClefQuestion } from "../../../../src/llm/clef-client.js";
+import type { JudgeAnswer, JudgeQuestion } from "../../../../src/core/health/relevance-judge.js";
 import {
   askViaClassifyLane,
   classifierJudgeSettingsFromEnv,
@@ -70,11 +70,11 @@ function sessionsWith(memos: readonly RelevanceMemory[], spy?: string[][]) {
   };
 }
 
-function score(v: number): ClefAnswer {
+function score(v: number): JudgeAnswer {
   return { type: "score", score: v, confidence: 0.8, probabilities: {}, legend: {} };
 }
 
-function answersFor(vs: number[]): Record<string, ClefAnswer> {
+function answersFor(vs: number[]): Record<string, JudgeAnswer> {
   return Object.fromEntries(vs.map((v, i) => [relevanceQuestionKey(i), score(v)]));
 }
 
@@ -328,7 +328,7 @@ describe("runRelevanceNightly", () => {
 
   function run(
     env: Record<string, string> = ENV,
-    ask: (state: unknown, questions: Record<string, ClefQuestion>, opts: unknown) => Promise<{ answers: Record<string, ClefAnswer> }> = async () => ({ answers: answersFor([2]) }),
+    ask: (state: unknown, questions: Record<string, JudgeQuestion>, opts: unknown) => Promise<{ answers: Record<string, JudgeAnswer> }> = async () => ({ answers: answersFor([2]) }),
     memos: readonly RelevanceMemory[] = [MEMO],
     pairsDir = join(tmp, "relevance"),
   ) {

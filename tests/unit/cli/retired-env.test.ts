@@ -1,0 +1,24 @@
+import { describe, expect, it, beforeEach } from "vitest";
+import { resetRetiredEnvWarningForTests, warnOnRetiredEnvKeysOnce } from "../../../src/cli/retired-env.js";
+
+describe("warnOnRetiredEnvKeysOnce", () => {
+  beforeEach(resetRetiredEnvWarningForTests);
+
+  it("warns once when a legacy NLM_CLEF_* key is set, then stays silent", () => {
+    const logs: string[] = [];
+    const log = (m: string) => logs.push(m);
+    expect(warnOnRetiredEnvKeysOnce({ NLM_CLEF_BASE_URL: "http://127.0.0.1:8080" }, log)).toBe(true);
+    expect(logs).toHaveLength(1);
+    expect(logs[0]).toContain("NLM_CLEF_BASE_URL");
+    expect(logs[0]).toContain("ignored");
+    expect(warnOnRetiredEnvKeysOnce({ NLM_CLEF_BASE_URL: "http://127.0.0.1:8080" }, log)).toBe(false);
+    expect(logs).toHaveLength(1);
+  });
+
+  it("stays silent when no retired key is set", () => {
+    const logs: string[] = [];
+    expect(warnOnRetiredEnvKeysOnce({}, (m) => logs.push(m))).toBe(false);
+    expect(warnOnRetiredEnvKeysOnce({ NLM_CLEF_MODEL: "   " }, (m) => logs.push(m))).toBe(false);
+    expect(logs).toEqual([]);
+  });
+});

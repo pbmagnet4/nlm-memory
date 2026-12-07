@@ -155,8 +155,8 @@ import type { EmbeddingConfigStore, EmbeddingLaneConfig } from "../core/embeddin
 import { backfillFacts } from "../core/facts/backfill-facts.js";
 import { adapterStateReader, createIngestLagMonitor, ingestLagThresholdHours } from "../core/health/ingest-lag.js";
 import { createSloMetricsStore, SLO_TARGETS } from "../core/health/slo-metrics.js";
-import { DEFAULT_IDLE_MINUTES, ScanScheduler, type IngestGate } from "../core/scheduler/scheduler.js";
-import { parseIngestGateMode } from "../core/classifier/ingest-gate.js";
+import { DEFAULT_IDLE_MINUTES, ScanScheduler } from "../core/scheduler/scheduler.js";
+import { warnOnRetiredEnvKeysOnce } from "./retired-env.js";
 import { MemoSweepScheduler } from "../core/hook/memo-sweep.js";
 import { installTimestampedConsole } from "../core/logging/timestamped-console.js";
 import { isAgentLoaded, isBenignBootoutError } from "./launchctl-helpers.js";
@@ -189,21 +189,6 @@ const PG_MIGRATIONS_DIR = join(
 const UI_DIST = resolve(__dirname, "../../dist/ui");
 const DEFAULT_DB_PATH = resolve(homedir(), ".nlm/canonical.sqlite");
 
-/**
- * T3333: the Clef-backed ingest gate is retired fleet-wide. This always
- * returns null; a non-off mode or a legacy NLM_CLEF_* key warns once instead
- * of failing, so old configs keep booting with the gate simply absent.
- */
-let warnedRetiredGate = false;
-function buildIngestGate(): IngestGate | null {
-  const mode = parseIngestGateMode();
-  const legacyClef = process.env["NLM_CLEF_BASE_URL"] ?? process.env["NLM_CLEF_MODEL"];
-  if ((mode !== "off" || legacyClef) && !warnedRetiredGate) {
-    warnedRetiredGate = true;
-    console.error("  ingest gate: retired (Clef fleet-wide); NLM_INGEST_GATE/NLM_CLEF_* ignored");
-  }
-  return null;
-}
 const DEFAULT_PORT = Number.parseInt(DEFAULT_NLM_PORT, 10);
 
 function dbPath(): string {
@@ -584,6 +569,7 @@ program
     // Generate NLM_MCP_TOKEN if missing so /api/* gets Bearer-protected for
     // non-browser callers. Idempotent: re-reads persisted token first.
     autoloadEnv();
+    warnOnRetiredEnvKeysOnce();
     const mcpToken = ensureMcpToken();
     const workTracker = new WorkTracker();
     const managedTimers = new ManagedTimers();
@@ -1267,7 +1253,6 @@ program
             codeEmbedder: codeEmb,
             workstreams: storage.workstreams,
             classifierDescriptor: { provider: classifier.provider, model: classifier.model },
-            ingestGate: buildIngestGate(),
             diskGuard,
             // T1782: the nightly relevance sample lands in the same store
             // /api/health/slo reads, persisted on record so the number survives a

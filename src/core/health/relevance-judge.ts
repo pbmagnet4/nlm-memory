@@ -4,7 +4,7 @@
  * The recall hook injects session memories under a prompt and nothing has ever
  * measured whether the injected memory had anything to do with that prompt —
  * the retrieval score is chance-level for relevance (holdout AUC 0.59, see
- * docs/eval/T1782-relevance-judge.md). The retired Clef judge scored (prompt,
+ * docs/eval/T1782-relevance-judge.md). The retired judge scored (prompt,
  * injected memory) pairs at AUC 0.89; T3333 repoints the same nightly at the
  * configured classifier lane (the daemon's classify transport, model
  * `litellm-classifier`), so one cheap pass a night can still answer the only
@@ -43,7 +43,23 @@
  */
 import { mkdirSync, renameSync, writeFileSync, readdirSync, unlinkSync } from "node:fs";
 import { join } from "node:path";
-import type { ClefAnswer, ClefQuestion } from "../../llm/clef-client.js";
+/**
+ * Score-question shapes for the nightly judge. Same JSON shape the retired
+ * judge used (so persisted calibration pairs still read), owned here now.
+ */
+export interface JudgeQuestion {
+  readonly type: "score";
+  readonly instructions: string;
+  readonly criteria: ReadonlyArray<string>;
+}
+
+export interface JudgeAnswer {
+  readonly type: "score";
+  readonly score: number;
+  readonly confidence: number;
+  readonly probabilities: Record<string, number>;
+  readonly legend: Record<string, string>;
+}
 import { hookLogPath, readTailText } from "@core/recall/hook-recall-log.js";
 import { tenantStatePath } from "@core/tenancy/tenant-state-path.js";
 import { NXTLOGS_LESSON_RUNTIME } from "@core/sources/nxtlogs-inbox.js";
@@ -59,7 +75,7 @@ export const RELEVANCE_SAMPLE_DEFAULT = 60;
  *  the eval's whole tune/holdout discipline rests on not re-fitting it.
  *
  *  It travels with the model and the chunk size, and neither is pinned here:
- *  the model travels with the lane: the eval's fit is 1.47 on Clef, and the
+ *  the model travels with the lane: the eval's fit is 1.47 on the old judge, and the
  *  scale moves measurably at 4 or 1 per call. So a deployment that changes
  *  either re-fits the threshold; what this default buys is comparability with
  *  the eval's own numbers, which is the point of a trend line's first nights. */
@@ -229,8 +245,8 @@ export function relevanceQuestionKey(i: number): string {
 export function relevanceQuestions(
   memories: readonly RelevanceMemory[],
   phrasing: RelevancePhrasing,
-): Record<string, ClefQuestion> {
-  const questions: Record<string, ClefQuestion> = {};
+): Record<string, JudgeQuestion> {
+  const questions: Record<string, JudgeQuestion> = {};
   memories.forEach((m, i) => {
     questions[relevanceQuestionKey(i)] = {
       type: "score",
@@ -315,7 +331,7 @@ function chunk<T>(items: readonly T[], size: number): T[][] {
   return out;
 }
 
-function scoreOf(answer: ClefAnswer | undefined): number | null {
+function scoreOf(answer: JudgeAnswer | undefined): number | null {
   return answer?.type === "score" && Number.isFinite(answer.score) ? answer.score : null;
 }
 
@@ -407,10 +423,9 @@ export function writePairs(
 }
 
 // ── the classifier lane the judge rides (T3333) ────────────────────
-// Clef is retired: the nightly resolves the same lane the daemon classifies
-// with (OpenAI-compatible gateway when NLM_CLASSIFIER=openai, model
-// `litellm-classifier`). A legacy NLM_CLEF_* key is ignored with a one-time
-// warning so old configs keep running with the judge simply repointed.
+// The nightly resolves the same lane the daemon classifies with
+// (OpenAI-compatible gateway when NLM_CLASSIFIER=openai, model
+// `litellm-classifier`).
 
 export interface JudgeLaneSettings {
   readonly baseUrl: string;
@@ -423,14 +438,7 @@ export interface JudgeLaneSettings {
 
 export const JUDGE_TIMEOUT_MS_DEFAULT = 60_000;
 
-let warnedLegacyClefEnv = false;
-
 export function classifierJudgeSettingsFromEnv(env: NodeJS.ProcessEnv = process.env): JudgeLaneSettings | null {
-  const legacy = env["NLM_CLEF_BASE_URL"] ?? env["NLM_CLEF_MODEL"] ?? env["NLM_CLEF_API_KEY"] ?? env["NLM_CLEF_PATH"];
-  if (legacy && !warnedLegacyClefEnv) {
-    warnedLegacyClefEnv = true;
-    console.error("[relevance] WARN NLM_CLEF_* is set but Clef is retired; the nightly judge uses the classifier lane");
-  }
   const baseUrl = (env["NLM_RELEVANCE_JUDGE_BASE_URL"] ?? env["NLM_CLASSIFIER_BASE_URL"] ?? "").trim();
   if (!baseUrl) return null;
   const fallbackBaseUrl = (env["NLM_CLASSIFIER_FALLBACK_URL"] ?? "").trim() || undefined;
@@ -445,11 +453,6 @@ export function classifierJudgeSettingsFromEnv(env: NodeJS.ProcessEnv = process.
   };
 }
 
-/** Test isolation: the legacy-key warning is process-wide. */
-export function resetJudgeWarningForTests(): void {
-  warnedLegacyClefEnv = false;
-}
-
 /**
  * Default judge: one OpenAI-compatible chat call per prompt group on the
  * classifier lane, parsed back into the same score-answer shape the nightly
@@ -458,9 +461,9 @@ export function resetJudgeWarningForTests(): void {
  */
 export async function askViaClassifyLane(
   state: unknown,
-  questions: Record<string, ClefQuestion>,
+  questions: Record<string, JudgeQuestion>,
   opts: JudgeLaneSettings,
-): Promise<{ answers: Record<string, ClefAnswer> }> {
+): Promise<{ answers: Record<string, JudgeAnswer> }> {
   const prompt = (state as { prompt?: unknown }).prompt;
   if (typeof prompt !== "string" || !prompt) throw new Error("judge state has no prompt");
   const keys = Object.keys(questions);
@@ -520,7 +523,7 @@ export async function askViaClassifyLane(
   } catch {
     throw new Error("judge reply was not JSON");
   }
-  const answers: Record<string, ClefAnswer> = {};
+  const answers: Record<string, JudgeAnswer> = {};
   for (let i = 0; i < keys.length; i += 1) {
     const m = new RegExp(`m${i}\\s*:\\s*([0-3](?:\\.\\d+)?)`).exec(text);
     if (!m) throw new Error(`judge reply had no score for m${i}`);
@@ -548,9 +551,9 @@ export interface RelevanceNightlyDeps {
   readonly record: (sample: SloRelevanceSample) => void;
   readonly ask?: (
     state: unknown,
-    questions: Record<string, ClefQuestion>,
+    questions: Record<string, JudgeQuestion>,
     opts: JudgeLaneSettings,
-  ) => Promise<{ answers: Record<string, ClefAnswer> }>;
+  ) => Promise<{ answers: Record<string, JudgeAnswer> }>;
 }
 
 export type RelevanceNightlyResult =
@@ -606,7 +609,7 @@ export async function runRelevanceNightly(deps: RelevanceNightlyDeps): Promise<R
       .filter((m): m is RelevanceMemory => m !== undefined);
     if (known.length === 0) continue;
     for (const group of chunk(known, settings.chunk)) {
-      let answers: Record<string, ClefAnswer>;
+      let answers: Record<string, JudgeAnswer>;
       try {
         ({ answers } = await ask({ prompt: rec.promptPreview }, relevanceQuestions(group, settings.phrasing), opts));
       } catch (e) {

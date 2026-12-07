@@ -621,7 +621,7 @@ export class ScanScheduler {
           totalTokens: transcriptDerivables.totalTokens,
           skill: transcriptDerivables.skill,
           ...(gated
-            ? { classifier: { provider: "clef-gate", model: "clef-oQ4e", confidence: gated.score ?? 0 } }
+            ? { classifier: { provider: "ingest-gate", model: "gate", confidence: gated.score ?? 0 } }
             : this.opts.classifierDescriptor !== undefined
               ? { classifier: { ...this.opts.classifierDescriptor, confidence: classification.confidence } }
               : {}),
