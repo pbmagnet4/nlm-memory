@@ -219,6 +219,10 @@ describe("runScheduledBackup (real sqlite)", () => {
       expect(top).not.toContain("canonical.sqlite.bak-20200101-old-shm");
       expect(top).toContain("canonical.sqlite.bak-20261110-rc11-public"); // newest guard kept
       expect(readdirSync(weekly)).toEqual(["canonical-202611110530.sqlite"]);
+      // No half-written temps or check sidecars survive next to either generation.
+      for (const d of [tmp, join(tmp, "backups")]) {
+        expect(readdirSync(d).some((f) => f.includes(".partial"))).toBe(false);
+      }
       expect(logs.some((l) => l.includes("pruned pre-deploy copy"))).toBe(true);
       expect(logs.some((l) => l.includes("weekly off-disk copy"))).toBe(true);
     } finally {

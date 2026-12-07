@@ -3,7 +3,8 @@
  * copies plus the weekly off-disk copy target. IO tests use a temp dir as
  * the data dir; nothing here touches the live ~/.nlm.
  */
-import { mkdtempSync, readFileSync, readdirSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import Database from "better-sqlite3";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
@@ -11,8 +12,11 @@ import {
   offdiskDir,
   predeployBackupsToPrune,
   PREDEPLOY_KEEP_DAYS_DEFAULT,
+  removeWithSidecars,
   runPredeployRetention,
   runWeeklyOffdiskCopy,
+  WEEKLY_KEEP_DEFAULT,
+  weeklyKeep,
 } from "../../../../src/core/storage/predeploy-retention.js";
 
 // Fixed "now": 2026-12-07T12:00:00Z. Stamps are UTC-midnight dates in the name.
@@ -173,41 +177,247 @@ describe("weekly off-disk copy", () => {
     expect(offdiskDir({ NLM_BACKUP_WEEKLY_DIR: "/mnt/nas/nlm" })).toBe("/mnt/nas/nlm");
   });
 
-  it("copies the newest snapshot when the target is missing or stale, skips when fresh", () => {
+  it("weeklyKeep: default 4, honours NLM_BACKUP_WEEKLY_KEEP, falls back on garbage", () => {
+    expect(WEEKLY_KEEP_DEFAULT).toBe(4);
+    expect(weeklyKeep({})).toBe(4);
+    expect(weeklyKeep({ NLM_BACKUP_WEEKLY_KEEP: "2" })).toBe(2);
+    expect(weeklyKeep({ NLM_BACKUP_WEEKLY_KEEP: "0" })).toBe(4);
+    expect(weeklyKeep({ NLM_BACKUP_WEEKLY_KEEP: "abc" })).toBe(4);
+  });
+
+  it("copies the newest snapshot atomically and verifies it", async () => {
     const src = mkdtempSync(join(tmpdir(), "nlm-offdisk-src-"));
     const dst = mkdtempSync(join(tmpdir(), "nlm-offdisk-dst-"));
     try {
-      writeFileSync(join(src, "canonical-202611010000.sqlite"), "old");
-      writeFileSync(join(src, "canonical-202612071200.sqlite"), "new");
+      makeDb(join(src, "canonical-202611010000.sqlite"), "old");
+      age(join(src, "canonical-202611010000.sqlite"), 30);
+      makeDb(join(src, "canonical-202612071200.sqlite"), "new");
       const logs: string[] = [];
-      const logger = (m: string) => logs.push(m);
-      // Empty target → copy the newest.
-      const first = runWeeklyOffdiskCopy({ backupsDir: src, targetDir: dst, logger });
-      expect(first.copied).toBe("canonical-202612071200.sqlite");
-      expect(readFileSync(join(dst, "canonical-202612071200.sqlite"), "utf8")).toBe("new");
-      // Fresh target → skip.
-      const second = runWeeklyOffdiskCopy({ backupsDir: src, targetDir: dst, logger });
-      expect(second.copied).toBeNull();
-      expect(second.skipped).toMatch(/fresh/);
-      // Stale target (only the month-old copy, aged 8d) → copy the newest.
-      rmSync(join(dst, "canonical-202612071200.sqlite"));
-      writeFileSync(join(dst, "canonical-202611010000.sqlite"), "old");
-      const eightDaysAgo = new Date(Date.now() - 8 * 86_400_000);
-      utimesSync(join(dst, "canonical-202611010000.sqlite"), eightDaysAgo, eightDaysAgo);
-      const third = runWeeklyOffdiskCopy({ backupsDir: src, targetDir: dst, logger });
-      expect(third.copied).toBe("canonical-202612071200.sqlite");
+      const res = await runWeeklyOffdiskCopy({ backupsDir: src, targetDir: dst, logger: (m) => logs.push(m) });
+      expect(res.copied).toBe("canonical-202612071200.sqlite");
+      expect(res.pruned).toEqual([]);
+      // Atomic: the promoted name is there, no temp name remains.
+      expect(readdirSync(dst)).toEqual(["canonical-202612071200.sqlite"]);
+      expect(readFileSync(join(dst, "canonical-202612071200.sqlite"))).toEqual(
+        readFileSync(join(src, "canonical-202612071200.sqlite")),
+      );
+      expect(logs.some((l) => l.includes("weekly off-disk copy canonical-202612071200.sqlite"))).toBe(true);
     } finally {
       rmSync(src, { recursive: true, force: true });
       rmSync(dst, { recursive: true, force: true });
     }
   });
 
-  it("copies nothing when there is no snapshot to copy", () => {
+  it("skips when the target is fresh", async () => {
+    const src = mkdtempSync(join(tmpdir(), "nlm-offdisk-fresh-src-"));
+    const dst = mkdtempSync(join(tmpdir(), "nlm-offdisk-fresh-dst-"));
+    try {
+      makeDb(join(src, "canonical-202612071200.sqlite"), "new");
+      const logs: string[] = [];
+      const logger = (m: string) => logs.push(m);
+      await runWeeklyOffdiskCopy({ backupsDir: src, targetDir: dst, logger });
+      const second = await runWeeklyOffdiskCopy({ backupsDir: src, targetDir: dst, logger });
+      expect(second.copied).toBeNull();
+      expect(second.skipped).toMatch(/fresh/);
+      expect(second.pruned).toEqual([]);
+    } finally {
+      rmSync(src, { recursive: true, force: true });
+      rmSync(dst, { recursive: true, force: true });
+    }
+  });
+
+  it("copies over a stale target with a space in its path and prunes to keep", async () => {
+    const src = mkdtempSync(join(tmpdir(), "nlm-offdisk-sp-src-"));
+    const spaced = mkdtempSync(join(tmpdir(), "nlm offdisk spaced-"));
+    const dst = join(spaced, "nlm");
+    try {
+      // Four month-old copies with distinct ages; keep=4 + one new copy
+      // must evict exactly the oldest.
+      const olds = [
+        "canonical-202609010000.sqlite",
+        "canonical-202609020000.sqlite",
+        "canonical-202609030000.sqlite",
+        "canonical-202609040000.sqlite",
+      ];
+      mkdirSync(dst, { recursive: true });
+      olds.forEach((f, i) => {
+        makeDb(join(dst, f), f);
+        age(join(dst, f), 90 - i * 10);
+      });
+      makeDb(join(src, "canonical-202612071200.sqlite"), "new");
+      const logs: string[] = [];
+      const res = await runWeeklyOffdiskCopy({
+        backupsDir: src,
+        targetDir: dst,
+        keep: 4,
+        logger: (m) => logs.push(m),
+      });
+      expect(res.copied).toBe("canonical-202612071200.sqlite");
+      expect(res.pruned).toEqual(["canonical-202609010000.sqlite"]);
+      expect(readdirSync(dst).sort()).toEqual(
+        ["canonical-202609020000.sqlite", "canonical-202609030000.sqlite", "canonical-202609040000.sqlite", "canonical-202612071200.sqlite"].sort(),
+      );
+      expect(logs.some((l) => l.includes("pruned off-disk copy canonical-202609010000.sqlite"))).toBe(true);
+    } finally {
+      rmSync(src, { recursive: true, force: true });
+      rmSync(spaced, { recursive: true, force: true });
+    }
+  });
+
+  it("removes nothing when the copy fails", async () => {
+    const src = mkdtempSync(join(tmpdir(), "nlm-offdisk-err-src-"));
+    const dst = mkdtempSync(join(tmpdir(), "nlm-offdisk-err-dst-"));
+    try {
+      makeDb(join(src, "canonical-202612071200.sqlite"), "new");
+      const kept = ["canonical-202610010000.sqlite", "canonical-202611010000.sqlite"];
+      kept.forEach((f, i) => {
+        makeDb(join(dst, f), f);
+        age(join(dst, f), 60 - i * 10);
+      });
+      const logs: string[] = [];
+      const res = await runWeeklyOffdiskCopy({
+        backupsDir: src,
+        targetDir: dst,
+        logger: (m) => logs.push(m),
+        copyFile: () => {
+          throw new Error("EIO: disk not ready");
+        },
+      });
+      expect(res.copied).toBeNull();
+      expect(res.pruned).toEqual([]);
+      expect(res.skipped).toMatch(/copy failed/);
+      expect(readdirSync(dst).sort()).toEqual([...kept].sort());
+      expect(logs.some((l) => l.includes("copy failed"))).toBe(true);
+    } finally {
+      rmSync(src, { recursive: true, force: true });
+      rmSync(dst, { recursive: true, force: true });
+    }
+  });
+
+  it("discards the copy and prunes nothing when verification fails", async () => {
+    const src = mkdtempSync(join(tmpdir(), "nlm-offdisk-verify-src-"));
+    const dst = mkdtempSync(join(tmpdir(), "nlm-offdisk-verify-dst-"));
+    try {
+      makeDb(join(src, "canonical-202612071200.sqlite"), "new");
+      makeDb(join(dst, "canonical-202611010000.sqlite"), "old");
+      age(join(dst, "canonical-202611010000.sqlite"), 30);
+      const logs: string[] = [];
+      const res = await runWeeklyOffdiskCopy({
+        backupsDir: src,
+        targetDir: dst,
+        logger: (m) => logs.push(m),
+        quickCheck: async () => ({ ok: false as const, error: "garbled page" }),
+      });
+      expect(res.copied).toBeNull();
+      expect(res.pruned).toEqual([]);
+      expect(res.skipped).toMatch(/verification FAILED/);
+      // The half-written temp is gone, the old copy untouched.
+      expect(readdirSync(dst)).toEqual(["canonical-202611010000.sqlite"]);
+      expect(logs.some((l) => l.includes("verification FAILED"))).toBe(true);
+    } finally {
+      rmSync(src, { recursive: true, force: true });
+      rmSync(dst, { recursive: true, force: true });
+    }
+  });
+
+  it("refuses to prune when the newest target copy fails verification and no copy is due", async () => {
+    const src = mkdtempSync(join(tmpdir(), "nlm-offdisk-refuse-src-"));
+    const dst = mkdtempSync(join(tmpdir(), "nlm-offdisk-refuse-dst-"));
+    try {
+      makeDb(join(src, "canonical-202001010000.sqlite"), "ancient");
+      age(join(src, "canonical-202001010000.sqlite"), 365);
+      const names = [
+        "canonical-202612030000.sqlite",
+        "canonical-202612040000.sqlite",
+        "canonical-202612050000.sqlite",
+        "canonical-202612060000.sqlite",
+        "canonical-202612071200.sqlite",
+      ];
+      names.forEach((f, i) => {
+        makeDb(join(dst, f), f);
+        age(join(dst, f), names.length - i); // newest is 1d old → no copy due
+      });
+      const logs: string[] = [];
+      const res = await runWeeklyOffdiskCopy({
+        backupsDir: src,
+        targetDir: dst,
+        keep: 4,
+        logger: (m) => logs.push(m),
+        quickCheck: async () => ({ ok: false as const, error: "garbled page" }),
+      });
+      expect(res.copied).toBeNull();
+      expect(res.pruned).toEqual([]);
+      expect(res.refused).toMatch(/failed verification/);
+      expect(readdirSync(dst)).toHaveLength(5);
+      expect(logs.some((l) => l.includes("weekly retention refused"))).toBe(true);
+    } finally {
+      rmSync(src, { recursive: true, force: true });
+      rmSync(dst, { recursive: true, force: true });
+    }
+  });
+
+  it("prunes to keep when the newest target copy verifies and no copy is due", async () => {
+    const src = mkdtempSync(join(tmpdir(), "nlm-offdisk-keep-src-"));
+    const dst = mkdtempSync(join(tmpdir(), "nlm-offdisk-keep-dst-"));
+    try {
+      makeDb(join(src, "canonical-202001010000.sqlite"), "ancient");
+      age(join(src, "canonical-202001010000.sqlite"), 365);
+      const names = [
+        "canonical-202612030000.sqlite",
+        "canonical-202612040000.sqlite",
+        "canonical-202612050000.sqlite",
+        "canonical-202612060000.sqlite",
+        "canonical-202612071200.sqlite",
+      ];
+      names.forEach((f, i) => {
+        makeDb(join(dst, f), f);
+        age(join(dst, f), names.length - i);
+      });
+      const logs: string[] = [];
+      const res = await runWeeklyOffdiskCopy({
+        backupsDir: src,
+        targetDir: dst,
+        keep: 4,
+        logger: (m) => logs.push(m),
+        quickCheck: async () => ({ ok: true as const }),
+      });
+      expect(res.copied).toBeNull();
+      expect(res.pruned).toEqual(["canonical-202612030000.sqlite"]);
+      expect(readdirSync(dst)).toHaveLength(4);
+      expect(logs.some((l) => l.includes("pruned off-disk copy canonical-202612030000.sqlite"))).toBe(true);
+    } finally {
+      rmSync(src, { recursive: true, force: true });
+      rmSync(dst, { recursive: true, force: true });
+    }
+  });
+
+  it("fails soft without creating anything when the volume is not mounted", async () => {
+    const root = mkdtempSync(join(tmpdir(), "nlm-offdisk-novol-"));
+    try {
+      const src = join(root, "src");
+      mkdirSync(src, { recursive: true });
+      makeDb(join(src, "canonical-202612071200.sqlite"), "new");
+      const target = join(root, "no-such-volume", "nlm");
+      const logs: string[] = [];
+      const res = await runWeeklyOffdiskCopy({ backupsDir: src, targetDir: target, logger: (m) => logs.push(m) });
+      expect(res.copied).toBeNull();
+      expect(res.skipped).toMatch(/not mounted/);
+      expect(res.pruned).toEqual([]);
+      expect(existsSync(target)).toBe(false);
+      expect(existsSync(join(root, "no-such-volume"))).toBe(false);
+      expect(logs.some((l) => l.includes("not mounted"))).toBe(true);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("copies nothing when there is no snapshot to copy", async () => {
     const src = mkdtempSync(join(tmpdir(), "nlm-offdisk-empty-"));
     const dst = mkdtempSync(join(tmpdir(), "nlm-offdisk-empty-dst-"));
     try {
-      const res = runWeeklyOffdiskCopy({ backupsDir: src, targetDir: dst, logger: () => {} });
+      const res = await runWeeklyOffdiskCopy({ backupsDir: src, targetDir: dst, logger: () => {} });
       expect(res.copied).toBeNull();
+      expect(res.pruned).toEqual([]);
     } finally {
       rmSync(src, { recursive: true, force: true });
       rmSync(dst, { recursive: true, force: true });
@@ -215,8 +425,33 @@ describe("weekly off-disk copy", () => {
   });
 });
 
+function makeDb(path: string, label: string): void {
+  const db = new Database(path);
+  db.exec("CREATE TABLE t (a TEXT)");
+  db.prepare("INSERT INTO t VALUES (?)").run(label);
+  db.close();
+}
+
+function age(path: string, daysAgo: number): void {
+  const t = new Date(Date.now() - daysAgo * 86_400_000);
+  utimesSync(path, t, t);
+}
+
 describe("defaults", () => {
   it("pre-deploy window is 7 days", () => {
     expect(PREDEPLOY_KEEP_DAYS_DEFAULT).toBe(7);
+  });
+
+  it("removeWithSidecars removes the file and its sidecars, nothing else", () => {
+    const dir = mkdtempSync(join(tmpdir(), "nlm-sidecar-"));
+    try {
+      for (const f of ["work.sqlite.partial", "work.sqlite.partial-shm", "work.sqlite.partial-wal", "keep.sqlite"]) {
+        writeFileSync(join(dir, f), "x");
+      }
+      removeWithSidecars(join(dir, "work.sqlite.partial"));
+      expect(readdirSync(dir)).toEqual(["keep.sqlite"]);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });

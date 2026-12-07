@@ -36,7 +36,7 @@ import { chmodSync, mkdirSync, readdirSync, renameSync, rmSync, statSync, writeF
 import { basename, dirname, join } from "node:path";
 import { backupDir } from "./backup-rotation.js";
 import { runQuickCheckOnFile, type BackupCheckResult } from "./backup-check.js";
-import { offdiskDir, runPredeployRetention, runWeeklyOffdiskCopy } from "./predeploy-retention.js";
+import { offdiskDir, removeWithSidecars, runPredeployRetention, runWeeklyOffdiskCopy, weeklyKeep } from "./predeploy-retention.js";
 
 /** This job's own outputs. The older date-stamped canonical-YYYY-MM-DD.sqlite
  *  snapshots from `nlm backup` share the retention window (see
@@ -228,7 +228,7 @@ export async function runScheduledBackup(deps: BackupRunDeps): Promise<BackupRun
   const name = `canonical-${backupStampUTC(nowFn())}.sqlite`;
   const dest = join(dir, name);
   const partial = `${dest}.partial`;
-  rmSync(partial, { force: true }); // stale partial from a killed pass; any existing verified final stays until the replacement is verified
+  removeWithSidecars(partial); // stale partial from a killed pass; any existing verified final stays until the replacement is verified
   // better-sqlite3's Online Backup API: copies in pages and yields the
   // event loop between steps by default — the whole point of using it here.
   // The copy lands on the .partial name; renameSync replaces a same-minute
@@ -240,7 +240,7 @@ export async function runScheduledBackup(deps: BackupRunDeps): Promise<BackupRun
     // Mid-copy failure (ENOSPC is the case this whole feature targets):
     // the half-written file must not outlive the pass, or it reads as a
     // fresh snapshot to the next one.
-    rmSync(partial, { force: true });
+    removeWithSidecars(partial);
     const reason = e instanceof Error ? e.message : String(e);
     log(`[backup] ERROR ${name}: copy failed: ${reason} (existing snapshots kept)`);
     return { status: "failed", reason };
@@ -265,12 +265,15 @@ export async function runScheduledBackup(deps: BackupRunDeps): Promise<BackupRun
     ...(check.error !== undefined ? { error: check.error } : {}),
   });
   if (!check.ok) {
-    rmSync(partial, { force: true });
+    removeWithSidecars(partial);
     log(`[backup] ERROR quick_check FAILED on ${name}: ${check.error ?? "unknown"}`);
     log(`[backup] ${name} ${mib(bytes)} in ${ms}ms check=FAILED pruned=0 (snapshot discarded, everything kept)`);
     return { status: "failed", bytes, ms, integrityOk: false, reason: check.error ?? "quick_check failed" };
   }
   renameSync(partial, dest);
+  // The check may have left sidecars next to the temp name; the promoted
+  // final must stand alone.
+  removeWithSidecars(partial);
   // Rotation runs only once the replacement is verified and promoted: a
   // failed pass (above) keeps every existing snapshot rather than trading
   // known-good copies for nothing.
@@ -297,7 +300,7 @@ export async function runScheduledBackup(deps: BackupRunDeps): Promise<BackupRun
   const weeklyDir = offdiskDir(env);
   if (weeklyDir !== null) {
     try {
-      runWeeklyOffdiskCopy({ backupsDir: dir, targetDir: weeklyDir, logger: log });
+      await runWeeklyOffdiskCopy({ backupsDir: dir, targetDir: weeklyDir, keep: weeklyKeep(env), logger: log });
     } catch (e) {
       log(`[backup] WARN weekly off-disk copy skipped: ${e instanceof Error ? e.message : String(e)}`);
     }

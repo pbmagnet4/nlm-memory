@@ -32,8 +32,16 @@ themselves:
   deleted — shrinking the recovery window on top of a failed check is how
   a bad week becomes data loss. Every deletion is logged.
 - **Weekly off-disk copy**: when `NLM_BACKUP_WEEKLY_DIR` points at an
-  off-disk target (Promise RAID / NAS mount), the newest verified snapshot
-  is copied there at most once per 7 days. No target is configured in this
+  off-disk target (e.g. `/Volumes/Promise RAID/Backups/MSM5/nlm`), the
+  newest snapshot is copied at most once per 7 days — atomically (temp
+  name, then rename after quick_check passes, so a half-written copy is
+  never counted) — and the target keeps the newest `NLM_BACKUP_WEEKLY_KEEP`
+  (default 4) verified copies; older ones are deleted with a log line each.
+  A failed copy or failed verification discards the temp, keeps every
+  existing copy, and prunes nothing; pruning without a fresh verified copy
+  re-verifies the newest target copy first and refuses on failure. A missing
+  target parent means the volume is not mounted: the run fails soft without
+  creating directories on the root volume. No target is configured in this
   repo — set the env value to the mounted path rather than inventing one;
   same-disk snapshots protect against bad migrations, not disk loss.
 
@@ -44,6 +52,7 @@ themselves:
 - `NLM_BACKUP_KEEP` — nightly snapshots kept locally (default 3).
 - `NLM_PREDEPLOY_KEEP_DAYS` — pre-deploy copy age-out (default 7).
 - `NLM_BACKUP_WEEKLY_DIR` — off-disk weekly target dir (unset by default).
+- `NLM_BACKUP_WEEKLY_KEEP` — verified copies kept off-disk (default 4).
 
 `nlm restore` is non-destructive: it validates the snapshot (integrity check +
 required tables), copies it to a pending slot, and the next `nlm restart`

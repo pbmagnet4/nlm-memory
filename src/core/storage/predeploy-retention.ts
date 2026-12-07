@@ -20,8 +20,9 @@
  * verified snapshot is copied only when the target holds nothing fresher.
  */
 
-import { copyFileSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync } from "node:fs";
-import { basename, join } from "node:path";
+import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync } from "node:fs";
+import { basename, dirname, join } from "node:path";
+import { runQuickCheckOnFile, type BackupCheckResult } from "./backup-check.js";
 import { pickNewestBackup } from "./restore-drill.js";
 
 export const PREDEPLOY_KEEP_DAYS_DEFAULT = 7;
@@ -176,48 +177,158 @@ export function offdiskDir(env: NodeJS.ProcessEnv): string | null {
   return raw === "" ? null : raw;
 }
 
+export const WEEKLY_KEEP_DEFAULT = 4;
+
+/** How many verified copies to keep in the off-disk target. */
+export function weeklyKeep(env: NodeJS.ProcessEnv): number {
+  const n = Number.parseInt(env["NLM_BACKUP_WEEKLY_KEEP"] ?? "", 10);
+  return Number.isFinite(n) && n >= 1 ? n : WEEKLY_KEEP_DEFAULT;
+}
+
 export interface WeeklyCopyResult {
   readonly copied: string | null;
   readonly skipped: string;
+  readonly pruned: ReadonlyArray<string>;
+  /** Set when pruning was refused for a reason worth surfacing. */
+  readonly refused?: string;
+}
+
+function errText(e: unknown): string {
+  return e instanceof Error ? e.message : String(e);
+}
+
+/**
+ * Remove a working file plus the `-shm`/`-wal` sidecars a check or copy
+ * may have left next to it. Verified finals are promoted by rename, so a
+ * sidecar is never a valid snapshot on its own.
+ */
+export function removeWithSidecars(p: string): void {
+  for (const f of [p, `${p}-shm`, `${p}-wal`]) rmSync(f, { force: true });
 }
 
 /**
  * Copy the newest snapshot into the off-disk target when it holds nothing
- * fresher than 7 days. Creates the target dir. Never throws: callers treat
- * this as best-effort next to the local backup.
+ * fresher than 7 days, then enforce retention: the newest `keep` verified
+ * copies survive, older ones are deleted and each deletion is logged.
+ *
+ * Safety, in order: a missing target parent means the volume is not
+ * mounted — fail soft without creating directories on the root volume; the
+ * copy lands on a temp name and is promoted by rename only after
+ * quick_check passes, so a half-written copy is never counted (the temp
+ * name matches neither the snapshot pattern nor a future prune); a failed
+ * copy or a failed verification discards the temp, keeps every existing
+ * copy, and prunes nothing; pruning without a fresh verified copy first
+ * re-verifies the newest target copy and refuses when that check fails.
+ * Never throws: callers treat this as best-effort next to the local backup.
  */
-export function runWeeklyOffdiskCopy(opts: {
+export async function runWeeklyOffdiskCopy(opts: {
   readonly backupsDir: string;
   readonly targetDir: string;
+  readonly keep?: number;
   readonly nowMs?: number;
   readonly logger?: (msg: string) => void;
-}): WeeklyCopyResult {
+  readonly quickCheck?: (file: string) => Promise<BackupCheckResult>;
+  readonly copyFile?: (src: string, dst: string) => void;
+}): Promise<WeeklyCopyResult> {
   const log = opts.logger ?? ((m: string) => console.error(m));
   const nowMs = opts.nowMs ?? Date.now();
-  const newest = pickNewestBackup(opts.backupsDir);
-  if (!newest) return { copied: null, skipped: "no snapshots to copy" };
-  mkdirSync(opts.targetDir, { recursive: true });
-  let targetNames: string[];
-  try {
-    targetNames = readdirSync(opts.targetDir).filter((f) => SNAPSHOT_RE.test(f));
-  } catch {
-    targetNames = [];
+  const keep = opts.keep ?? WEEKLY_KEEP_DEFAULT;
+  const quickCheck = opts.quickCheck ?? runQuickCheckOnFile;
+  const copyFile = opts.copyFile ?? copyFileSync;
+  if (!existsSync(dirname(opts.targetDir))) {
+    const skipped = `off-disk target volume not mounted (parent missing): ${opts.targetDir}`;
+    log(`[backup] WARN weekly off-disk copy skipped: ${skipped}`);
+    return { copied: null, skipped, pruned: [] };
   }
-  let freshest = 0;
-  for (const f of targetNames) {
+  mkdirSync(opts.targetDir, { recursive: true });
+  // Stale temps from an interrupted pass are never valid copies.
+  for (const f of readdirSync(opts.targetDir)) {
+    if (/\.partial(-shm|-wal)?$/.test(f)) removeWithSidecars(join(opts.targetDir, f));
+  }
+  const snapshots = (): { name: string; mtimeMs: number }[] => {
+    let names: string[];
     try {
-      freshest = Math.max(freshest, statSync(join(opts.targetDir, f)).mtimeMs);
+      names = readdirSync(opts.targetDir).filter((f) => SNAPSHOT_RE.test(f));
     } catch {
-      // A file that vanished mid-listing is not fresh evidence.
+      return [];
+    }
+    const out: { name: string; mtimeMs: number }[] = [];
+    for (const n of names) {
+      try {
+        out.push({ name: n, mtimeMs: statSync(join(opts.targetDir, n)).mtimeMs });
+      } catch {
+        // A file that vanished mid-listing is not fresh evidence.
+      }
+    }
+    return out.sort((a, b) => b.mtimeMs - a.mtimeMs || (a.name < b.name ? -1 : 1));
+  };
+  const newest = pickNewestBackup(opts.backupsDir);
+  if (!newest) return { copied: null, skipped: "no snapshots to copy", pruned: [] };
+  const existing = snapshots();
+  const freshest = existing.length > 0 ? existing[0]!.mtimeMs : 0;
+  let copied: string | null = null;
+  if (nowMs - freshest >= WEEKLY_COPY_INTERVAL_MS) {
+    const name = basename(newest);
+    const temp = join(opts.targetDir, `${name}.partial`);
+    try {
+      copyFile(newest, temp);
+    } catch (e) {
+      removeWithSidecars(temp);
+      const skipped = `copy failed: ${errText(e)} (existing copies kept, nothing pruned)`;
+      log(`[backup] WARN weekly off-disk copy skipped: ${skipped}`);
+      return { copied: null, skipped, pruned: [] };
+    }
+    let check: BackupCheckResult;
+    try {
+      check = await quickCheck(temp);
+    } catch (e) {
+      check = { ok: false, error: errText(e) };
+    }
+    if (!check.ok) {
+      removeWithSidecars(temp);
+      const skipped =
+        `verification FAILED on ${name}: ${check.error ?? "unknown"} (copy discarded, existing copies kept, nothing pruned)`;
+      log(`[backup] ERROR weekly off-disk copy ${skipped}`);
+      return { copied: null, skipped, pruned: [] };
+    }
+    renameSync(temp, join(opts.targetDir, name));
+    // The check may have left sidecars next to the temp name.
+    removeWithSidecars(temp);
+    copied = name;
+    log(`[backup] weekly off-disk copy ${name} → ${opts.targetDir}`);
+  }
+  const after = snapshots();
+  if (after.length <= keep) {
+    return { copied, skipped: copied ? "" : "off-disk target already fresh (<7d)", pruned: [] };
+  }
+  if (copied === null) {
+    // No fresh verified copy this run (keep was lowered or copies were
+    // dropped in by hand): prove the newest target copy is good before
+    // shrinking the window.
+    let check: BackupCheckResult;
+    try {
+      check = await quickCheck(join(opts.targetDir, after[0]!.name));
+    } catch (e) {
+      check = { ok: false, error: errText(e) };
+    }
+    if (!check.ok) {
+      const refused =
+        `weekly retention refused: newest off-disk copy failed verification (${check.error ?? "unknown"}) — keeping everything`;
+      log(`[backup] ERROR ${refused}`);
+      return {
+        copied,
+        skipped: "off-disk target already fresh (<7d)",
+        pruned: [],
+        refused,
+      };
     }
   }
-  if (nowMs - freshest < WEEKLY_COPY_INTERVAL_MS) {
-    return { copied: null, skipped: "off-disk target already fresh (<7d)" };
+  const victims = after.slice(keep).map((s) => s.name).sort();
+  for (const v of victims) {
+    rmSync(join(opts.targetDir, v), { force: true });
+    log(`[backup] pruned off-disk copy ${v}`);
   }
-  const name = basename(newest);
-  copyFileSync(newest, join(opts.targetDir, name));
-  log(`[backup] weekly off-disk copy ${name} → ${opts.targetDir}`);
-  return { copied: name, skipped: "" };
+  return { copied, skipped: copied ? "" : "off-disk target already fresh (<7d)", pruned: victims };
 }
 
 export { predeployKeepDays };

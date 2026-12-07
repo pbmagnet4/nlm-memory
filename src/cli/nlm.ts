@@ -62,7 +62,7 @@ import { listBackupDates, resolveBackup, runRollingBackup } from "../core/storag
 import { backupDir } from "../core/storage/backup-rotation.js";
 import { backupIntervalMs, nextScheduledBackupDelayMs, runScheduledBackup, scheduledBackupEnabled } from "../core/storage/scheduled-backup.js";
 import { pickNewestBackup, runRestoreDrill } from "../core/storage/restore-drill.js";
-import { offdiskDir, runPredeployRetention, runWeeklyOffdiskCopy } from "../core/storage/predeploy-retention.js";
+import { offdiskDir, runPredeployRetention, runWeeklyOffdiskCopy, weeklyKeep } from "../core/storage/predeploy-retention.js";
 import { createDiskGuard } from "../core/health/disk-guard.js";
 import { fileBackedDbPath } from "../core/storage/one-shot-worker.js";
 import { createWalPredrainer, WAL_PREDRAIN_CHECK_INTERVAL_MS } from "../core/storage/wal-predrain.js";
@@ -3718,9 +3718,17 @@ const backupCommand = program
       if (pre.refused) console.log(pre.refused);
       const weeklyDir = offdiskDir(process.env);
       if (weeklyDir !== null) {
-        const weekly = runWeeklyOffdiskCopy({ backupsDir: backupDir(dbPath()), targetDir: weeklyDir });
+        const weekly = await runWeeklyOffdiskCopy({
+          backupsDir: backupDir(dbPath()),
+          targetDir: weeklyDir,
+          keep: weeklyKeep(process.env),
+        });
         if (weekly.copied) console.log(`Weekly off-disk copy: ${weekly.copied} → ${weeklyDir}`);
         else console.log(`Weekly off-disk copy skipped: ${weekly.skipped}`);
+        if (weekly.pruned.length > 0) {
+          console.log(`Pruned ${weekly.pruned.length} off-disk ${weekly.pruned.length === 1 ? "copy" : "copies"} (keeping newest ${weeklyKeep(process.env)})`);
+        }
+        if (weekly.refused) console.log(weekly.refused);
       }
     } finally {
       await storage.close();
