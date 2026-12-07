@@ -3520,17 +3520,27 @@ program
   .description("Check database integrity invariants and install/runtime health, optionally repair safe violations")
   .option("--fix", "repair mechanically safe violations: delete self-loop edges (I1), restore orphaned superseded/replaced sessions to closed (I2), delete ghost fact embeddings (I7), delete map-less chunk vectors (I7b-1), collapse unattributed conflicting facts under the newest (I5a), re-evaluate facts whose superseding fact no longer exists (I5b); without --fix the I5a collapses are listed, not applied")
   .option("--override-guard", "allow the ghost-embedding repair past the sweep guard")
+  .option("--prune-stale-all", "allow the stale adapter_state prune past the 50%-per-source cap")
   .action(async (opts) => {
     const storage = await buildStorage(dbPath());
+    // Enabled registry roots for the stale prune: a state row is only
+    // prunable when its source root exists and is readable.
+    const staleSources = (await storage.sources.list(DEFAULT_TEAM_ID))
+      .filter((s) => s.enabled && s.pathOrUrl)
+      .map((s) => ({
+        adapterName: s.kind === "jsonl-generic" ? `jsonl:${s.name}` : s.kind,
+        root: s.pathOrUrl as string,
+      }));
+    const pruneStaleAll = Boolean(opts.pruneStaleAll);
     let violations;
     let fixReport;
     let stuckChunks: StuckChunk[];
     try {
       if (opts.fix) {
         if (storage instanceof PgStorage) {
-          fixReport = await applyFixOnPg(storage.pgPool());
+          fixReport = await applyFixOnPg(storage.pgPool(), { overrideGuard: Boolean(opts.overrideGuard), staleSources, pruneStaleAll });
         } else {
-          fixReport = applyFixOnSqlite((storage as SqliteStorage).rawDb(), { overrideGuard: Boolean(opts.overrideGuard) });
+          fixReport = applyFixOnSqlite((storage as SqliteStorage).rawDb(), { overrideGuard: Boolean(opts.overrideGuard), staleSources, pruneStaleAll });
         }
         for (const line of fixReportLines(fixReport)) console.log(line);
       } else {
@@ -3538,11 +3548,14 @@ program
         for (const r of plan) console.log(conflictRepairLine("would fix I5a (--fix): supersede", r));
         const dangling = storage instanceof PgStorage ? await planDanglingRepairsOnPg(storage.pgPool()) : planDanglingRepairsOnSqlite((storage as SqliteStorage).rawDb());
         for (const r of dangling) console.log(danglingRepairLine("would fix I5b (--fix):", r));
-        const stale = storage instanceof PgStorage ? await planStaleAdapterStatePruneOnPg(storage.pgPool()) : planStaleAdapterStatePrune((storage as SqliteStorage).rawDb());
-        if (stale.length > 0) {
-          console.log(`would prune ${stale.length} stale adapter_state row(s) (--fix): source whose file and directory are both gone`);
-          for (const r of stale.slice(0, 5)) console.log(`  ${r.adapterName} ${r.sourcePath}`);
+        const stale = storage instanceof PgStorage
+          ? await planStaleAdapterStatePruneOnPg(storage.pgPool(), { sources: staleSources, pruneStaleAll })
+          : planStaleAdapterStatePrune((storage as SqliteStorage).rawDb(), { sources: staleSources, pruneStaleAll });
+        if (stale.prunable.length > 0) {
+          console.log(`would prune ${stale.prunable.length} stale adapter_state row(s) (--fix): source whose file and directory are both gone`);
+          for (const r of stale.prunable.slice(0, 5)) console.log(`  ${r.adapterName} ${r.sourcePath}`);
         }
+        for (const s of stale.skipped) console.log(`would skip stale prune: ${s.detail}`);
       }
       if (storage instanceof PgStorage) {
         violations = await runChecksOnPg(storage.pgPool());

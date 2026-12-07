@@ -23,7 +23,7 @@
  *       only; a dropped embedding leaves a fact keyword-only, T732)
  */
 
-import { existsSync } from "node:fs";
+import { accessSync, constants as fsConstants, existsSync } from "node:fs";
 import { dirname } from "node:path";
 import type Database from "better-sqlite3";
 import type { Pool } from "pg";
@@ -776,30 +776,199 @@ const SQL_STALE_ADAPTER_STATE = `
   FROM adapter_state
 `;
 
+/** One enabled registry source a state row can belong to. */
+export interface StalePruneSource {
+  /** adapter_state.adapter_name served (`jsonl:<name>` for generic sources). */
+  readonly adapterName: string;
+  /** sources.path_or_url. */
+  readonly root: string;
+}
+
+export type StalePruneSkipReason = "root-unavailable" | "claimed" | "over-cap";
+
+export interface StalePruneSkip {
+  /** Source root or orphan old root this decision covers. */
+  readonly root: string;
+  readonly reason: StalePruneSkipReason;
+  /** Human line for doctor output. */
+  readonly detail: string;
+  /** Candidate rows left in place by this decision. */
+  readonly rows: number;
+}
+
+export interface StalePrunePlan {
+  readonly prunable: StaleAdapterStateRow[];
+  readonly skipped: StalePruneSkip[];
+}
+
+export interface StalePruneOptions {
+  /** Enabled registry sources; rows matching none are treated as orphans. */
+  readonly sources: ReadonlyArray<StalePruneSource>;
+  /** `--prune-stale-all`: bypass the per-source share cap. */
+  readonly pruneStaleAll?: boolean;
+  /** Max prunable share of a source's rows without the flag. Default 0.5. */
+  readonly maxShare?: number;
+  readonly pathExists?: (p: string) => boolean;
+  readonly pathReadable?: (p: string) => boolean;
+}
+
+/** Per-source prune cap: past this share of a source's rows, a run without
+ * `--prune-stale-all` reports and skips the source instead of pruning it. */
+export const STALE_PRUNE_MAX_SHARE = 0.5;
+
+function defaultPathReadable(p: string): boolean {
+  try {
+    accessSync(p, fsConstants.R_OK);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** A state path belongs to a root when it is the root or lives under it;
+ * `::` covers DB-keyed sources (`<dbPath>::<sessionId>`). */
+function inSourceRoot(path: string, root: string): boolean {
+  return path === root || path.startsWith(`${root}/`) || path.startsWith(`${root}::`);
+}
+
+/** Highest missing ancestor: the "old root" of a tree that moved away. */
+function oldestMissingAncestor(path: string, exists: (p: string) => boolean): string {
+  let cur = dirname(path);
+  let oldest = cur;
+  while (!exists(cur)) {
+    oldest = cur;
+    const parent = dirname(cur);
+    if (parent === cur) break;
+    cur = parent;
+  }
+  return oldest;
+}
+
 function filterStaleAdapterState(
   rows: ReadonlyArray<{ adapter_name: string; source_path: string }>,
   pathExists: (p: string) => boolean = existsSync,
-): StaleAdapterStateRow[] {
-  return rows
-    .filter((r) => !pathExists(r.source_path) && !pathExists(dirname(r.source_path)))
-    .map((r) => ({ adapterName: r.adapter_name, sourcePath: r.source_path }));
+): Array<{ adapter_name: string; source_path: string }> {
+  return rows.filter((r) => !pathExists(r.source_path) && !pathExists(dirname(r.source_path)));
 }
 
 export function planStaleAdapterStatePrune(
   db: Database.Database,
-  pathExists: (p: string) => boolean = existsSync,
-): StaleAdapterStateRow[] {
-  return filterStaleAdapterState(db.prepare<[], { adapter_name: string; source_path: string }>(SQL_STALE_ADAPTER_STATE).all(), pathExists);
+  opts: StalePruneOptions,
+): StalePrunePlan {
+  return planStaleAdapterStatePruneForRows(
+    db.prepare<[], { adapter_name: string; source_path: string }>(SQL_STALE_ADAPTER_STATE).all(),
+    opts,
+  );
 }
 
 export async function planStaleAdapterStatePruneOnPg(
   pool: Pool,
-  pathExists: (p: string) => boolean = existsSync,
-): Promise<StaleAdapterStateRow[]> {
-  return filterStaleAdapterState(
+  opts: StalePruneOptions,
+): Promise<StalePrunePlan> {
+  return planStaleAdapterStatePruneForRows(
     (await pool.query<{ adapter_name: string; source_path: string }>(SQL_STALE_ADAPTER_STATE)).rows,
-    pathExists,
+    opts,
   );
+}
+
+function planStaleAdapterStatePruneForRows(
+  rows: ReadonlyArray<{ adapter_name: string; source_path: string }>,
+  opts: StalePruneOptions,
+): StalePrunePlan {
+  const exists = opts.pathExists ?? existsSync;
+  const readable = opts.pathReadable ?? defaultPathReadable;
+  const maxShare = opts.maxShare ?? STALE_PRUNE_MAX_SHARE;
+  const prunable: StaleAdapterStateRow[] = [];
+  const skipped: StalePruneSkip[] = [];
+
+  interface Group {
+    adapterName: string | null;
+    root: string;
+    members: StaleAdapterStateRow[];
+  }
+  const groups = new Map<string, Group>();
+  /** Groups skipped before the cap (root gone or claimed), with row counts. */
+  const earlySkips = new Map<string, { root: string; reason: StalePruneSkipReason; detail: string; rows: number }>();
+
+  const earlySkip = (key: string, skip: { root: string; reason: StalePruneSkipReason; detail: string }): void => {
+    const prev = earlySkips.get(key);
+    if (prev) prev.rows += 1;
+    else earlySkips.set(key, { ...skip, rows: 1 });
+  };
+
+  for (const r of filterStaleAdapterState(rows, exists)) {
+    const row = { adapterName: r.adapter_name, sourcePath: r.source_path };
+    const match = opts.sources.find(
+      (s) => s.adapterName === r.adapter_name && inSourceRoot(r.source_path, s.root),
+    );
+    if (match) {
+      let rootOk = true;
+      try {
+        rootOk = exists(match.root) && readable(match.root);
+      } catch {
+        rootOk = false;
+      }
+      if (!rootOk) {
+        earlySkip(`src:${match.adapterName}\0${match.root}`, {
+          root: match.root,
+          reason: "root-unavailable",
+          detail: `source root unavailable, not pruned: ${match.adapterName} ${match.root}`,
+        });
+        continue;
+      }
+      const key = `src:${match.adapterName}\0${match.root}`;
+      let g = groups.get(key);
+      if (!g) {
+        g = { adapterName: match.adapterName, root: match.root, members: [] };
+        groups.set(key, g);
+      }
+      g.members.push(row);
+    } else {
+      const oldRoot = oldestMissingAncestor(r.source_path, exists);
+      const claimed = opts.sources.some(
+        (s) => s.root === oldRoot || s.root.startsWith(`${oldRoot}/`),
+      );
+      if (claimed) {
+        earlySkip(`orphan:${oldRoot}`, {
+          root: oldRoot,
+          reason: "claimed",
+          detail: `old root claimed by an enabled source, not pruned: ${oldRoot}`,
+        });
+        continue;
+      }
+      const key = `orphan:${oldRoot}`;
+      let g = groups.get(key);
+      if (!g) {
+        g = { adapterName: null, root: oldRoot, members: [] };
+        groups.set(key, g);
+      }
+      g.members.push(row);
+    }
+  }
+
+  for (const s of earlySkips.values()) {
+    skipped.push({ ...s, detail: `${s.detail} (${s.rows} row(s))` });
+  }
+  for (const g of groups.values()) {
+    const total = rows.filter((r) =>
+      g.adapterName !== null
+        ? r.adapter_name === g.adapterName && inSourceRoot(r.source_path, g.root)
+        : r.source_path === g.root || r.source_path.startsWith(`${g.root}/`),
+    ).length;
+    const share = total === 0 ? 0 : g.members.length / total;
+    if (!opts.pruneStaleAll && share > maxShare) {
+      const scope = g.adapterName !== null ? `${g.adapterName} @ ${g.root}` : g.root;
+      skipped.push({
+        root: g.root,
+        reason: "over-cap",
+        detail: `over ${Math.round(maxShare * 100)}% cap, not pruned without --prune-stale-all: ${scope} (${Math.round(share * 100)}% of ${total} row(s))`,
+        rows: g.members.length,
+      });
+      continue;
+    }
+    prunable.push(...g.members);
+  }
+  return { prunable, skipped };
 }
 
 function deleteStaleAdapterState(
@@ -815,8 +984,10 @@ export interface FixReport {
   readonly deletedSelfLoops: number;
   readonly restoredToClosed: number;
   readonly deletedGhostEmbeddings: number;
-  /** Stale prior-workstation adapter_state rows pruned (file + dir both gone). */
+  /** Stale adapter_state rows pruned (file + dir both gone). */
   readonly prunedStaleAdapterState: number;
+  /** Sources left in place by the stale prune (missing root, claim, or cap). */
+  readonly staleSkipped: ReadonlyArray<StalePruneSkip>;
   /** Dangling superseded_by pointers re-evaluated (I5b). */
   readonly repairedDangling: ReadonlyArray<DanglingRepair>;
   /** I5a groups collapsed under their newest fact. */
@@ -832,6 +1003,10 @@ export interface FixReport {
 export interface FixGuardOptions {
   readonly overrideGuard?: boolean;
   readonly auditPath?: string;
+  /** Enabled registry sources for the stale prune (rows matching none are orphans). */
+  readonly staleSources?: ReadonlyArray<StalePruneSource>;
+  /** `--prune-stale-all`: bypass the per-source stale-prune share cap. */
+  readonly pruneStaleAll?: boolean;
 }
 
 export function applyFixOnSqlite(db: Database.Database, guard: FixGuardOptions = {}): FixReport {
@@ -937,10 +1112,16 @@ export function applyFixOnSqlite(db: Database.Database, guard: FixGuardOptions =
     }
   })();
 
-  // T3331: prior-workstation adapter_state rows whose tree is gone on this host.
+  // T3331: adapter_state rows whose whole tree is gone on this host. Rows
+  // whose registered source root is missing, claimed, or over the share cap
+  // stay (see skipped); the nightly sweep only prunes small safe fractions.
+  const stalePlan = planStaleAdapterStatePrune(db, {
+    sources: guard.staleSources ?? [],
+    ...(guard.pruneStaleAll ? { pruneStaleAll: true as const } : {}),
+  });
   const delStale = db.prepare("DELETE FROM adapter_state WHERE adapter_name = ? AND source_path = ?");
   const prunedStaleAdapterState = deleteStaleAdapterState(
-    planStaleAdapterStatePrune(db),
+    stalePlan.prunable,
     (adapterName, sourcePath) => Number(delStale.run(adapterName, sourcePath).changes),
   );
 
@@ -950,6 +1131,7 @@ export function applyFixOnSqlite(db: Database.Database, guard: FixGuardOptions =
     deletedGhostEmbeddings,
     deletedOrphanChunkIds,
     prunedStaleAdapterState,
+    staleSkipped: stalePlan.skipped,
     supersededConflicts,
     repairedDangling,
     ...(ghostDecision.mode === "refused" ? { ghostGuardRefusal: ghostDecision.reason } : {}),
@@ -957,7 +1139,7 @@ export function applyFixOnSqlite(db: Database.Database, guard: FixGuardOptions =
   };
 }
 
-export async function applyFixOnPg(pool: Pool): Promise<FixReport> {
+export async function applyFixOnPg(pool: Pool, guard: FixGuardOptions = {}): Promise<FixReport> {
   const deleteResult = await pool.query(
     "DELETE FROM session_edges WHERE from_session = to_session",
   );
@@ -1007,9 +1189,12 @@ export async function applyFixOnPg(pool: Pool): Promise<FixReport> {
   }
 
   // T3331: same stale-row prune as the SQLite path.
-  const stale = await planStaleAdapterStatePruneOnPg(pool);
+  const stalePlan = await planStaleAdapterStatePruneOnPg(pool, {
+    sources: guard.staleSources ?? [],
+    ...(guard.pruneStaleAll ? { pruneStaleAll: true as const } : {}),
+  });
   let prunedStaleAdapterState = 0;
-  for (const r of stale) {
+  for (const r of stalePlan.prunable) {
     const del = await pool.query(
       "DELETE FROM adapter_state WHERE adapter_name = $1 AND source_path = $2",
       [r.adapterName, r.sourcePath],
@@ -1023,6 +1208,7 @@ export async function applyFixOnPg(pool: Pool): Promise<FixReport> {
     deletedGhostEmbeddings: ghostEmbResult.rowCount ?? 0,
     deletedOrphanChunkIds: orphanChunks.rows.map((r) => r.chunk_id),
     prunedStaleAdapterState,
+    staleSkipped: stalePlan.skipped,
     supersededConflicts,
     repairedDangling,
   };

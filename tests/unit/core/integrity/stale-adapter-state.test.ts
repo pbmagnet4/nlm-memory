@@ -63,15 +63,16 @@ describe("stale adapter_state prune", () => {
   it("plans exactly the rows whose file and dir are both gone", () => {
     const db = storage.sessions.rawDb();
     const s = seed();
-    const plan = planStaleAdapterStatePrune(db);
-    expect(plan.map((r) => r.sourcePath).sort()).toEqual(s.prunable.sort());
-    for (const r of plan) expect(r).toMatchObject({ adapterName: "claude-code" });
+    const plan = planStaleAdapterStatePrune(db, { sources: [], pruneStaleAll: true });
+    expect(plan.prunable.map((r) => r.sourcePath).sort()).toEqual(s.prunable.sort());
+    expect(plan.skipped).toEqual([]);
+    for (const r of plan.prunable) expect(r).toMatchObject({ adapterName: "claude-code" });
   });
 
   it("--fix deletes the planned rows and reports the count", () => {
     const db = storage.sessions.rawDb();
     const s = seed();
-    const report = applyFixOnSqlite(db, {});
+    const report = applyFixOnSqlite(db, { staleSources: [], pruneStaleAll: true });
     expect(report.prunedStaleAdapterState).toBe(2);
     const remaining = db
       .prepare<[], { source_path: string }>("SELECT source_path FROM adapter_state")
@@ -85,9 +86,83 @@ describe("stale adapter_state prune", () => {
   it("leaves everything when nothing is stale", () => {
     const db = storage.sessions.rawDb();
     const before = db.prepare("SELECT COUNT(*) AS n FROM adapter_state").get();
-    const report = applyFixOnSqlite(db, {});
+    const report = applyFixOnSqlite(db, { staleSources: [], pruneStaleAll: true });
     expect(report.prunedStaleAdapterState).toBe(0);
     expect(db.prepare("SELECT COUNT(*) AS n FROM adapter_state").get()).toEqual(before);
     expect(fixReportLines(report).join("\n")).not.toContain("stale adapter_state");
+  });
+
+  it("skips a source whose registered root is missing and says so", () => {
+    const db = storage.sessions.rawDb();
+    const missing = join(tmp, "unmounted");
+    const gone = join(missing, "proj", "s.jsonl");
+    recordFailed(db, "claude-code", gone, 100);
+    const plan = planStaleAdapterStatePrune(db, {
+      sources: [{ adapterName: "claude-code", root: missing }],
+      pruneStaleAll: true,
+    });
+    expect(plan.prunable).toEqual([]);
+    expect(plan.skipped).toHaveLength(1);
+    expect(plan.skipped[0]).toMatchObject({
+      reason: "root-unavailable",
+      rows: 1,
+    });
+    expect(plan.skipped[0]?.detail).toContain("not pruned");
+    const report = applyFixOnSqlite(
+      db,
+      { staleSources: [{ adapterName: "claude-code", root: missing }], pruneStaleAll: true },
+    );
+    expect(report.prunedStaleAdapterState).toBe(0);
+    expect(report.staleSkipped).toHaveLength(1);
+  });
+
+  it("skips a source whose root is unreadable even when it exists", () => {
+    const db = storage.sessions.rawDb();
+    const root = join(tmp, "live-root");
+    mkdirSync(root, { recursive: true });
+    const gone = join(root, "sub", "gone.jsonl");
+    recordFailed(db, "claude-code", gone, 100);
+    const plan = planStaleAdapterStatePrune(db, {
+      sources: [{ adapterName: "claude-code", root }],
+      pruneStaleAll: true,
+      pathReadable: () => false,
+    });
+    expect(plan.prunable).toEqual([]);
+    expect(plan.skipped[0]).toMatchObject({ reason: "root-unavailable" });
+  });
+
+  it("caps a source past the share threshold unless the flag is passed", () => {
+    const db = storage.sessions.rawDb();
+    const root = join(tmp, "live-root");
+    mkdirSync(root, { recursive: true });
+    const live = join(root, "here.jsonl");
+    writeFileSync(live, "{}\n");
+    // 2 dead of 3 rows in this source = 67% > 50% (sub/ is gone outright).
+    recordFailed(db, "claude-code", join(root, "sub", "gone-a.jsonl"), 10);
+    recordFailed(db, "claude-code", join(root, "sub", "gone-b.jsonl"), 10);
+    recordClassified(db, "claude-code", live, "sess_live", 3);
+    const sources = [{ adapterName: "claude-code", root }];
+    const capped = planStaleAdapterStatePrune(db, { sources });
+    expect(capped.prunable).toEqual([]);
+    expect(capped.skipped[0]).toMatchObject({ reason: "over-cap", rows: 2 });
+    expect(capped.skipped[0]?.detail).toContain("--prune-stale-all");
+    const uncapped = planStaleAdapterStatePrune(db, { sources, pruneStaleAll: true });
+    expect(uncapped.prunable).toHaveLength(2);
+    expect(uncapped.skipped).toEqual([]);
+  });
+
+  it("does not prune an orphan old root claimed by an enabled source", () => {
+    const db = storage.sessions.rawDb();
+    const oldRoot = join(tmp, "old-root");
+    const gone = join(oldRoot, "s.jsonl");
+    recordFailed(db, "pi", gone, 10);
+    const plan = planStaleAdapterStatePrune(db, {
+      // No registered source serves pi paths, but an enabled source points
+      // inside the old tree: leave it alone.
+      sources: [{ adapterName: "pi", root: join(oldRoot, "sub") }],
+      pruneStaleAll: true,
+    });
+    expect(plan.prunable).toEqual([]);
+    expect(plan.skipped[0]).toMatchObject({ reason: "claimed" });
   });
 });
