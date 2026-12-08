@@ -346,38 +346,41 @@ describe("withActiveJob", () => {
 });
 
 describe("createStallAttributor", () => {
-  const at = (jobs: readonly string[], thresholdMs = 500) => {
+  // One path: the caller passes the window snapshot, so there is no default
+  // lookup for the line and the persisted record to disagree on.
+  const at = (thresholdMs = 500) => {
     const { lines, logger } = capture();
     return {
       lines,
-      attributor: createStallAttributor({ logger, thresholdMs, activeJobs: () => jobs }),
+      attributor: createStallAttributor({ logger, thresholdMs }),
     };
   };
 
   it("logs the block with the active jobs once it crosses the threshold", () => {
-    const { lines, attributor } = at(["scheduler-tick", "alert-health x2"]);
-    expect(attributor.observe(499)).toBe(false);
+    const { lines, attributor } = at();
+    expect(attributor.observe(499, ["scheduler-tick", "alert-health x2"])).toBe(false);
     expect(lines).toEqual([]);
-    expect(attributor.observe(501)).toBe(true);
+    expect(attributor.observe(501, ["scheduler-tick", "alert-health x2"])).toBe(true);
     expect(lines).toEqual(["[loop] stall 501ms during: scheduler-tick, alert-health x2"]);
     expect(attributor.attributedMs).toBe(501);
   });
 
   it("says so when no tracked job was on the loop", () => {
-    const { lines, attributor } = at([]);
-    expect(attributor.observe(14_046)).toBe(true);
+    const { lines, attributor } = at();
+    expect(attributor.observe(14_046, [])).toBe(true);
     expect(lines).toEqual(["[loop] stall 14046ms during: no tracked job"]);
   });
 
   it("reports only the worst block of a window and re-arms on reset", () => {
-    const { lines, attributor } = at(["corpus-monitor"]);
-    expect(attributor.observe(1_662)).toBe(true);
-    expect(attributor.observe(900)).toBe(false); // quieter than what we already blamed
-    expect(attributor.observe(5_504)).toBe(true); // a worse second block
+    const { lines, attributor } = at();
+    const jobs = ["corpus-monitor"] as const;
+    expect(attributor.observe(1_662, [...jobs])).toBe(true);
+    expect(attributor.observe(900, [...jobs])).toBe(false); // quieter than what we already blamed
+    expect(attributor.observe(5_504, [...jobs])).toBe(true); // a worse second block
     expect(lines).toHaveLength(2);
     attributor.reset();
     expect(attributor.attributedMs).toBe(0);
-    expect(attributor.observe(600)).toBe(true);
+    expect(attributor.observe(600, [...jobs])).toBe(true);
     expect(lines).toHaveLength(3);
   });
 });
