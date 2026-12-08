@@ -295,16 +295,24 @@ export async function computeIngestLag(deps: IngestLagDeps, now: number = Date.n
   let totalUnreadable = 0;
   let oldestMs: number | null = null;
   for (const adapter of await deps.listAdapters()) {
-    const lag = await adapterLag(adapter, deps, now);
-    const agg = byName.get(adapter.name) ?? { pending: 0, parked: 0, unreadable: 0, oldestMs: null };
-    agg.pending += lag.pending;
-    agg.parked += lag.parked;
-    agg.unreadable += lag.unreadable;
-    if (lag.oldestMs !== null && (agg.oldestMs === null || lag.oldestMs < agg.oldestMs)) agg.oldestMs = lag.oldestMs;
-    byName.set(adapter.name, agg);
-    totalPending += lag.pending;
-    totalUnreadable += lag.unreadable;
-    if (lag.oldestMs !== null && (oldestMs === null || lag.oldestMs < oldestMs)) oldestMs = lag.oldestMs;
+    try {
+      const lag = await adapterLag(adapter, deps, now);
+      const agg = byName.get(adapter.name) ?? { pending: 0, parked: 0, unreadable: 0, oldestMs: null };
+      agg.pending += lag.pending;
+      agg.parked += lag.parked;
+      agg.unreadable += lag.unreadable;
+      if (lag.oldestMs !== null && (agg.oldestMs === null || lag.oldestMs < agg.oldestMs)) agg.oldestMs = lag.oldestMs;
+      byName.set(adapter.name, agg);
+      totalPending += lag.pending;
+      totalUnreadable += lag.unreadable;
+      if (lag.oldestMs !== null && (oldestMs === null || lag.oldestMs < oldestMs)) oldestMs = lag.oldestMs;
+    } finally {
+      // Adapters are built fresh per pass (listAdapters is called per
+      // computation so source changes apply). Pooled adapters boot a read
+      // worker on first statMany — close it or every pass leaks a worker
+      // thread plus its SQLite handle for the daemon's life.
+      await adapter.close?.();
+    }
   }
   const eligibleAt = (ms: number | null): number | null =>
     ms === null ? null : Math.max(0, now - (ms + idleMs));
