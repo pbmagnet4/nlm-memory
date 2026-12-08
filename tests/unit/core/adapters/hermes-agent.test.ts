@@ -6,7 +6,7 @@
  * temp file, then runs the adapter against it — same pattern as opencode.test.ts.
  */
 
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import Database from "better-sqlite3";
@@ -452,6 +452,58 @@ describe("HermesAgentAdapter off-loop reads (T3367)", () => {
       expect(chunk?.turnCount).toBe(50);
       expect(chunk?.text).toContain("message 0");
       expect(chunk?.text).toContain("message 49");
+    } finally {
+      await adapter.close();
+    }
+  });
+
+  it("discover throws on a corrupt DB instead of silently returning []", async () => {
+    // Regression guard: a programming error (or corrupt file) must surface so
+    // the scheduler logs `[scheduler] scanOnce error for hermes-agent` instead
+    // of ingesting nothing forever, the way the T3367/T3363 merge did.
+    writeFileSync(join(tmp, "junk.db"), "this is not a database");
+    const adapter = new HermesAgentAdapter({ dbPath: join(tmp, "junk.db") });
+    try {
+      await expect(adapter.discover()).rejects.toThrow();
+    } finally {
+      await adapter.close();
+    }
+  });
+
+  it("discover returns [] when the DB has no sessions table", async () => {
+    const empty = new Database(join(tmp, "empty.db"));
+    empty.exec("CREATE TABLE other (id TEXT)");
+    empty.close();
+
+    const adapter = new HermesAgentAdapter({ dbPath: join(tmp, "empty.db") });
+    try {
+      expect(await adapter.discover()).toEqual([]);
+    } finally {
+      await adapter.close();
+    }
+  });
+
+  it("parseSession throws on a corrupt DB instead of silently returning null", async () => {
+    writeFileSync(join(tmp, "junk2.db"), "this is not a database either");
+    const adapter = new HermesAgentAdapter({ dbPath: join(tmp, "junk2.db") });
+    try {
+      await expect(adapter.parseSession("whatever")).rejects.toThrow();
+    } finally {
+      await adapter.close();
+    }
+  });
+
+  it("parseSession returns null when the messages table is missing", async () => {
+    const partial = new Database(join(tmp, "partial.db"));
+    partial.exec(
+      "CREATE TABLE sessions (id TEXT PRIMARY KEY, source TEXT, title TEXT, started_at REAL, ended_at REAL)",
+    );
+    partial.prepare("INSERT INTO sessions (id) VALUES ('s1')").run();
+    partial.close();
+
+    const adapter = new HermesAgentAdapter({ dbPath: join(tmp, "partial.db") });
+    try {
+      expect(await adapter.parseSession("s1")).toBeNull();
     } finally {
       await adapter.close();
     }
