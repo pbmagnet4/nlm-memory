@@ -16,6 +16,7 @@ import type Database from "better-sqlite3";
 import type { SignalAggregationFilter, SignalStore } from "@ports/signal-store.js";
 import type { Signal, SignalKind, SignalOutcome } from "@shared/types.js";
 import { tenantClause } from "@core/tenancy/tenant-clause.js";
+import type { SqliteWriteWorker } from "./sqlite-write-worker.js";
 
 type SignalRow = {
   id: string;
@@ -41,7 +42,17 @@ const SCAN_CAP = 5000;
 export class SqliteSignalStore implements SignalStore {
   constructor(private readonly db: Database.Database) {}
 
+  /** T3401 follow-up: writer worker for user-facing writes (MCP
+   *  report_outcome, HTTP POST /api/signal). Wired by SqliteStorage.create
+   *  for file-backed handles; unset keeps the inline write. */
+  writeWorker?: SqliteWriteWorker | undefined;
+
   async insert(tenantId: string, signal: Signal): Promise<void> {
+    // T3401 follow-up: user-facing write — writer worker.
+    if (this.writeWorker) {
+      await this.writeWorker.call<void>("signals", "insert", [tenantId, signal]);
+      return;
+    }
     this.insertStmt().run(this.toRow(signal, tenantId));
   }
 

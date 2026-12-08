@@ -1,5 +1,6 @@
 import type Database from "better-sqlite3";
 import type { WorkstreamStore } from "@ports/workstream-store.js";
+import type { SqliteWriteWorker } from "./sqlite-write-worker.js";
 import { type Workstream, normalizeLabel } from "@core/workstream/model.js";
 import { tenantClause } from "@core/tenancy/tenant-clause.js";
 
@@ -19,6 +20,13 @@ function rowToWorkstream(r: WsRow): Workstream {
 
 export class SqliteWorkstreamStore implements WorkstreamStore {
   constructor(private readonly db: Database.Database) {}
+
+  /** T3401 follow-up: writer worker for user-facing writes (MCP
+   *  rename/retire/merge_workstream). Wired by SqliteStorage.create for
+   *  file-backed handles; unset keeps the inline write. Tick/classify
+   *  callers (bind.ts: create/touchLastSession/upsertEntities) stay on the
+   *  main connection — they run sequentially inside the tick. */
+  writeWorker?: SqliteWriteWorker | undefined;
 
   async create(tenantId: string, input: { id: string; label: string; scope: string | null }): Promise<Workstream> {
     this.db.prepare("INSERT INTO workstreams (id, label, scope, tenant_id) VALUES (?, ?, ?, ?)")
@@ -52,12 +60,22 @@ export class SqliteWorkstreamStore implements WorkstreamStore {
   }
 
   async setLabel(tenantId: string, id: string, label: string): Promise<void> {
+    // T3401 follow-up: user-facing write (MCP rename_workstream) — writer worker.
+    if (this.writeWorker) {
+      await this.writeWorker.call<void>("workstreams", "setLabel", [tenantId, id, label]);
+      return;
+    }
     const tc = tenantClause(tenantId);
     this.db.prepare(`UPDATE workstreams SET label = ?, updated_at = datetime('now') WHERE id = ? AND ${tc.sql}`)
       .run(label, id, tc.param);
   }
 
   async setStatus(tenantId: string, id: string, status: Workstream["status"]): Promise<void> {
+    // T3401 follow-up: user-facing write (MCP retire_workstream) — writer worker.
+    if (this.writeWorker) {
+      await this.writeWorker.call<void>("workstreams", "setStatus", [tenantId, id, status]);
+      return;
+    }
     const tc = tenantClause(tenantId);
     this.db.prepare(`UPDATE workstreams SET status = ?, updated_at = datetime('now') WHERE id = ? AND ${tc.sql}`)
       .run(status, id, tc.param);
@@ -69,6 +87,12 @@ export class SqliteWorkstreamStore implements WorkstreamStore {
    * no-op shape as an unrecognized id, matching pre-tenancy behavior).
    */
   async merge(tenantId: string, fromId: string, intoId: string): Promise<void> {
+    // T3401 follow-up: user-facing write (MCP merge_workstream) — writer
+    // worker. Whole-method routing keeps the 3-statement txn atomic.
+    if (this.writeWorker) {
+      await this.writeWorker.call<void>("workstreams", "merge", [tenantId, fromId, intoId]);
+      return;
+    }
     const tx = this.db.transaction(() => {
       const mergeTc = tenantClause(tenantId);
       this.db.prepare(

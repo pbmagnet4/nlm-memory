@@ -119,19 +119,26 @@ export class SqliteStorage implements Storage {
     sessions.writeWorker = writeWorker;
     const facts = new SqliteFactStore(db, reader);
     facts.readPool = readPool;
+    facts.writeWorker = writeWorker;
     const signals = new SqliteSignalStore(db);
+    signals.writeWorker = writeWorker;
     const exemplars = new SqliteCodeExemplarStore(db);
     const writingSamples = new SqliteWritingSampleStore(db, reader, { installScopeProvider: opts.installScopeProvider });
     const workstreams = new SqliteWorkstreamStore(db);
+    workstreams.writeWorker = writeWorker;
     const entities = new SqliteEntityStore(db);
     const learners = new SqliteLearnerStore(db);
+    learners.writeWorker = writeWorker;
     const embeddingConfig = new SqliteEmbeddingConfigStore(db);
     const sources = new SourceRegistry(db);
     const providers = new ProviderRegistry(db);
     const classifierSettings = new SqliteClassifierSettingsStore(db);
     const embedderSettings = new SqliteEmbedderSettingsStore(db);
     const teamTokens = new TeamTokenStore(db);
-    return new SqliteStorage(sessions, facts, signals, exemplars, writingSamples, workstreams, entities, learners, embeddingConfig, sources, providers, classifierSettings, embedderSettings, teamTokens);
+    const storage = new SqliteStorage(sessions, facts, signals, exemplars, writingSamples, workstreams, entities, learners, embeddingConfig, sources, providers, classifierSettings, embedderSettings, teamTokens);
+    // T3401 follow-up: route the session-start write through the writer too.
+    storage.nxtosSessionStarts.writeWorker = writeWorker;
+    return storage;
   }
 
   async init(): Promise<void> {

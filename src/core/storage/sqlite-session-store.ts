@@ -1414,6 +1414,13 @@ export class SqliteSessionStore implements SessionStore {
     predecessorId: string,
     successorId: string,
   ): Promise<void> {
+    // T3401 follow-up: user-facing write — run on the writer worker so a
+    // concurrent large insert cannot BUSY-fail it. Whole-method routing
+    // keeps the check-then-act txn atomic.
+    if (this.writeWorker) {
+      await this.writeWorker.call<void>("sessions", "markSuperseded", [tenantId, predecessorId, successorId]);
+      return;
+    }
     if (predecessorId === successorId) {
       throw new Error("A session cannot supersede itself");
     }
@@ -1522,6 +1529,11 @@ export class SqliteSessionStore implements SessionStore {
   }
 
   async setWorkstreamBinding(tenantId: string, sessionId: string, workstreamId: string | null, source: import("@core/workstream/model.js").BindingSource | null, confidence: number | null): Promise<void> {
+    // T3401 follow-up: user-facing write (MCP rebind_session) — writer worker.
+    if (this.writeWorker) {
+      await this.writeWorker.call<void>("sessions", "setWorkstreamBinding", [tenantId, sessionId, workstreamId, source, confidence]);
+      return;
+    }
     const tc = tenantClause(tenantId);
     this.db.prepare(
       `UPDATE sessions SET workstream_id = ?, binding_source = ?, binding_confidence = ?, updated_at = datetime('now') WHERE id = ? AND ${tc.sql}`,

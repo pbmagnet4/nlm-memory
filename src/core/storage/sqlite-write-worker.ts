@@ -28,8 +28,10 @@ import type { ResolvedRepositoryOrigin } from "./sqlite-property-store.js";
  * The worker connection sets a 30s busy_timeout (see the entry): it is the
  * second write connection in the process, so it waits out the main
  * connection's brief writes instead of failing with SQLITE_BUSY. The main
- * connection keeps no timeout: its writers stay fail-fast, and a sweep that
- * collides with a long insert retries on its next pass, as before.
+ * connection keeps no timeout (a timeout would block the loop): user-facing
+ * writes route through this worker via call() — one writer, no contention —
+ * while sweeps and classify persistence stay on the main connection and
+ * retry on their next pass, as before.
  */
 export interface InsertSessionWrite {
   readonly tenantId: string;
@@ -61,22 +63,49 @@ function snapshotWriterEnv(): WriterEnv {
   return env as WriterEnv;
 }
 
+/**
+ * Follow-up routing: user-facing SQLite writes that used to run on the main
+ * connection now run here, because with the insert txn on this second
+ * connection every main-connection write that collides with a large insert
+ * fails immediately with SQLITE_BUSY. Each entry names the worker-side store
+ * (or "actions" free functions) plus a method from its allowlist; the entry
+ * runs the exact same store code on its own connection, in one txn, so
+ * check-then-act methods keep their atomicity with no TOCTOU split.
+ */
+export type WriterCallTarget =
+  | "sessions"
+  | "facts"
+  | "signals"
+  | "workstreams"
+  | "learners"
+  | "nxtosStarts"
+  | "actions";
+
+export interface WriterCall {
+  readonly store: WriterCallTarget;
+  readonly method: string;
+  readonly args: readonly unknown[];
+}
+
 type WritePayload =
   | ({ readonly type: "insertSession" } & InsertSessionWrite & { readonly env: WriterEnv })
+  | ({ readonly type: "call" } & WriterCall & { readonly env: WriterEnv })
   | { readonly type: "ping" };
 
 interface QueuedOp {
   readonly payload: WritePayload;
-  readonly resolve: () => void;
+  readonly resolve: (value?: unknown) => void;
   readonly reject: (err: Error) => void;
 }
 
-type WriteReply = { readonly id: number; readonly ok: true } | { readonly id: number; readonly ok: false; readonly error: string };
+type WriteReply =
+  | { readonly id: number; readonly ok: true; readonly value?: unknown }
+  | { readonly id: number; readonly ok: false; readonly error: string };
 
 export class SqliteWriteWorker {
   private worker?: Worker | undefined;
   private nextId = 1;
-  private inflight?: { readonly id: number; readonly resolve: () => void; readonly reject: (err: Error) => void } | undefined;
+  private inflight?: { readonly id: number; readonly resolve: (value?: unknown) => void; readonly reject: (err: Error) => void } | undefined;
   private readonly queue: QueuedOp[] = [];
   private closed = false;
 
@@ -86,8 +115,16 @@ export class SqliteWriteWorker {
   ) {}
 
   /** Run insertSession's atomic txn on the writer thread. Serialized with all other ops. */
-  insertSession(op: InsertSessionWrite): Promise<void> {
-    return this.enqueue({ type: "insertSession", ...op, env: snapshotWriterEnv() });
+  async insertSession(op: InsertSessionWrite): Promise<void> {
+    await this.enqueue({ type: "insertSession", ...op, env: snapshotWriterEnv() });
+  }
+
+  /**
+   * Run one user-facing store write on the writer thread and return its
+   * value. Serialized with inserts: no SQLITE_BUSY, no loop block.
+   */
+  call<T>(store: WriterCallTarget, method: string, args: readonly unknown[]): Promise<T> {
+    return this.enqueue({ type: "call", store, method, args, env: snapshotWriterEnv() }) as Promise<T>;
   }
 
   /** Boot the worker and open its connection now (daemon start); best-effort. */
@@ -113,17 +150,17 @@ export class SqliteWriteWorker {
     await worker?.terminate();
   }
 
-  private enqueue(payload: WritePayload): Promise<void> {
+  private enqueue(payload: WritePayload): Promise<unknown> {
     if (this.closed) return Promise.reject(new Error("write worker closed"));
-    return new Promise<void>((resolve, reject) => {
+    return new Promise<unknown>((resolve, reject) => {
       this.queue.push({ payload, resolve, reject });
       this.drain();
     });
   }
 
-  private ping(): Promise<void> {
+  private async ping(): Promise<void> {
     // A no-op round trip that forces boot + open before the first real write.
-    return this.enqueue({ type: "ping" });
+    await this.enqueue({ type: "ping" });
   }
 
   private spawn(): Worker {
@@ -135,7 +172,7 @@ export class SqliteWriteWorker {
       const current = this.inflight;
       if (!current || current.id !== reply.id) return;
       this.inflight = undefined;
-      if (reply.ok) current.resolve();
+      if (reply.ok) current.resolve(reply.value);
       else current.reject(new Error(reply.error));
       this.drain();
     });
