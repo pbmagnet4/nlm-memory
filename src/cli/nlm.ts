@@ -3710,26 +3710,37 @@ const backupCommand = program
       console.log(`Wrote ${result.written} (${(result.bytes / 1_048_576).toFixed(1)} MiB)`);
       if (result.pruned.length > 0) console.log(`Pruned ${result.pruned.length} snapshot(s) older than ${retention}d`);
       // T3201: the backup job enforces the pre-deploy policy itself —
-      // bak-* copies older than 7d go, the newest always stays, and a
-      // failed verification refuses everything. Then the weekly off-disk
-      // copy when NLM_BACKUP_WEEKLY_DIR is configured.
-      const pre = runPredeployRetention(dirname(dbPath()), { keepDays: predeployKeepDays(process.env) });
-      if (pre.pruned.length > 0) console.log(`Pruned ${pre.pruned.length} pre-deploy ${pre.pruned.length === 1 ? "copy" : "copies"} older than 7d (newest kept)`);
-      if (pre.refused) console.log(pre.refused);
+      // expired bak-* groups go, the newest always stays, and anything but
+      // a verified ok:true integrity record refuses everything. Retention
+      // is best-effort here: a failure logs WARN and the written snapshot
+      // still stands. Then the weekly off-disk copy when
+      // NLM_BACKUP_WEEKLY_DIR is configured.
+      const preKeepDays = predeployKeepDays(process.env);
+      try {
+        const pre = runPredeployRetention(dirname(dbPath()), { keepDays: preKeepDays });
+        if (pre.pruned.length > 0) console.log(`Pruned ${pre.pruned.length} pre-deploy ${pre.pruned.length === 1 ? "copy" : "copies"} older than ${preKeepDays}d (newest kept)`);
+        if (pre.refused) console.log(pre.refused);
+      } catch (e) {
+        console.error(`nlm backup: WARN pre-deploy retention skipped: ${e instanceof Error ? e.message : String(e)}`);
+      }
       const weeklyDir = offdiskDir(process.env);
       if (weeklyDir !== null) {
-        const weekly = await runWeeklyOffdiskCopy({
-          backupsDir: backupDir(dbPath()),
-          targetDir: weeklyDir,
-          dataDir: dirname(dbPath()),
-          keep: weeklyKeep(process.env),
-        });
-        if (weekly.copied) console.log(`Weekly off-disk copy: ${weekly.copied} → ${weeklyDir}`);
-        else console.log(`Weekly off-disk copy skipped: ${weekly.skipped}`);
-        if (weekly.pruned.length > 0) {
-          console.log(`Pruned ${weekly.pruned.length} off-disk ${weekly.pruned.length === 1 ? "copy" : "copies"} (keeping newest ${weeklyKeep(process.env)})`);
+        try {
+          const weekly = await runWeeklyOffdiskCopy({
+            backupsDir: backupDir(dbPath()),
+            targetDir: weeklyDir,
+            dataDir: dirname(dbPath()),
+            keep: weeklyKeep(process.env),
+          });
+          if (weekly.copied) console.log(`Weekly off-disk copy: ${weekly.copied} → ${weeklyDir}`);
+          else console.log(`Weekly off-disk copy skipped: ${weekly.skipped}`);
+          if (weekly.pruned.length > 0) {
+            console.log(`Pruned ${weekly.pruned.length} off-disk ${weekly.pruned.length === 1 ? "copy" : "copies"} (keeping newest ${weeklyKeep(process.env)})`);
+          }
+          if (weekly.refused) console.log(weekly.refused);
+        } catch (e) {
+          console.error(`nlm backup: WARN weekly off-disk copy skipped: ${e instanceof Error ? e.message : String(e)}`);
         }
-        if (weekly.refused) console.log(weekly.refused);
       }
     } finally {
       await storage.close();

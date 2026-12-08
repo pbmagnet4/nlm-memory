@@ -40,8 +40,12 @@ themselves:
   is never counted) — and the target keeps the newest `NLM_BACKUP_WEEKLY_KEEP`
   (default 4) verified copies; older ones are deleted with a log line each.
   The target must be an absolute path outside the NLM data dir (never `/`
-  or `$HOME` itself); anything else is refused with no copy and no prune,
-  and only exact snapshot names are ever counted or pruned.
+  or `$HOME` itself) that already exists as a directory on the mounted
+  volume — the job never creates it, so a stale mount can never fill the
+  root volume; create it once on the volume. Anything else is refused with
+  no copy and no prune, and only exact snapshot names are ever counted or
+  pruned. `nlm backup` treats retention as best-effort: a failure logs
+  WARN and the written snapshot still stands.
   A failed copy or failed verification discards the temp, keeps every
   existing copy, and prunes nothing; pruning without a fresh verified copy
   re-verifies the newest target copy first and refuses on failure. A missing
