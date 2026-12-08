@@ -141,7 +141,18 @@ beforeEach(() => {
   db = createDb(dbPath);
 });
 
-afterEach(() => {
+const liveAdapters: OpenCodeAdapter[] = [];
+function makeAdapter(opts?: ConstructorParameters<typeof OpenCodeAdapter>[0]): OpenCodeAdapter {
+  const adapter = new OpenCodeAdapter(opts);
+  liveAdapters.push(adapter);
+  return adapter;
+}
+
+afterEach(async () => {
+  // Close every adapter: each discover/parseSession boots a pooled read
+  // worker, and workers stay referenced, so an open one pins the fork at
+  // teardown (plus pre-13.0.2 better-sqlite3 could abort on terminate).
+  for (const adapter of liveAdapters.splice(0)) await adapter.close();
   db.close();
   rmSync(tmp, { recursive: true, force: true });
 });
@@ -150,13 +161,13 @@ afterEach(() => {
 
 describe("OpenCodeAdapter.detect", () => {
   it("returns enabled=true when DB file exists", () => {
-    const adapter = new OpenCodeAdapter({ dbPath });
+    const adapter = makeAdapter({ dbPath });
     expect(adapter.detect().enabled).toBe(true);
     expect(adapter.detect().path).toBe(dbPath);
   });
 
   it("returns enabled=false when DB file is absent", () => {
-    const adapter = new OpenCodeAdapter({ dbPath: join(tmp, "missing.db") });
+    const adapter = makeAdapter({ dbPath: join(tmp, "missing.db") });
     expect(adapter.detect().enabled).toBe(false);
     expect(adapter.detect().path).toBeNull();
   });
@@ -170,7 +181,7 @@ describe("OpenCodeAdapter.discover", () => {
     addSession(db, { id: "sess_b" });
     db.close();
 
-    const adapter = new OpenCodeAdapter({ dbPath });
+    const adapter = makeAdapter({ dbPath });
     const ids = await adapter.discover();
     expect(ids).toContain(`${dbPath}::sess_a`);
     expect(ids).toContain(`${dbPath}::sess_b`);
@@ -182,7 +193,7 @@ describe("OpenCodeAdapter.discover", () => {
     addSession(db, { id: "sess_archived", archived: true });
     db.close();
 
-    const adapter = new OpenCodeAdapter({ dbPath });
+    const adapter = makeAdapter({ dbPath });
     const ids = await adapter.discover();
     expect(ids).toContain(`${dbPath}::sess_live`);
     expect(ids).not.toContain(`${dbPath}::sess_archived`);
@@ -195,7 +206,7 @@ describe("OpenCodeAdapter.discover", () => {
     addSession(db, { id: "sess_new", timeCreated: recent - 1000, timeUpdated: recent });
     db.close();
 
-    const adapter = new OpenCodeAdapter({ dbPath });
+    const adapter = makeAdapter({ dbPath });
     const cutoff = new Date(old + 1);
     const ids = await adapter.discover({ since: cutoff });
     expect(ids).toContain(`${dbPath}::sess_new`);
@@ -204,7 +215,7 @@ describe("OpenCodeAdapter.discover", () => {
 
   it("returns empty array when DB is absent", async () => {
     db.close();
-    const adapter = new OpenCodeAdapter({ dbPath: join(tmp, "no.db") });
+    const adapter = makeAdapter({ dbPath: join(tmp, "no.db") });
     const ids = await adapter.discover();
     expect(ids).toEqual([]);
   });
@@ -215,7 +226,7 @@ describe("OpenCodeAdapter.discover", () => {
 describe("OpenCodeAdapter.parseSession", () => {
   it("returns null for an unknown session ID", async () => {
     db.close();
-    const adapter = new OpenCodeAdapter({ dbPath });
+    const adapter = makeAdapter({ dbPath });
     expect(await adapter.parseSession("nonexistent")).toBeNull();
   });
 
@@ -226,7 +237,7 @@ describe("OpenCodeAdapter.parseSession", () => {
     addTextPart(db, "sess_empty", "msg_1", "ignored text", { ignored: true });
     db.close();
 
-    const adapter = new OpenCodeAdapter({ dbPath });
+    const adapter = makeAdapter({ dbPath });
     expect(await adapter.parseSession("sess_empty")).toBeNull();
   });
 
@@ -241,7 +252,7 @@ describe("OpenCodeAdapter.parseSession", () => {
     addTextPart(db, "sess_1", "msg_u2", "follow-up");
     db.close();
 
-    const adapter = new OpenCodeAdapter({ dbPath });
+    const adapter = makeAdapter({ dbPath });
     const chunk = await adapter.parseSession("sess_1");
     expect(chunk).not.toBeNull();
     expect(chunk!.turnCount).toBe(3);
@@ -257,7 +268,7 @@ describe("OpenCodeAdapter.parseSession", () => {
     addTextPart(db, "sess_2", "msg_1", "ignored part", { ignored: true });
     db.close();
 
-    const adapter = new OpenCodeAdapter({ dbPath });
+    const adapter = makeAdapter({ dbPath });
     const chunk = await adapter.parseSession("sess_2");
     expect(chunk!.text).toContain("visible");
     expect(chunk!.text).not.toContain("ignored part");
@@ -272,7 +283,7 @@ describe("OpenCodeAdapter.parseSession", () => {
     addToolPart(db, "sess_3", "msg_a", "bash");
     db.close();
 
-    const adapter = new OpenCodeAdapter({ dbPath });
+    const adapter = makeAdapter({ dbPath });
     const chunk = await adapter.parseSession("sess_3");
     expect(chunk!.text).toContain("[tool: bash]");
     expect(chunk!.turnCount).toBe(2);
@@ -285,7 +296,7 @@ describe("OpenCodeAdapter.parseSession", () => {
     addTextPart(db, "sess_4", "msg_1", "first message");
     db.close();
 
-    const adapter = new OpenCodeAdapter({ dbPath });
+    const adapter = makeAdapter({ dbPath });
     const chunk = await adapter.parseSession("sess_4");
     expect(chunk!.label).toBe("Fix the auth bug");
   });
@@ -297,7 +308,7 @@ describe("OpenCodeAdapter.parseSession", () => {
     addTextPart(db, "sess_5", "msg_1", "implement the feature");
     db.close();
 
-    const adapter = new OpenCodeAdapter({ dbPath });
+    const adapter = makeAdapter({ dbPath });
     const chunk = await adapter.parseSession("sess_5");
     expect(chunk!.label).toBe("implement the feature");
   });
@@ -309,7 +320,7 @@ describe("OpenCodeAdapter.parseSession", () => {
     addTextPart(db, "sess_6", "msg_1", "hello");
     db.close();
 
-    const adapter = new OpenCodeAdapter({ dbPath });
+    const adapter = makeAdapter({ dbPath });
     const chunk = await adapter.parseSession("sess_6");
     expect(chunk!.sourcePath).toBe(`${dbPath}::sess_6`);
   });
@@ -321,14 +332,14 @@ describe("OpenCodeAdapter.parseSession", () => {
     addTextPart(db, "sess_7", "msg_1", "hello");
     db.close();
 
-    const adapter = new OpenCodeAdapter({ dbPath });
+    const adapter = makeAdapter({ dbPath });
     const chunk = await adapter.parseSession("sess_7");
     expect(chunk!.projectDir).toBe("/home/user/myproject");
   });
 
   it("returns null when DB is absent", async () => {
     db.close();
-    const adapter = new OpenCodeAdapter({ dbPath: join(tmp, "absent.db") });
+    const adapter = makeAdapter({ dbPath: join(tmp, "absent.db") });
     expect(await adapter.parseSession("any")).toBeNull();
   });
 
@@ -339,7 +350,7 @@ describe("OpenCodeAdapter.parseSession", () => {
     addTextPart(db, "sess_8", "msg_1", "hello");
     db.close();
 
-    const adapter = new OpenCodeAdapter({ dbPath });
+    const adapter = makeAdapter({ dbPath });
     const chunk = await adapter.parseSession("sess_8");
     expect(chunk!.startedAt).toMatch(/T/);
     expect(chunk!.endedAt).toMatch(/T/);
@@ -350,7 +361,7 @@ describe("OpenCodeAdapter.parseSession", () => {
 
 describe("OpenCodeAdapter metadata", () => {
   it("has the correct name, runtimeVersion, and transcriptKind", () => {
-    const adapter = new OpenCodeAdapter({ dbPath });
+    const adapter = makeAdapter({ dbPath });
     expect(adapter.name).toBe("opencode");
     expect(adapter.runtimeVersion).toBe("opencode/1.0");
     expect(adapter.transcriptKind).toBe("opencode-sqlite");
@@ -521,7 +532,7 @@ describe("OpenCodeAdapter session_v2", () => {
       addSessionV2(fresh, { id: "v2_arch", archived: true });
     });
     try {
-      const ids = await new OpenCodeAdapter({ dbPath }).discover();
+      const ids = await makeAdapter({ dbPath }).discover();
       expect(ids).toContain(`${dbPath}::v2_live`);
       expect(ids).not.toContain(`${dbPath}::v2_arch`);
     } finally {
@@ -537,7 +548,7 @@ describe("OpenCodeAdapter session_v2", () => {
       addSessionV2(fresh, { id: "v2_new", timeCreated: recent - 1000, timeUpdated: recent });
     });
     try {
-      const ids = await new OpenCodeAdapter({ dbPath }).discover({ since: new Date(old + 1) });
+      const ids = await makeAdapter({ dbPath }).discover({ since: new Date(old + 1) });
       expect(ids).toContain(`${dbPath}::v2_new`);
       expect(ids).not.toContain(`${dbPath}::v2_old`);
     } finally {
@@ -559,7 +570,7 @@ describe("OpenCodeAdapter session_v2", () => {
       addStructuralMessage(fresh, "v2_1", "m_sw", "agent-switched", 8, now - 1000);
     });
     try {
-      const chunk = await new OpenCodeAdapter({ dbPath }).parseSession(`${dbPath}::v2_1`);
+      const chunk = await makeAdapter({ dbPath }).parseSession(`${dbPath}::v2_1`);
       expect(chunk).not.toBeNull();
       expect(chunk!.turnCount).toBe(2);
       expect(chunk!.text).toContain("user: hello");
@@ -580,7 +591,7 @@ describe("OpenCodeAdapter session_v2", () => {
       addUserMessage(fresh, "v2_t", "m1", 1, "first message", now - 1000);
     });
     try {
-      const chunk = await new OpenCodeAdapter({ dbPath }).parseSession("v2_t");
+      const chunk = await makeAdapter({ dbPath }).parseSession("v2_t");
       expect(chunk!.label).toBe("Fix the auth bug");
     } finally {
       rmSync(dir, { recursive: true, force: true });
@@ -598,7 +609,7 @@ describe("OpenCodeAdapter session_v2", () => {
       ).run("m1", "v2_p", 0, "text", now - 1000, JSON.stringify({ type: "text", text: "extra part" }));
     });
     try {
-      const chunk = await new OpenCodeAdapter({ dbPath }).parseSession("v2_p");
+      const chunk = await makeAdapter({ dbPath }).parseSession("v2_p");
       expect(chunk!.text).toContain("hello");
       expect(chunk!.text).toContain("extra part");
     } finally {
@@ -612,10 +623,10 @@ describe("OpenCodeAdapter session_v2", () => {
       addSessionV2(fresh, { id: "v2_s", timeCreated: now - 2000, timeUpdated: now });
     });
     try {
-      const st = new OpenCodeAdapter({ dbPath }).stat(`${dbPath}::v2_s`);
+      const st = makeAdapter({ dbPath }).stat(`${dbPath}::v2_s`);
       expect(st).not.toBeNull();
       expect(st!.mtimeMs).toBe(now);
-      expect(new OpenCodeAdapter({ dbPath }).stat(`${dbPath}::missing`)).toBeNull();
+      expect(makeAdapter({ dbPath }).stat(`${dbPath}::missing`)).toBeNull();
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
@@ -630,7 +641,7 @@ describe("OpenCodeAdapter schema errors", () => {
       const fresh = new Database(dbPath);
       fresh.exec(`CREATE TABLE unrelated (id TEXT PRIMARY KEY);`);
       fresh.close();
-      await expect(new OpenCodeAdapter({ dbPath }).discover()).rejects.toThrow(/neither session_v2 nor session/);
+      await expect(makeAdapter({ dbPath }).discover()).rejects.toThrow(/neither session_v2 nor session/);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

@@ -103,7 +103,18 @@ beforeEach(() => {
   db = createDb(dbPath);
 });
 
-afterEach(() => {
+const liveAdapters: HermesAgentAdapter[] = [];
+function makeAdapter(opts?: ConstructorParameters<typeof HermesAgentAdapter>[0]): HermesAgentAdapter {
+  const adapter = new HermesAgentAdapter(opts);
+  liveAdapters.push(adapter);
+  return adapter;
+}
+
+afterEach(async () => {
+  // Close every adapter: each discover/parseSession boots a pooled read
+  // worker, and workers stay referenced, so an open one pins the fork at
+  // teardown (plus pre-13.0.2 better-sqlite3 could abort on terminate).
+  for (const adapter of liveAdapters.splice(0)) await adapter.close();
   db.close();
   rmSync(tmp, { recursive: true, force: true });
 });
@@ -112,13 +123,13 @@ afterEach(() => {
 
 describe("HermesAgentAdapter.detect", () => {
   it("returns enabled=true when DB file exists", () => {
-    const adapter = new HermesAgentAdapter({ dbPath });
+    const adapter = makeAdapter({ dbPath });
     expect(adapter.detect().enabled).toBe(true);
     expect(adapter.detect().path).toBe(dbPath);
   });
 
   it("returns enabled=false when DB file is absent", () => {
-    const adapter = new HermesAgentAdapter({ dbPath: join(tmp, "missing.db") });
+    const adapter = makeAdapter({ dbPath: join(tmp, "missing.db") });
     expect(adapter.detect().enabled).toBe(false);
     expect(adapter.detect().path).toBeNull();
   });
@@ -133,7 +144,7 @@ describe("HermesAgentAdapter.discover", () => {
     addSession(db, { id: "sess_b", startedAt: now - 3600 });
     db.close();
 
-    const adapter = new HermesAgentAdapter({ dbPath });
+    const adapter = makeAdapter({ dbPath });
     const ids = await adapter.discover();
     expect(ids).toEqual([`${dbPath}::sess_a`, `${dbPath}::sess_b`]);
   });
@@ -144,7 +155,7 @@ describe("HermesAgentAdapter.discover", () => {
     addSession(db, { id: "sess_new", startedAt: now - 3600 });
     db.close();
 
-    const adapter = new HermesAgentAdapter({ dbPath });
+    const adapter = makeAdapter({ dbPath });
     const cutoff = new Date((now - 7200) * 1000);
     const ids = await adapter.discover({ since: cutoff });
     expect(ids).toContain(`${dbPath}::sess_new`);
@@ -153,7 +164,7 @@ describe("HermesAgentAdapter.discover", () => {
 
   it("returns empty array when DB is absent", async () => {
     db.close();
-    const adapter = new HermesAgentAdapter({ dbPath: join(tmp, "no.db") });
+    const adapter = makeAdapter({ dbPath: join(tmp, "no.db") });
     expect(await adapter.discover()).toEqual([]);
   });
 });
@@ -163,7 +174,7 @@ describe("HermesAgentAdapter.discover", () => {
 describe("HermesAgentAdapter.parseSession", () => {
   it("returns null for an unknown session ID", async () => {
     db.close();
-    const adapter = new HermesAgentAdapter({ dbPath });
+    const adapter = makeAdapter({ dbPath });
     expect(await adapter.parseSession("nonexistent")).toBeNull();
   });
 
@@ -172,7 +183,7 @@ describe("HermesAgentAdapter.parseSession", () => {
     addMessage(db, { sessionId: "sess_empty", role: "system", content: "you are a helpful assistant" });
     db.close();
 
-    const adapter = new HermesAgentAdapter({ dbPath });
+    const adapter = makeAdapter({ dbPath });
     expect(await adapter.parseSession("sess_empty")).toBeNull();
   });
 
@@ -184,7 +195,7 @@ describe("HermesAgentAdapter.parseSession", () => {
     addMessage(db, { sessionId: "sess_1", role: "user", content: "follow up", timestamp: now - 50 });
     db.close();
 
-    const adapter = new HermesAgentAdapter({ dbPath });
+    const adapter = makeAdapter({ dbPath });
     const chunk = await adapter.parseSession("sess_1");
     expect(chunk).not.toBeNull();
     expect(chunk!.turnCount).toBe(3);
@@ -204,7 +215,7 @@ describe("HermesAgentAdapter.parseSession", () => {
     });
     db.close();
 
-    const adapter = new HermesAgentAdapter({ dbPath });
+    const adapter = makeAdapter({ dbPath });
     const chunk = await adapter.parseSession("sess_2");
     expect(chunk!.text).toContain("[tool_use: terminal]");
     expect(chunk!.turnCount).toBe(2);
@@ -223,7 +234,7 @@ describe("HermesAgentAdapter.parseSession", () => {
     });
     db.close();
 
-    const adapter = new HermesAgentAdapter({ dbPath });
+    const adapter = makeAdapter({ dbPath });
     const chunk = await adapter.parseSession("sess_3");
     expect(chunk!.text).toContain("[tool_result: terminal:");
     expect(chunk!.text).toContain("file1.txt");
@@ -235,7 +246,7 @@ describe("HermesAgentAdapter.parseSession", () => {
     addMessage(db, { sessionId: "sess_4", role: "user", content: "what's wrong?", timestamp: now - 100 });
     db.close();
 
-    const adapter = new HermesAgentAdapter({ dbPath });
+    const adapter = makeAdapter({ dbPath });
     const chunk = await adapter.parseSession("sess_4");
     expect(chunk!.label).toBe("Debug the auth flow");
   });
@@ -246,7 +257,7 @@ describe("HermesAgentAdapter.parseSession", () => {
     addMessage(db, { sessionId: "sess_5", role: "user", content: "implement the search feature", timestamp: now - 100 });
     db.close();
 
-    const adapter = new HermesAgentAdapter({ dbPath });
+    const adapter = makeAdapter({ dbPath });
     const chunk = await adapter.parseSession("sess_5");
     expect(chunk!.label).toBe("implement the search feature");
   });
@@ -257,7 +268,7 @@ describe("HermesAgentAdapter.parseSession", () => {
     addMessage(db, { sessionId: "sess_6", role: "user", content: "hi", timestamp: now - 50 });
     db.close();
 
-    const adapter = new HermesAgentAdapter({ dbPath });
+    const adapter = makeAdapter({ dbPath });
     const chunk = await adapter.parseSession("sess_6");
     expect(chunk!.sourcePath).toBe(`${dbPath}::sess_6`);
   });
@@ -268,7 +279,7 @@ describe("HermesAgentAdapter.parseSession", () => {
     addMessage(db, { sessionId: "sess_7", role: "user", content: "hello", timestamp: now - 200 });
     db.close();
 
-    const adapter = new HermesAgentAdapter({ dbPath });
+    const adapter = makeAdapter({ dbPath });
     const chunk = await adapter.parseSession("sess_7");
     expect(chunk!.startedAt).toMatch(/T/);
     expect(chunk!.endedAt).toMatch(/T/);
@@ -276,7 +287,7 @@ describe("HermesAgentAdapter.parseSession", () => {
 
   it("returns null when DB is absent", async () => {
     db.close();
-    const adapter = new HermesAgentAdapter({ dbPath: join(tmp, "absent.db") });
+    const adapter = makeAdapter({ dbPath: join(tmp, "absent.db") });
     expect(await adapter.parseSession("any")).toBeNull();
   });
 
@@ -288,7 +299,7 @@ describe("HermesAgentAdapter.parseSession", () => {
     addMessage(db, { sessionId: "sess_8", role: "assistant", content: "hi", timestamp: now - 100 });
     db.close();
 
-    const adapter = new HermesAgentAdapter({ dbPath });
+    const adapter = makeAdapter({ dbPath });
     const chunk = await adapter.parseSession("sess_8");
     expect(chunk!.turnCount).toBe(2);
     expect(chunk!.text).not.toContain("you are a helpful agent");
@@ -300,7 +311,7 @@ describe("HermesAgentAdapter.parseSession", () => {
     addMessage(db, { sessionId: "20260528_143022_f7c2b9", role: "user", content: "hi", timestamp: now - 50 });
     db.close();
 
-    const adapter = new HermesAgentAdapter({ dbPath });
+    const adapter = makeAdapter({ dbPath });
     const chunk = await adapter.parseSession("20260528_143022_f7c2b9");
     expect(chunk!.id).toBe("ha_20260528_f7c2b9");
   });
@@ -312,7 +323,7 @@ describe("HermesAgentAdapter.parseSession", () => {
     addMessage(db, { sessionId: "sess_9", role: "tool", content: "", toolName: "bash", timestamp: now - 50 });
     db.close();
 
-    const adapter = new HermesAgentAdapter({ dbPath });
+    const adapter = makeAdapter({ dbPath });
     const chunk = await adapter.parseSession("sess_9");
     // tool message with empty content still contributes a turn with placeholder
     // but empty content → turn text is "[tool_result: bash]" → not empty → included
@@ -325,7 +336,7 @@ describe("HermesAgentAdapter.parseSession", () => {
 
 describe("HermesAgentAdapter metadata", () => {
   it("has the correct name, runtimeVersion, and transcriptKind", () => {
-    const adapter = new HermesAgentAdapter({ dbPath });
+    const adapter = makeAdapter({ dbPath });
     expect(adapter.name).toBe("hermes-agent");
     expect(adapter.runtimeVersion).toBe("hermes-agent/1.0");
     expect(adapter.transcriptKind).toBe("hermes-agent-sqlite");
@@ -374,7 +385,7 @@ describe("HermesAgentAdapter source filtering", () => {
     addSession(db, { id: "sess_cron" });
     setSource("sess_cron", "cron");
 
-    const keys = await new HermesAgentAdapter({ dbPath }).discover();
+    const keys = await makeAdapter({ dbPath }).discover();
     expect(keys).toEqual([`${dbPath}::sess_cli`]);
   });
 
@@ -384,7 +395,7 @@ describe("HermesAgentAdapter source filtering", () => {
     setSource("sess_cron", "cron");
     setSource("sess_acp", "acp");
 
-    const keys = await new HermesAgentAdapter({ dbPath, excludeSources: ["acp"] }).discover();
+    const keys = await makeAdapter({ dbPath, excludeSources: ["acp"] }).discover();
     expect(keys).toEqual([`${dbPath}::sess_cron`]);
   });
 
@@ -396,7 +407,7 @@ describe("HermesAgentAdapter source filtering", () => {
              CREATE TABLE messages (id INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT, role TEXT, content TEXT, tool_calls TEXT, tool_name TEXT, timestamp REAL);`);
     db.prepare("INSERT INTO sessions (id, started_at) VALUES ('sess_old_schema', 1)").run();
 
-    expect(await new HermesAgentAdapter({ dbPath }).discover()).toEqual([`${dbPath}::sess_old_schema`]);
+    expect(await makeAdapter({ dbPath }).discover()).toEqual([`${dbPath}::sess_old_schema`]);
   });
 });
 
@@ -405,7 +416,7 @@ describe("HermesAgentAdapter.stat", () => {
     db.pragma("journal_mode = WAL");
     addSession(db, { id: "sess_wal" });
     addMessage(db, { sessionId: "sess_wal", role: "user", content: "first", timestamp: 1000 });
-    const adapter = new HermesAgentAdapter({ dbPath });
+    const adapter = makeAdapter({ dbPath });
     const source = `${dbPath}::sess_wal`;
     expect(adapter.stat(source)).toEqual({ mtimeMs: 1_000_000, size: 1 });
     addMessage(db, { sessionId: "sess_wal", role: "assistant", content: "second", timestamp: 2000 });
@@ -425,7 +436,7 @@ describe("HermesAgentAdapter off-loop reads (T3367)", () => {
     ).run("s_skip", "noisy", "skip", now - 3600, now);
     db.close();
 
-    const adapter = new HermesAgentAdapter({ dbPath, excludeSources: ["noisy"] });
+    const adapter = makeAdapter({ dbPath, excludeSources: ["noisy"] });
     try {
       expect(await adapter.discover()).toEqual([`${dbPath}::s_keep`]);
     } finally {
@@ -446,7 +457,7 @@ describe("HermesAgentAdapter off-loop reads (T3367)", () => {
     }
     db.close();
 
-    const adapter = new HermesAgentAdapter({ dbPath });
+    const adapter = makeAdapter({ dbPath });
     try {
       const chunk = await adapter.parseSession("sess_bulk");
       expect(chunk?.turnCount).toBe(50);
@@ -462,7 +473,7 @@ describe("HermesAgentAdapter off-loop reads (T3367)", () => {
     // the scheduler logs `[scheduler] scanOnce error for hermes-agent` instead
     // of ingesting nothing forever, the way the T3367/T3363 merge did.
     writeFileSync(join(tmp, "junk.db"), "this is not a database");
-    const adapter = new HermesAgentAdapter({ dbPath: join(tmp, "junk.db") });
+    const adapter = makeAdapter({ dbPath: join(tmp, "junk.db") });
     try {
       await expect(adapter.discover()).rejects.toThrow();
     } finally {
@@ -475,7 +486,7 @@ describe("HermesAgentAdapter off-loop reads (T3367)", () => {
     empty.exec("CREATE TABLE other (id TEXT)");
     empty.close();
 
-    const adapter = new HermesAgentAdapter({ dbPath: join(tmp, "empty.db") });
+    const adapter = makeAdapter({ dbPath: join(tmp, "empty.db") });
     try {
       expect(await adapter.discover()).toEqual([]);
     } finally {
@@ -485,7 +496,7 @@ describe("HermesAgentAdapter off-loop reads (T3367)", () => {
 
   it("parseSession throws on a corrupt DB instead of silently returning null", async () => {
     writeFileSync(join(tmp, "junk2.db"), "this is not a database either");
-    const adapter = new HermesAgentAdapter({ dbPath: join(tmp, "junk2.db") });
+    const adapter = makeAdapter({ dbPath: join(tmp, "junk2.db") });
     try {
       await expect(adapter.parseSession("whatever")).rejects.toThrow();
     } finally {
@@ -501,7 +512,7 @@ describe("HermesAgentAdapter off-loop reads (T3367)", () => {
     partial.prepare("INSERT INTO sessions (id) VALUES ('s1')").run();
     partial.close();
 
-    const adapter = new HermesAgentAdapter({ dbPath: join(tmp, "partial.db") });
+    const adapter = makeAdapter({ dbPath: join(tmp, "partial.db") });
     try {
       expect(await adapter.parseSession("s1")).toBeNull();
     } finally {
@@ -522,7 +533,7 @@ describe("HermesAgentAdapter off-loop reads (T3367)", () => {
       lines.push(String(msg));
     };
     try {
-      const adapter = new HermesAgentAdapter({ dbPath });
+      const adapter = makeAdapter({ dbPath });
       try {
         expect(await adapter.discover()).toEqual([]);
         expect(await adapter.discover()).toEqual([]);
@@ -551,7 +562,7 @@ describe("HermesAgentAdapter off-loop reads (T3367)", () => {
       lines.push(String(msg));
     };
     try {
-      const adapter = new HermesAgentAdapter({ dbPath });
+      const adapter = makeAdapter({ dbPath });
       try {
         expect(await adapter.parseSession("sx")).toBeNull();
         expect(await adapter.parseSession("sx")).toBeNull();

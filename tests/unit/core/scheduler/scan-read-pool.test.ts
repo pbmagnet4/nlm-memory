@@ -75,6 +75,53 @@ describe("scanOnce read pool (T3363)", () => {
     }
   });
 
+  it("a query against a garbage file rejects and close() still settles", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "nlm-scan-pool-"));
+    dirs.push(dir);
+    const garbage = join(dir, "junk.db");
+    writeFileSync(garbage, "this is not a database");
+    const pool = new SqliteReadPool(garbage, 1);
+    await expect(pool.query("SELECT 1 AS one", [], { label: "garbage probe" })).rejects.toThrow();
+    await expect(pool.close()).resolves.toBeUndefined();
+    await expect(pool.query("SELECT 1 AS one", [], { label: "after close" })).rejects.toThrow(
+      "read pool closed",
+    );
+  });
+
+  it("repeated boot-failure cycles settle without hanging the fork", async () => {
+    // One pool, many sequential queries against a garbage file: every query
+    // boots a worker that dies in the native open, and close() must reap it
+    // without terminating a thread still inside better-sqlite3 (the T3367b
+    // "Worker exited unexpectedly" abort). Fails by hanging, not by red.
+    const dir = mkdtempSync(join(tmpdir(), "nlm-scan-pool-"));
+    dirs.push(dir);
+    const garbage = join(dir, "junk.db");
+    writeFileSync(garbage, "this is not a database");
+    const pool = new SqliteReadPool(garbage, 1);
+    for (let i = 0; i < 10; i++) {
+      await expect(pool.query("SELECT 1 AS one", [], { label: `garbage ${i}` })).rejects.toThrow();
+    }
+    await expect(pool.close()).resolves.toBeUndefined();
+  }, 60_000);
+
+  it("double close resolves (explicit close plus afterEach close)", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "nlm-scan-pool-"));
+    dirs.push(dir);
+    const dbPath = join(dir, "c.sqlite");
+    const storage = SqliteStorage.create({ dbPath, migrationsDir: MIGRATIONS_DIR });
+    await storage.init();
+    try {
+      const pool = new SqliteReadPool(dbPath, 1);
+      await expect(pool.query("SELECT 1 AS one", [], { label: "warm" })).resolves.toEqual([
+        { one: 1 },
+      ]);
+      await expect(pool.close()).resolves.toBeUndefined();
+      await expect(pool.close()).resolves.toBeUndefined();
+    } finally {
+      await storage.close();
+    }
+  });
+
   it("reuses the same pool on consecutive scans", async () => {
     const dir = mkdtempSync(join(tmpdir(), "nlm-scan-pool-"));
     dirs.push(dir);

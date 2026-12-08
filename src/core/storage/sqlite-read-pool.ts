@@ -113,11 +113,13 @@ export class SqliteReadPool {
   private spawn(): Slot {
     const url = oneShotWorkerUrl(import.meta.url, "./sqlite-read-pool-worker.js");
     const worker = new Worker(url, { workerData: { dbPath: this.dbPath } });
-    // Pool workers are a read cache: an idle worker must never pin the
-    // process open on its own (one-shot CLIs, tests). Active queries still
-    // complete while anything else keeps the loop alive; close() terminates
-    // eagerly regardless.
-    worker.unref();
+    // Workers stay referenced: an unref'd worker lets the process exit while
+    // the thread is still inside native better-sqlite3, which aborts the
+    // process (vitest "Worker exited unexpectedly"). Every owner — daemon,
+    // CLI, adapter, test — must call close(); close() terminates eagerly.
+    // (better-sqlite3 <13.0.2 could abort on terminate-during-call, fixed
+    // upstream in v13.0.2 for issue #1507; the pin plus close discipline
+    // keeps teardown deterministic regardless.)
     const slot: Slot = { worker };
     this.slots.add(slot);
     slot.worker.on("message", (reply: PoolReply) => {
