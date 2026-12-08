@@ -2,7 +2,11 @@ import { describe, expect, it, beforeEach, afterEach } from "vitest";
 import { mkdtempSync, rmSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { startLoopLagMonitor } from "../../../../src/core/scheduler/loop-monitor.js";
+import {
+  defaultActiveJobSet,
+  startLoopLagMonitor,
+  withActiveJob,
+} from "../../../../src/core/scheduler/loop-monitor.js";
 import { createSloMetricsStore } from "../../../../src/core/health/slo-metrics.js";
 import { sqliteCacheSizeKb } from "../../../../src/core/storage/sqlite-cache.js";
 
@@ -15,22 +19,31 @@ const blockMs = (ms: number) => {
 };
 
 describe("T3330 stall attribution reaches the observer", () => {
-  it("onStallObserved receives the active-job snapshot", async () => {
-    const seen: Array<readonly string[]> = [];
+  it("attributes a real synchronous block via the real active-job set (no stubs)", async () => {
+    // Regression shape for the review finding: a job that blocks and settles
+    // synchronously releases its name in an `await` microtask, before the
+    // sampler's setInterval callback reads the set. Reading the set after the
+    // block yields [] and the stall persists unattributed.
+    expect(defaultActiveJobSet.active()).toEqual([]);
+    const seen: Array<{ ms: number; jobs: readonly string[] }> = [];
+    const lines: string[] = [];
     const monitor = startLoopLagMonitor({
-      logger: () => {},
+      logger: (msg) => lines.push(msg),
       autoStart: false,
       resolutionMs: 5,
       stallThresholdMs: 40,
       stallObserveMs: 30,
-      activeJobs: () => ["wal-checkpoint"],
-      onStallObserved: (_ms, jobs) => seen.push([...jobs]),
+      onStallObserved: (ms, jobs) => seen.push({ ms, jobs: [...jobs] }),
     });
-    blockMs(80);
+    await withActiveJob("wal-checkpoint", () => {
+      blockMs(80);
+    });
     await sleep(40);
     monitor.stop();
+    expect(defaultActiveJobSet.active()).toEqual([]);
     expect(seen.length).toBeGreaterThanOrEqual(1);
-    expect(seen[0]).toEqual(["wal-checkpoint"]);
+    expect(seen[0]!.jobs).toContain("wal-checkpoint");
+    expect(lines.some((l) => l.includes("[loop] stall") && l.includes("wal-checkpoint"))).toBe(true);
   });
 });
 

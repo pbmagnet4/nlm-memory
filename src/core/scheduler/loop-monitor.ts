@@ -96,7 +96,13 @@ export type SyncSliceProbeFactory = () => SyncSliceProbe;
  *  than whatever is running five minutes later. */
 function createOverrunSampler(
   resolutionMs: number,
-  opts: { readonly blockThresholdMs?: number; readonly onBlock?: (blockMs: number) => void } = {},
+  opts: {
+    readonly blockThresholdMs?: number;
+    /** `blockStartMs` is the sampler-clock estimate of when the block began
+     *  (the missed tick's nominal time), so the caller can ask who was on the
+     *  loop *during* the block rather than after it settled. */
+    readonly onBlock?: (blockMs: number, blockStartMs: number) => void;
+  } = {},
 ) {
   let prev = performance.now();
   let maxOverrun = 0;
@@ -107,9 +113,10 @@ function createOverrunSampler(
     const now = performance.now();
     const overrun = now - prev - resolutionMs;
     if (overrun > maxOverrun) maxOverrun = overrun;
+    const blockStartMs = prev + resolutionMs;
     prev = now;
     const threshold = opts.blockThresholdMs;
-    if (opts.onBlock && threshold !== undefined && overrun > threshold) opts.onBlock(overrun);
+    if (opts.onBlock && threshold !== undefined && overrun > threshold) opts.onBlock(overrun, blockStartMs);
   }, resolutionMs);
   timer.unref?.();
   return {
@@ -175,6 +182,11 @@ export interface ActiveJobSet {
   enter(name: string): () => void;
   /** Active names in first-entered order, e.g. `["scheduler-tick", "alert-health x2"]`. */
   active(): readonly string[];
+  /** Names active now plus names released at/after `sinceMs` (sampler clock),
+   *  oldest-first. A job that blocks and settles synchronously releases in an
+   *  `await` microtask before the sampler's next macrotask, so a post-block
+   *  `active()` read misses it — the release stamp keeps it attributable. */
+  recentlyActive(sinceMs: number): readonly string[];
   /** Number of active entries (names × counts) — for tests. */
   get size(): number;
 }
@@ -183,9 +195,16 @@ export function createActiveJobSet(): ActiveJobSet {
   // Map preserves insertion order, so `active()` reads oldest-first: the job
   // that has been running longest is the more likely author of a long block.
   const counts = new Map<string, number>();
+  // Release stamps for the window above; keyed by name (re-enter clears the
+  // stamp — live membership supersedes it). Bounded by the job-name
+  // vocabulary, so no pruning pass.
+  const releasedAt = new Map<string, number>();
+  const readActive = (): readonly string[] =>
+    [...counts].map(([name, n]) => (n > 1 ? `${name} x${n}` : name));
   return {
     enter(name: string): () => void {
       counts.set(name, (counts.get(name) ?? 0) + 1);
+      releasedAt.delete(name);
       let released = false;
       return () => {
         // A double-release (finally in both a wrapper and its callee) must not
@@ -195,10 +214,18 @@ export function createActiveJobSet(): ActiveJobSet {
         const left = (counts.get(name) ?? 0) - 1;
         if (left > 0) counts.set(name, left);
         else counts.delete(name);
+        if (left <= 0) releasedAt.set(name, performance.now());
       };
     },
     active(): readonly string[] {
-      return [...counts].map(([name, n]) => (n > 1 ? `${name} x${n}` : name));
+      return readActive();
+    },
+    recentlyActive(sinceMs: number): readonly string[] {
+      const names = [...readActive()];
+      for (const [name, at] of releasedAt) {
+        if (at >= sinceMs && !counts.has(name)) names.push(name);
+      }
+      return names;
     },
     get size(): number {
       let total = 0;
@@ -237,8 +264,11 @@ export type JobLabel = string;
 
 /** One stall attribution. The line names the worst block per window. */
 export interface StallAttributor {
-  /** Feed one observed synchronous block. True when it produced a log line. */
-  observe(blockMs: number): boolean;
+  /** Feed one observed synchronous block. True when it produced a log line.
+   *  `jobs` overrides the live-set read: pass the names that were on the loop
+   *  *during* the block (a synchronously-settled job is already released when
+   *  the sampler callback runs). */
+  observe(blockMs: number, jobs?: readonly string[]): boolean;
   /** Longest block attributed since the last `reset` (0 when none). */
   readonly attributedMs: number;
   /** Start a new window (keeps the threshold and logger). */
@@ -266,12 +296,12 @@ export function createStallAttributor(opts: StallAttributorOptions): StallAttrib
   const getJobs = opts.activeJobs ?? (() => defaultActiveJobSet.active());
   let attributedMs = 0;
   return {
-    observe(blockMs: number): boolean {
+    observe(blockMs: number, jobs?: readonly string[]): boolean {
       if (blockMs < thresholdMs || blockMs <= attributedMs) return false;
       attributedMs = blockMs;
-      const jobs = getJobs();
+      const names = jobs ?? getJobs();
       opts.logger(
-        `[loop] stall ${roundMs(blockMs)}ms during: ${jobs.length > 0 ? jobs.join(", ") : UNTRACKED_JOBS_LABEL}`,
+        `[loop] stall ${roundMs(blockMs)}ms during: ${names.length > 0 ? names.join(", ") : UNTRACKED_JOBS_LABEL}`,
       );
       return true;
     },
@@ -488,14 +518,17 @@ export function startLoopLagMonitor(opts: LoopLagMonitorOptions = {}): LoopLagMo
       attributor ? stallThreshold : Number.POSITIVE_INFINITY,
       onStallObserved ? observeMs : Number.POSITIVE_INFINITY,
     );
+    // Who was on the loop *during* the block: stubs read live, the
+    // process-wide set consults release stamps (a synchronously-settled job
+    // is already gone from `active()` when this macrotask runs).
+    const snapshotJobs = (blockStartMs: number): readonly string[] =>
+      opts.activeJobs ? opts.activeJobs() : defaultActiveJobSet.recentlyActive(blockStartMs);
     return {
       blockThresholdMs: fireMs,
-      onBlock: (blockMs: number) => {
-        attributor?.observe(blockMs);
-        if (onStallObserved && blockMs >= observeMs) {
-          const jobs = opts.activeJobs ? opts.activeJobs() : defaultActiveJobSet.active();
-          onStallObserved(blockMs, jobs);
-        }
+      onBlock: (blockMs: number, blockStartMs: number) => {
+        const jobs = snapshotJobs(blockStartMs);
+        attributor?.observe(blockMs, jobs);
+        if (onStallObserved && blockMs >= observeMs) onStallObserved(blockMs, jobs);
       },
     };
   })());
