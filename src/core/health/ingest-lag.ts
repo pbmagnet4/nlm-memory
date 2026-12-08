@@ -310,8 +310,17 @@ export async function computeIngestLag(deps: IngestLagDeps, now: number = Date.n
       // Adapters are built fresh per pass (listAdapters is called per
       // computation so source changes apply). Pooled adapters boot a read
       // worker on first statMany — close it or every pass leaks a worker
-      // thread plus its SQLite handle for the daemon's life.
-      await adapter.close?.();
+      // thread plus its SQLite handle for the daemon's life. A failing close
+      // must neither fail a healthy pass nor mask the pass error, so it is
+      // caught (sync throws included — evaluation happens inside the try)
+      // and logged.
+      try {
+        await adapter.close?.();
+      } catch (error) {
+        (deps.logger ?? console.error)(
+          `[ingest-lag] adapter ${adapter.name} close failed: ${error instanceof Error ? error.message : String(error)}`,
+        );
+      }
     }
   }
   const eligibleAt = (ms: number | null): number | null =>

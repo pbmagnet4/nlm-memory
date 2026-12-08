@@ -529,4 +529,42 @@ describe("computeIngestLag adapter lifecycle (T3363)", () => {
     expect(readerState.constructed).toBe(3);
     expect(readerState.closed).toBe(3);
   });
+
+  it("keeps a healthy pass result and logs when close rejects after success", async () => {
+    const old = file("old", 10, 3 * HOUR);
+    const logged: string[] = [];
+    const closing = {
+      name: "codex",
+      discover: async () => [old],
+      close: async () => { throw new Error("close boom"); },
+    } as unknown as TranscriptAdapter;
+    const report = await computeIngestLag({ ...deps([closing]), logger: (m) => logged.push(m) }, NOW);
+    expect(report.adapters["codex"]?.pending).toBe(1);
+    expect(logged.some((l) => l.includes("close failed") && l.includes("close boom"))).toBe(true);
+  });
+
+  it("surfaces the original error, not the close error, when the pass fails", async () => {
+    const closing = {
+      name: "codex",
+      discover: async () => [],
+      close: async () => { throw new Error("close boom"); },
+    } as unknown as TranscriptAdapter;
+    await expect(computeIngestLag(
+      { ...deps([closing]), readState: async () => { throw new Error("state db gone"); } },
+      NOW,
+    )).rejects.toThrow("state db gone");
+  });
+
+  it("keeps a healthy pass result when close throws synchronously", async () => {
+    const old = file("old-sync", 10, 3 * HOUR);
+    const logged: string[] = [];
+    const closing = {
+      name: "codex",
+      discover: async () => [old],
+      close: () => { throw new Error("sync boom"); },
+    } as unknown as TranscriptAdapter;
+    const report = await computeIngestLag({ ...deps([closing]), logger: (m) => logged.push(m) }, NOW);
+    expect(report.adapters["codex"]?.pending).toBe(1);
+    expect(logged.some((l) => l.includes("sync boom"))).toBe(true);
+  });
 });
