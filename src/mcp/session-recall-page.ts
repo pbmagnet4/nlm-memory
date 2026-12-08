@@ -3,6 +3,7 @@ import { createHash } from "node:crypto";
 import { z } from "zod";
 import { relevantStrings, transcriptPage } from "@core/context/session-evidence.js";
 import type { RecallHit, RecallResult } from "@shared/types.js";
+import { normalizeModeUnavailable } from "@shared/types.js";
 
 export const sessionRecallInput = z.object({
   property: propertySlug.optional(),
@@ -81,7 +82,7 @@ export function sessionRecallPage(
       mode: result.mode, entity: result.entity, kind: result.kind, limit: input.limit,
       candidateLimit: input.candidateLimit, total: result.total, availableResults: result.results.length,
       outsideWindow: Math.max(0, result.total - result.results.length),
-      ...(result.modeUnavailable ? { modeUnavailable: result.modeUnavailable } : {}),
+      ...(result.modeUnavailable ? { modeUnavailable: normalizeModeUnavailable(result.modeUnavailable) ?? result.modeUnavailable } : {}),
       results, omittedResults: result.results.length - end, has_more: hasMore,
       nextCursor: hasMore ? Buffer.from(JSON.stringify({ offset: end, request: cursor.request, ranking })).toString("base64url") : null,
     };

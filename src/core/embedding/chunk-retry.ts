@@ -154,6 +154,11 @@ export async function sweepChunkEmbeddings(opts: ChunkSweepOptions): Promise<Chu
       release();
     }
   }
+  // A consumed half-open probe with no reported outcome (shed, or every due
+  // row gone) must be released, or the breaker holds probing forever and the
+  // sweep stalls on outageOpen until restart. Attempts always report an
+  // outcome, so attempted === 0 means no outcome was reported.
+  if (attempted === 0) breaker.cancelProbe();
   return { attempted, repaired, failed, shed, deferred, outageOpen: deferred > 0 && repaired === 0 ? breaker.snapshot().state !== "closed" : undefined };
 }
 

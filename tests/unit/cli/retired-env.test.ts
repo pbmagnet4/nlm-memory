@@ -15,6 +15,13 @@ describe("warnOnRetiredEnvKeysOnce", () => {
     expect(logs).toHaveLength(1);
   });
 
+  it("warns for a retired NLM_INGEST_GATE key (review T3333-2)", () => {
+    const logs: string[] = [];
+    expect(warnOnRetiredEnvKeysOnce({ NLM_INGEST_GATE: "live" }, (m) => logs.push(m))).toBe(true);
+    expect(logs).toHaveLength(1);
+    expect(logs[0]).toContain("NLM_INGEST_GATE");
+  });
+
   it("stays silent when no retired key is set", () => {
     const logs: string[] = [];
     expect(warnOnRetiredEnvKeysOnce({}, (m) => logs.push(m))).toBe(false);

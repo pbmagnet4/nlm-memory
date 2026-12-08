@@ -488,6 +488,19 @@ describe("classifier judge lane (T3333)", () => {
     expect(answers["m1"]).toMatchObject({ type: "score", score: 0 });
   });
 
+  it("rejects nonconforming score lines instead of mis-scoring the night (review T3333-4)", async () => {
+    for (const content of ["m0: 12", "m0: 2.5", "m0:2x", "score: 2"]) {
+      const fetchImpl = (async () => new Response(JSON.stringify({
+        choices: [{ message: { content } }],
+      }), { status: 200 })) as typeof fetch;
+      await expect(askViaClassifyLane(
+        { prompt: "p" },
+        relevanceQuestions([{ id: "s1", label: "L", summary: "S" }], "same"),
+        { baseUrl: "http://gw", apiKey: "k", model: "m", timeoutMs: 1000, fetchImpl },
+      )).rejects.toThrow(/no score for m0/);
+    }
+  });
+
   it("fails the night when the lane reply has no score line", async () => {
     const fetchImpl = (async () => new Response(JSON.stringify({
       choices: [{ message: { content: "both look fine" } }],
