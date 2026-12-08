@@ -152,13 +152,18 @@ describe("runScheduledBackup (real sqlite)", () => {
     copy.close();
   });
 
-  it("names the finalize phase when it crosses the instrumented threshold", async () => {
+  it("names the finalize and predeploy phases when they cross the instrumented threshold", async () => {
     const lines: string[] = [];
     const res = await runScheduledBackup(deps({
       timing: { logger: (m: string) => lines.push(m), thresholdMs: 0 },
     }));
     expect(res.status).toBe("ok");
-    expect(lines).toEqual([expect.stringMatching(/^\[loop\] sync db-backup:finalize \d/)]);
+    // finalize stays lean (promotion + nightly rotation); the pre-deploy rm
+    // burst moved to its own phase (T3400).
+    expect(lines).toEqual([
+      expect.stringMatching(/^\[loop\] sync db-backup:finalize \d/),
+      expect.stringMatching(/^\[loop\] sync db-backup:predeploy \d/),
+    ]);
   });
 
   it("skips while the newest scheduled snapshot is inside the interval", async () => {

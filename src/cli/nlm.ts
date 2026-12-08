@@ -3774,7 +3774,7 @@ const backupCommand = program
       // NLM_BACKUP_WEEKLY_DIR is configured.
       const preKeepDays = predeployKeepDays(process.env);
       try {
-        const pre = runPredeployRetention(dirname(dbPath()), { keepDays: preKeepDays });
+        const pre = await runPredeployRetention(dirname(dbPath()), { keepDays: preKeepDays });
         if (pre.pruned.length > 0) console.log(`Pruned ${pre.pruned.length} pre-deploy ${pre.pruned.length === 1 ? "copy" : "copies"} older than ${preKeepDays}d (newest kept)`);
         if (pre.refused) console.log(pre.refused);
       } catch (e) {

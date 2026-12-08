@@ -12,10 +12,11 @@ import {
   offdiskDir,
   predeployBackupsToPrune,
   PREDEPLOY_KEEP_DAYS_DEFAULT,
+  removeFilesYielding,
   removeWithSidecars,
   resolveWeeklyDir,
   runPredeployRetention,
-  runWeeklyOffdiskCopy,
+  runWeeklyOffdiskSync,
   WEEKLY_KEEP_DEFAULT,
   weeklyKeep,
 } from "../../../../src/core/storage/predeploy-retention.js";
@@ -131,7 +132,7 @@ describe("runPredeployRetention (temp data dir)", () => {
 
   const logger = (m: string) => logs.push(m);
 
-  it("deletes exactly the expired groups and logs every deletion", () => {
+  it("deletes exactly the expired groups and logs every deletion", async () => {
     for (const f of [
       "canonical.sqlite.bak-20261123-t1770-timing",
       "canonical.sqlite.bak-20261123-t1770-timing-shm",
@@ -145,7 +146,7 @@ describe("runPredeployRetention (temp data dir)", () => {
       join(dir, "backup-integrity.json"),
       JSON.stringify({ at: new Date(NOW).toISOString(), ...OK_INTEGRITY, checkMs: 5 }),
     );
-    const res = runPredeployRetention(dir, { nowMs: NOW, logger });
+    const res = await runPredeployRetention(dir, { nowMs: NOW, logger });
     expect([...res.pruned].sort()).toEqual([
       "canonical.sqlite.bak-20261123-t1770-timing",
       "canonical.sqlite.bak-20261123-t1770-timing-shm",
@@ -162,7 +163,7 @@ describe("runPredeployRetention (temp data dir)", () => {
     }
   });
 
-  it("deletes nothing when the integrity state reports a failed check", () => {
+  it("deletes nothing when the integrity state reports a failed check", async () => {
     for (const f of [
       "canonical.sqlite.bak-20261123-t1770-timing",
       "canonical.sqlite.bak-20261201-rc12-public",
@@ -173,34 +174,84 @@ describe("runPredeployRetention (temp data dir)", () => {
       join(dir, "backup-integrity.json"),
       JSON.stringify({ at: new Date(NOW).toISOString(), ...FAILED_INTEGRITY, checkMs: 5 }),
     );
-    const res = runPredeployRetention(dir, { nowMs: NOW, logger });
+    const res = await runPredeployRetention(dir, { nowMs: NOW, logger });
     expect(res.pruned).toEqual([]);
     expect(res.refused).toMatch(/verification failed/);
     expect(readdirSync(dir)).toHaveLength(3);
   });
 
-  it("review #1 fail-closed IO: deletes nothing when the integrity state is missing", () => {
+  it("review #1 fail-closed IO: deletes nothing when the integrity state is missing", async () => {
     for (const f of [
       "canonical.sqlite.bak-20261123-t1770-timing",
       "canonical.sqlite.bak-20261201-rc12-public",
     ]) {
       writeFileSync(join(dir, f), "x");
     }
-    const res = runPredeployRetention(dir, { nowMs: NOW, logger });
+    const res = await runPredeployRetention(dir, { nowMs: NOW, logger });
     expect(res.pruned).toEqual([]);
     expect(res.refused).toMatch(/no verified/i);
     expect(readdirSync(dir)).toHaveLength(2);
     expect(logs.some((l) => /no verified/i.test(l))).toBe(true);
   });
 
-  it("review #1 fail-closed IO: corrupt integrity JSON refuses too", () => {
+  it("review #1 fail-closed IO: corrupt integrity JSON refuses too", async () => {
     writeFileSync(join(dir, "canonical.sqlite.bak-20261123-old"), "x");
     writeFileSync(join(dir, "canonical.sqlite.bak-20261201-newest"), "x");
     writeFileSync(join(dir, "backup-integrity.json"), "not json{");
-    const res = runPredeployRetention(dir, { nowMs: NOW, logger });
+    const res = await runPredeployRetention(dir, { nowMs: NOW, logger });
     expect(res.pruned).toEqual([]);
     expect(res.refused).toMatch(/no verified/i);
     expect(readdirSync(dir)).toHaveLength(3);
+  });
+
+  it("T3400 follow-up: the loop turns between deletions", async () => {
+    for (const f of [
+      "canonical.sqlite.bak-20261123-first",
+      "canonical.sqlite.bak-20261124-second",
+      "canonical.sqlite.bak-20261201-newest",
+    ]) {
+      writeFileSync(join(dir, f), "x");
+    }
+    writeFileSync(
+      join(dir, "backup-integrity.json"),
+      JSON.stringify({ at: new Date(NOW).toISOString(), ...OK_INTEGRITY, checkMs: 5 }),
+    );
+    // A tick queued before the op must fire before the op finishes: the op
+    // needs several loop iterations (one unlink + one yield per victim), so
+    // a fully synchronous burst would leave "tick" last instead.
+    const order: string[] = [];
+    setImmediate(() => {
+      order.push("tick");
+    });
+    let n = 0;
+    const res = await runPredeployRetention(dir, {
+      nowMs: NOW,
+      logger: (m) => {
+        if (m.includes("pruned pre-deploy copy")) {
+          n += 1;
+          order.push(`log${n}`);
+        }
+        logs.push(m);
+      },
+    });
+    expect(res.pruned).toHaveLength(2);
+    expect(order).toContain("tick");
+    expect(order.at(-1)).toBe("log2");
+  });
+});
+
+describe("T3400 follow-up removeFilesYielding", () => {
+  it("deletes every path (the turn-between-files proof lives in the pre-deploy log test above)", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "nlm-yield-"));
+    try {
+      const files = ["a.sqlite", "b.sqlite", "c.sqlite"].map((f) => join(dir, f));
+      for (const f of files) writeFileSync(f, "x");
+      await removeFilesYielding(files);
+      expect(readdirSync(dir)).toEqual([]);
+      await removeFilesYielding([]);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });
 
@@ -227,7 +278,7 @@ describe("weekly off-disk copy", () => {
       age(join(src, "canonical-202611010000.sqlite"), 30);
       makeDb(join(src, "canonical-202612071200.sqlite"), "new");
       const logs: string[] = [];
-      const res = await runWeeklyOffdiskCopy({ backupsDir: src, targetDir: dst, dataDir: src, logger: (m) => logs.push(m) });
+      const res = await runWeeklyOffdiskSync({ backupsDir: src, targetDir: dst, dataDir: src, logger: (m) => logs.push(m) });
       expect(res.copied).toBe("canonical-202612071200.sqlite");
       expect(res.pruned).toEqual([]);
       // Atomic: the promoted name is there, no temp name remains.
@@ -247,7 +298,7 @@ describe("weekly off-disk copy", () => {
     const dst = mkdtempSync(join(tmpdir(), "nlm-offdisk-mode-dst-"));
     try {
       makeDb(join(src, "canonical-202612071200.sqlite"), "new");
-      const res = await runWeeklyOffdiskCopy({ backupsDir: src, targetDir: dst, dataDir: src, logger: () => {} });
+      const res = await runWeeklyOffdiskSync({ backupsDir: src, targetDir: dst, dataDir: src, logger: () => {} });
       expect(res.copied).toBe("canonical-202612071200.sqlite");
       expect(statSync(join(dst, "canonical-202612071200.sqlite")).mode & 0o777).toBe(0o600);
     } finally {
@@ -263,8 +314,8 @@ describe("weekly off-disk copy", () => {
       makeDb(join(src, "canonical-202612071200.sqlite"), "new");
       const logs: string[] = [];
       const logger = (m: string) => logs.push(m);
-      await runWeeklyOffdiskCopy({ backupsDir: src, targetDir: dst, dataDir: src, logger });
-      const second = await runWeeklyOffdiskCopy({ backupsDir: src, targetDir: dst, dataDir: src, logger });
+      await runWeeklyOffdiskSync({ backupsDir: src, targetDir: dst, dataDir: src, logger });
+      const second = await runWeeklyOffdiskSync({ backupsDir: src, targetDir: dst, dataDir: src, logger });
       expect(second.copied).toBeNull();
       expect(second.skipped).toMatch(/fresh/);
       expect(second.pruned).toEqual([]);
@@ -294,7 +345,7 @@ describe("weekly off-disk copy", () => {
       });
       makeDb(join(src, "canonical-202612071200.sqlite"), "new");
       const logs: string[] = [];
-      const res = await runWeeklyOffdiskCopy({
+      const res = await runWeeklyOffdiskSync({
         backupsDir: src,
         targetDir: dst,
         dataDir: src,
@@ -324,7 +375,7 @@ describe("weekly off-disk copy", () => {
         age(join(dst, f), 60 - i * 10);
       });
       const logs: string[] = [];
-      const res = await runWeeklyOffdiskCopy({
+      const res = await runWeeklyOffdiskSync({
         backupsDir: src,
         targetDir: dst,
         dataDir: src,
@@ -352,7 +403,7 @@ describe("weekly off-disk copy", () => {
       makeDb(join(dst, "canonical-202611010000.sqlite"), "old");
       age(join(dst, "canonical-202611010000.sqlite"), 30);
       const logs: string[] = [];
-      const res = await runWeeklyOffdiskCopy({
+      const res = await runWeeklyOffdiskSync({
         backupsDir: src,
         targetDir: dst,
         dataDir: src,
@@ -389,7 +440,7 @@ describe("weekly off-disk copy", () => {
         age(join(dst, f), names.length - i); // newest is 1d old → no copy due
       });
       const logs: string[] = [];
-      const res = await runWeeklyOffdiskCopy({
+      const res = await runWeeklyOffdiskSync({
         backupsDir: src,
         targetDir: dst,
         dataDir: src,
@@ -426,7 +477,7 @@ describe("weekly off-disk copy", () => {
         age(join(dst, f), names.length - i);
       });
       const logs: string[] = [];
-      const res = await runWeeklyOffdiskCopy({
+      const res = await runWeeklyOffdiskSync({
         backupsDir: src,
         targetDir: dst,
         dataDir: src,
@@ -452,7 +503,7 @@ describe("weekly off-disk copy", () => {
       makeDb(join(src, "canonical-202612071200.sqlite"), "new");
       const target = join(root, "no-such-volume", "nlm");
       const logs: string[] = [];
-      const res = await runWeeklyOffdiskCopy({ backupsDir: src, targetDir: target, dataDir: src, logger: (m) => logs.push(m) });
+      const res = await runWeeklyOffdiskSync({ backupsDir: src, targetDir: target, dataDir: src, logger: (m) => logs.push(m) });
       expect(res.copied).toBeNull();
       expect(res.skipped).toMatch(/not mounted/);
       expect(res.pruned).toEqual([]);
@@ -468,7 +519,7 @@ describe("weekly off-disk copy", () => {
     const src = mkdtempSync(join(tmpdir(), "nlm-offdisk-empty-"));
     const dst = mkdtempSync(join(tmpdir(), "nlm-offdisk-empty-dst-"));
     try {
-      const res = await runWeeklyOffdiskCopy({ backupsDir: src, targetDir: dst, dataDir: src, logger: () => {} });
+      const res = await runWeeklyOffdiskSync({ backupsDir: src, targetDir: dst, dataDir: src, logger: () => {} });
       expect(res.copied).toBeNull();
       expect(res.pruned).toEqual([]);
     } finally {
@@ -498,7 +549,7 @@ describe("weekly off-disk copy", () => {
       // this job wrote. It must neither suppress copies nor be pruned.
       writeFileSync(join(dst, "canonical-evil.sqlite"), "x");
       const logs: string[] = [];
-      const res = await runWeeklyOffdiskCopy({
+      const res = await runWeeklyOffdiskSync({
         backupsDir: src,
         targetDir: dst,
         dataDir: src,
@@ -524,7 +575,7 @@ describe("weekly off-disk copy", () => {
       makeDb(join(backups, "canonical-202612071200.sqlite"), "new");
       const target = join(backups, "evil-target");
       const logs: string[] = [];
-      const res = await runWeeklyOffdiskCopy({
+      const res = await runWeeklyOffdiskSync({
         backupsDir: backups,
         targetDir: target,
         dataDir: root,
@@ -550,7 +601,7 @@ describe("weekly off-disk copy", () => {
       makeDb(join(backups, "canonical-202612071200.sqlite"), "new");
       const target = join(volRoot, "Backup"); // parent exists, leaf missing: unmounted volume
       const logs: string[] = [];
-      const res = await runWeeklyOffdiskCopy({
+      const res = await runWeeklyOffdiskSync({
         backupsDir: backups,
         targetDir: target,
         dataDir: dataRoot,
@@ -576,7 +627,7 @@ describe("weekly off-disk copy", () => {
       const target = join(volRoot, "file-target");
       writeFileSync(target, "not a directory");
       const logs: string[] = [];
-      const res = await runWeeklyOffdiskCopy({
+      const res = await runWeeklyOffdiskSync({
         backupsDir: backups,
         targetDir: target,
         dataDir: dataRoot,
@@ -600,7 +651,7 @@ describe("weekly off-disk copy", () => {
       makeDb(join(backups, "canonical-202612071200.sqlite"), "new");
       const target = join(volRoot, "a", "b", "nlm");
       const logs: string[] = [];
-      const res = await runWeeklyOffdiskCopy({
+      const res = await runWeeklyOffdiskSync({
         backupsDir: backups,
         targetDir: target,
         dataDir: dataRoot,

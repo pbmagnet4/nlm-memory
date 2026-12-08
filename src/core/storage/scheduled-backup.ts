@@ -37,7 +37,7 @@ import { basename, dirname, join } from "node:path";
 import { timeSyncSlice, type SyncSliceTimingOptions } from "@core/scheduler/loop-monitor.js";
 import { backupDir } from "./backup-rotation.js";
 import { runQuickCheckOnFile, type BackupCheckResult } from "./backup-check.js";
-import { offdiskDir, predeployKeepDays, removeWithSidecars, runPredeployRetention, runWeeklyOffdiskCopy, weeklyKeep } from "./predeploy-retention.js";
+import { deletePredeployVictims, offdiskDir, planPredeployRetention, predeployKeepDays, removeFilesYielding, removeWithSidecars, runWeeklyOffdiskCopy, weeklyKeep, type PredeployRetentionResult } from "./predeploy-retention.js";
 
 /** This job's own outputs. The older date-stamped canonical-YYYY-MM-DD.sqlite
  *  snapshots from `nlm backup` share the retention window (see
@@ -273,8 +273,11 @@ export async function runScheduledBackup(deps: BackupRunDeps): Promise<BackupRun
     log(`[backup] ${name} ${mib(bytes)} in ${ms}ms check=FAILED pruned=0 (snapshot discarded, everything kept)`);
     return { status: "failed", bytes, ms, integrityOk: false, reason: check.error ?? "quick_check failed" };
   }
-  // Promotion + rotation + pre-deploy retention are synchronous fs work on
-  // the db-backup job; instrumented so a future stall here names the phase.
+  // Promotion + nightly rotation are the finalize slice: rename the
+  // verified snapshot into place and compute the keep window. Victim
+  // deletion runs after the slice (below): each unlink costs one ~2 GB
+  // APFS delete, so doing them inside the slice is what pushed RC15 to
+  // 541.9ms.
   const pruned = timeSyncSlice("db-backup", "finalize", (): ReadonlyArray<string> => {
     renameSync(partial, dest);
     // The check may have left sidecars next to the temp name; the promoted
@@ -285,27 +288,29 @@ export async function runScheduledBackup(deps: BackupRunDeps): Promise<BackupRun
     // known-good copies for nothing.
     // T3201: one retention window for both nightly generations — the day the
     // operator runs `nlm backup` by hand must not escape the keep count.
-    const pruned: string[] = [...nightlySnapshotsToPrune(present(), backupKeep(env))];
-    for (const victim of pruned) {
-      if (victim === name) continue;
-      // Sidecars (`-shm`/`-wal` left next to a snapshot) die with their base.
-      for (const f of [victim, `${victim}-shm`, `${victim}-wal`]) {
-        rmSync(join(dir, f), { force: true });
-      }
-    }
-    // T3201: the backup job enforces the rest of the policy itself —
-    // pre-deploy bak-* cleanup (newest always kept, refused when the last
-    // verification failed) plus the weekly off-disk copy when a target is
-    // configured. Best-effort: a retention failure must not fail a verified
-    // backup.
+    return [...nightlySnapshotsToPrune(present(), backupKeep(env))];
+  }, deps.timing ?? {});
+  // T3400 follow-up: victim unlinks run one at a time on the threadpool
+  // with a loop turn between files, so a rotation burst never stalls the
+  // loop. Sidecars (`-shm`/`-wal`) die with their base.
+  await removeFilesYielding(
+    pruned.flatMap((victim) => victim === name ? [] : [victim, `${victim}-shm`, `${victim}-wal`].map((f) => join(dir, f))),
+  );
+  // T3201 pre-deploy bak-* cleanup (newest always kept, fail-closed on a
+  // missing/failed verification). Selection stays in its own slice;
+  // deletions yield like the nightly ones. Best-effort: a retention
+  // failure must not fail a verified backup.
+  const prePlan = timeSyncSlice("db-backup", "predeploy", (): PredeployRetentionResult =>
+    planPredeployRetention(dataDir, { keepDays: predeployKeepDays(env), logger: log }), deps.timing ?? {});
+  if (prePlan.refused) {
+    log(`[backup] WARN ${prePlan.refused}`);
+  } else {
     try {
-      const pre = runPredeployRetention(dataDir, { keepDays: predeployKeepDays(env), logger: log });
-      if (pre.refused) log(`[backup] WARN ${pre.refused}`);
+      await deletePredeployVictims(dataDir, prePlan.pruned, log);
     } catch (e) {
       log(`[backup] WARN pre-deploy retention skipped: ${e instanceof Error ? e.message : String(e)}`);
     }
-    return pruned;
-  }, deps.timing ?? {});
+  }
   const weeklyDir = offdiskDir(env);
   if (weeklyDir !== null) {
     try {
