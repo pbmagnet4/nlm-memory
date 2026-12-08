@@ -480,6 +480,9 @@ export class ScanScheduler {
     const store = this.opts.store;
     const _pgPool = store instanceof PgSessionStore ? store.pool : null;
     const sqliteDb = store instanceof PgSessionStore ? null : store.rawDb();
+    // T3363: the store's persistent read pool serves scanOnce's adapter_state
+    // SELECT — one warm pool per tick instead of a one-shot worker spawn.
+    const readPool = store instanceof PgSessionStore ? undefined : store.readPool;
     // T1770: daily cheap-invariant sweep off the main JS loop. File-backed
     // SQLite runs in a worker thread over a separate read-only connection
     // (awaiting it yields the event loop, so HTTP/recall stay served); the
@@ -519,7 +522,7 @@ export class ScanScheduler {
           };
         results = await this.timed(`scan:${adapter.name}`, () => _pgPool
           ? scanOncePg(adapter, this.opts.idleMinutes, _pgPool, Date.now(), this.opts.logger, this.scanPacing, incremental)
-          : scanOnce(adapter, this.opts.idleMinutes, sqliteDb!, Date.now(), this.opts.logger, this.scanPacing, incremental));
+          : scanOnce(adapter, this.opts.idleMinutes, sqliteDb!, Date.now(), this.opts.logger, this.scanPacing, incremental, readPool));
         this.scanHighWater.set(adapter.name, Date.now());
       } catch (e) {
         this.opts.logger(

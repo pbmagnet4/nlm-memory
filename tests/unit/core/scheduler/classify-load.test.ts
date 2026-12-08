@@ -10,27 +10,10 @@ import { resolveClassifierTuning, NO_STORED_SETTINGS } from "../../../../src/cor
 import { LLMUnreachableError, ClassifierSchemaError } from "../../../../src/ports/llm-client.js";
 import type { LLMClient } from "../../../../src/ports/llm-client.js";
 import type { SessionChunk, TranscriptAdapter } from "../../../../src/ports/transcript-adapter.js";
-import type Database from "better-sqlite3";
-
-// T3362: run the per-tick adapter_state read inline. The backoff under test
-// is pure Date arithmetic (the suite already fakes Date), but scanOnce routes
-// that SELECT through a one-shot read-only worker when the handle is
-// file-backed (~190ms a spawn solo, tens of seconds under gate load for the
-// 8-tick caps test). The mock runs the identical SQL inline with identical
-// rows (it mirrors queryDbReadonly's own :memory: branch); the worker
-// transport itself is covered by the T3358 off-loop tests.
-vi.mock("@core/storage/sqlite-read-offloop.js", async (importOriginal) => {
-  const mod = await importOriginal<typeof import("@core/storage/sqlite-read-offloop.js")>();
-  return {
-    ...mod,
-    queryDbReadonly: async <T,>(
-      db: Database.Database,
-      sql: string,
-      params: ReadonlyArray<string | number | null>,
-    ): Promise<ReadonlyArray<T>> =>
-      db.prepare<unknown[], T>(sql).all(...([...params] as unknown[])),
-  };
-});
+// T3362 diagnosed this file's flake (per-tick one-shot read workers); T3363
+// fixed the cause — the scheduler passes its store's persistent read pool
+// into scanOnce, so ticks reuse a warm worker. These tests exercise that
+// pool path end to end with identical rows.
 
 const MIGRATIONS_DIR = resolve(__dirname, "../../../../migrations");
 const OK = { label: "l", summary: "s", entities: [], decisions: [], open: [], confidence: 0.9, facts: [] };

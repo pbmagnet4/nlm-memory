@@ -344,16 +344,16 @@ describe("HermesAgentAdapter through scanOnce", () => {
     await storage.init();
     try {
       const adapter = new HermesAgentAdapter({ dbPath });
-      const first = await scanOnce(adapter, 15, storage.rawDb());
+      const first = await scanOnce(adapter, 15, storage.rawDb(), Date.now(), console.error, undefined, undefined, storage.sessions.readPool);
       expect(first).toHaveLength(1);
       const { chunk, fileSize } = first[0]!;
       expect(chunk.sourcePath).toBe(`${dbPath}::sess_scan`);
       recordClassified(storage.rawDb(), adapter.name, chunk.sourcePath, chunk.id, fileSize);
 
-      expect(await scanOnce(adapter, 15, storage.rawDb())).toHaveLength(0);
+      expect(await scanOnce(adapter, 15, storage.rawDb(), Date.now(), console.error, undefined, undefined, storage.sessions.readPool)).toHaveLength(0);
 
       addMessage(db, { sessionId: "sess_scan", role: "user", content: "and one more", timestamp: hourAgo + 60 });
-      expect(await scanOnce(adapter, 15, storage.rawDb())).toHaveLength(1);
+      expect(await scanOnce(adapter, 15, storage.rawDb(), Date.now(), console.error, undefined, undefined, storage.sessions.readPool)).toHaveLength(1);
     } finally {
       await storage.close();
       rmSync(store, { recursive: true, force: true });

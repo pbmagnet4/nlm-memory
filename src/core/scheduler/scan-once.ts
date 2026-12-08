@@ -32,6 +32,7 @@ import type {
   TranscriptAdapter,
 } from "@ports/transcript-adapter.js";
 import { queryDbReadonly } from "@core/storage/sqlite-read-offloop.js";
+import type { SqliteReadPool } from "@core/storage/sqlite-read-pool.js";
 import { yieldToEventLoop } from "@core/util/yield-loop.js";
 import { recordIngestProgress } from "@core/health/classify-outcomes.js";
 
@@ -259,6 +260,11 @@ export async function scanOnce(
   log: (msg: string) => void = console.error,
   pacing: ScanPacing = DEFAULT_SCAN_PACING,
   incremental?: ScanIncremental,
+  // T3363: persistent read pool for the adapter_state SELECT when the caller
+  // has one (the scheduler passes its store's pool). Absent, the read falls
+  // back to a one-shot worker (file-backed) or inline (`:memory:`) exactly
+  // as before — same SQL, same rows either way.
+  pool?: SqliteReadPool,
 ): Promise<ReadonlyArray<ScanResult>> {
   const idleMs = idleMinutes * 60 * 1000;
   const yieldFn = pacing.yieldFn ?? yieldToEventLoop;
@@ -269,12 +275,12 @@ export async function scanOnce(
   // fields are accepted but no longer emit (documented in ScanPacing).
   void pacing.loopLogger;
   void pacing.loopThresholdMs;
-  const stateRows = await queryDbReadonly<AdapterStateRow>(
-    db,
-    "SELECT source_path, file_size, session_id, COALESCE(failure_count, 0) AS failure_count FROM adapter_state WHERE adapter_name = ?",
-    [adapter.name],
-    { label: `scan adapter_state:${adapter.name} worker` },
-  );
+  const stateSql =
+    "SELECT source_path, file_size, session_id, COALESCE(failure_count, 0) AS failure_count FROM adapter_state WHERE adapter_name = ?";
+  const stateLabel = `scan adapter_state:${adapter.name} worker`;
+  const stateRows = pool
+    ? await pool.query<AdapterStateRow>(stateSql, [adapter.name], { label: stateLabel })
+    : await queryDbReadonly<AdapterStateRow>(db, stateSql, [adapter.name], { label: stateLabel });
   const byPath = new Map<string, AdapterStateRow>(stateRows.map((r) => [r.source_path, r]));
 
   const out: ScanResult[] = [];
