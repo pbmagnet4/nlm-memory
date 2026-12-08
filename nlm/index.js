@@ -927,6 +927,13 @@ function parseRelativeFloor(raw, fallback) {
   return parsed;
 }
 
+// src/core/hook/prompt-recall-enabled.ts
+function promptRecallEnabled(env = process.env) {
+  const raw = env["NLM_HOOK_PROMPT_RECALL"]?.trim();
+  if (raw === void 0 || raw === "") return false;
+  return raw.toLowerCase() !== "off";
+}
+
 // src/hook/prompt-recall-hook.ts
 var scoreThreshold = () => parseScoreFloor(process.env["NLM_RECALL_SCORE_FLOOR"]);
 var relativeFloor = () => parseRelativeFloor(process.env["NLM_RECALL_REL_FLOOR"], 0.9);
@@ -972,11 +979,6 @@ async function withDeadline(p, ms, fallback) {
 function hookRuntimeFromEnv(env = process.env) {
   const raw = env["NLM_HOOK_RUNTIME"]?.trim();
   return raw ? raw : "claude-code";
-}
-function promptRecallEnabled(env = process.env) {
-  const raw = env["NLM_HOOK_PROMPT_RECALL"]?.trim();
-  if (raw === void 0 || raw === "") return false;
-  return raw.toLowerCase() !== "off";
 }
 function buildRecallQuery(input, env = process.env) {
   if (env["NLM_HOOK_CONTEXT_RECALL"] !== "1") return input.prompt;
