@@ -132,7 +132,7 @@ import { buildFailureModeBlock } from "@core/signals/failure-mode-recall.js";
 import { aggregateFailureModes } from "@core/signals/aggregate.js";
 import { parseRelativeFloor } from "../hook/score-floor.js";
 import { warmupSnapshot } from "@core/health/warmup-state.js";
-import { buildSloResponse, type SloSink, type SloState } from "@core/health/slo-metrics.js";
+import { buildSloResponse, isHookPromptRecallOff, SLO_TARGETS, type SloSink, type SloState } from "@core/health/slo-metrics.js";
 import { laneHealthSnapshot } from "@core/health/embedding-lane-state.js";
 import { inflightSnapshot } from "@core/health/embed-inflight.js";
 import { recallEmbedBreaker } from "@core/health/embed-breaker.js";
@@ -850,6 +850,8 @@ function registerHealthRoute(app: Hono<AppEnv>, deps: HttpDeps): void {
   // SLO rollup (T1771): rolling-window actuals for the four daemon targets,
   // with the breached target names. Fixtures exercise the math in
   // tests/unit/core/health/slo-metrics.test.ts; this route is thin.
+  // The env read lives here, at the entry point (T3360 review): the pure
+  // computation takes the basis via SloComputeOptions and never reads env.
   app.get("/api/health/slo", (c) => {
     const snapshot = deps.slo?.snapshot;
     if (!snapshot) return c.json({ error: "slo metrics not wired" }, 503);
@@ -857,7 +859,9 @@ function registerHealthRoute(app: Hono<AppEnv>, deps: HttpDeps): void {
     if (raw !== "24h" && raw !== "7d") {
       return c.json({ error: `unknown window "${raw}" (expected "24h" or "7d")` }, 400);
     }
-    return c.json(buildSloResponse(snapshot(), raw, Date.now()));
+    return c.json(buildSloResponse(snapshot(), raw, Date.now(), SLO_TARGETS, {
+      hookPromptRecallOff: isHookPromptRecallOff(),
+    }));
   });
 
   // Passive update poll for the UI. Same daily-cached check the CLI
