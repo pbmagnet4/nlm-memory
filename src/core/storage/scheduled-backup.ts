@@ -273,8 +273,11 @@ export async function runScheduledBackup(deps: BackupRunDeps): Promise<BackupRun
     log(`[backup] ${name} ${mib(bytes)} in ${ms}ms check=FAILED pruned=0 (snapshot discarded, everything kept)`);
     return { status: "failed", bytes, ms, integrityOk: false, reason: check.error ?? "quick_check failed" };
   }
-  // Promotion + rotation + pre-deploy retention are synchronous fs work on
-  // the db-backup job; instrumented so a future stall here names the phase.
+  // Promotion + nightly rotation are the finalize slice: rename the
+  // verified snapshot into place and enforce the keep window. Kept small
+  // on purpose — T3400 moved the pre-deploy rm burst (one unlink per
+  // expired ~2 GB copy; 541.9ms on RC15) into its own phase below so this
+  // slice stays under its 250ms budget.
   const pruned = timeSyncSlice("db-backup", "finalize", (): ReadonlyArray<string> => {
     renameSync(partial, dest);
     // The check may have left sidecars next to the temp name; the promoted
@@ -293,18 +296,18 @@ export async function runScheduledBackup(deps: BackupRunDeps): Promise<BackupRun
         rmSync(join(dir, f), { force: true });
       }
     }
-    // T3201: the backup job enforces the rest of the policy itself —
-    // pre-deploy bak-* cleanup (newest always kept, refused when the last
-    // verification failed) plus the weekly off-disk copy when a target is
-    // configured. Best-effort: a retention failure must not fail a verified
-    // backup.
+    return pruned;
+  }, deps.timing ?? {});
+  // T3201 pre-deploy bak-* cleanup (newest always kept, fail-closed on a
+  // missing/failed verification). Best-effort: a retention failure must
+  // not fail a verified backup.
+  timeSyncSlice("db-backup", "predeploy", (): void => {
     try {
       const pre = runPredeployRetention(dataDir, { keepDays: predeployKeepDays(env), logger: log });
       if (pre.refused) log(`[backup] WARN ${pre.refused}`);
     } catch (e) {
       log(`[backup] WARN pre-deploy retention skipped: ${e instanceof Error ? e.message : String(e)}`);
     }
-    return pruned;
   }, deps.timing ?? {});
   const weeklyDir = offdiskDir(env);
   if (weeklyDir !== null) {

@@ -15,7 +15,7 @@ import {
   removeWithSidecars,
   resolveWeeklyDir,
   runPredeployRetention,
-  runWeeklyOffdiskCopy,
+  runWeeklyOffdiskSync,
   WEEKLY_KEEP_DEFAULT,
   weeklyKeep,
 } from "../../../../src/core/storage/predeploy-retention.js";
@@ -227,7 +227,7 @@ describe("weekly off-disk copy", () => {
       age(join(src, "canonical-202611010000.sqlite"), 30);
       makeDb(join(src, "canonical-202612071200.sqlite"), "new");
       const logs: string[] = [];
-      const res = await runWeeklyOffdiskCopy({ backupsDir: src, targetDir: dst, dataDir: src, logger: (m) => logs.push(m) });
+      const res = await runWeeklyOffdiskSync({ backupsDir: src, targetDir: dst, dataDir: src, logger: (m) => logs.push(m) });
       expect(res.copied).toBe("canonical-202612071200.sqlite");
       expect(res.pruned).toEqual([]);
       // Atomic: the promoted name is there, no temp name remains.
@@ -247,7 +247,7 @@ describe("weekly off-disk copy", () => {
     const dst = mkdtempSync(join(tmpdir(), "nlm-offdisk-mode-dst-"));
     try {
       makeDb(join(src, "canonical-202612071200.sqlite"), "new");
-      const res = await runWeeklyOffdiskCopy({ backupsDir: src, targetDir: dst, dataDir: src, logger: () => {} });
+      const res = await runWeeklyOffdiskSync({ backupsDir: src, targetDir: dst, dataDir: src, logger: () => {} });
       expect(res.copied).toBe("canonical-202612071200.sqlite");
       expect(statSync(join(dst, "canonical-202612071200.sqlite")).mode & 0o777).toBe(0o600);
     } finally {
@@ -263,8 +263,8 @@ describe("weekly off-disk copy", () => {
       makeDb(join(src, "canonical-202612071200.sqlite"), "new");
       const logs: string[] = [];
       const logger = (m: string) => logs.push(m);
-      await runWeeklyOffdiskCopy({ backupsDir: src, targetDir: dst, dataDir: src, logger });
-      const second = await runWeeklyOffdiskCopy({ backupsDir: src, targetDir: dst, dataDir: src, logger });
+      await runWeeklyOffdiskSync({ backupsDir: src, targetDir: dst, dataDir: src, logger });
+      const second = await runWeeklyOffdiskSync({ backupsDir: src, targetDir: dst, dataDir: src, logger });
       expect(second.copied).toBeNull();
       expect(second.skipped).toMatch(/fresh/);
       expect(second.pruned).toEqual([]);
@@ -294,7 +294,7 @@ describe("weekly off-disk copy", () => {
       });
       makeDb(join(src, "canonical-202612071200.sqlite"), "new");
       const logs: string[] = [];
-      const res = await runWeeklyOffdiskCopy({
+      const res = await runWeeklyOffdiskSync({
         backupsDir: src,
         targetDir: dst,
         dataDir: src,
@@ -324,7 +324,7 @@ describe("weekly off-disk copy", () => {
         age(join(dst, f), 60 - i * 10);
       });
       const logs: string[] = [];
-      const res = await runWeeklyOffdiskCopy({
+      const res = await runWeeklyOffdiskSync({
         backupsDir: src,
         targetDir: dst,
         dataDir: src,
@@ -352,7 +352,7 @@ describe("weekly off-disk copy", () => {
       makeDb(join(dst, "canonical-202611010000.sqlite"), "old");
       age(join(dst, "canonical-202611010000.sqlite"), 30);
       const logs: string[] = [];
-      const res = await runWeeklyOffdiskCopy({
+      const res = await runWeeklyOffdiskSync({
         backupsDir: src,
         targetDir: dst,
         dataDir: src,
@@ -389,7 +389,7 @@ describe("weekly off-disk copy", () => {
         age(join(dst, f), names.length - i); // newest is 1d old → no copy due
       });
       const logs: string[] = [];
-      const res = await runWeeklyOffdiskCopy({
+      const res = await runWeeklyOffdiskSync({
         backupsDir: src,
         targetDir: dst,
         dataDir: src,
@@ -426,7 +426,7 @@ describe("weekly off-disk copy", () => {
         age(join(dst, f), names.length - i);
       });
       const logs: string[] = [];
-      const res = await runWeeklyOffdiskCopy({
+      const res = await runWeeklyOffdiskSync({
         backupsDir: src,
         targetDir: dst,
         dataDir: src,
@@ -452,7 +452,7 @@ describe("weekly off-disk copy", () => {
       makeDb(join(src, "canonical-202612071200.sqlite"), "new");
       const target = join(root, "no-such-volume", "nlm");
       const logs: string[] = [];
-      const res = await runWeeklyOffdiskCopy({ backupsDir: src, targetDir: target, dataDir: src, logger: (m) => logs.push(m) });
+      const res = await runWeeklyOffdiskSync({ backupsDir: src, targetDir: target, dataDir: src, logger: (m) => logs.push(m) });
       expect(res.copied).toBeNull();
       expect(res.skipped).toMatch(/not mounted/);
       expect(res.pruned).toEqual([]);
@@ -468,7 +468,7 @@ describe("weekly off-disk copy", () => {
     const src = mkdtempSync(join(tmpdir(), "nlm-offdisk-empty-"));
     const dst = mkdtempSync(join(tmpdir(), "nlm-offdisk-empty-dst-"));
     try {
-      const res = await runWeeklyOffdiskCopy({ backupsDir: src, targetDir: dst, dataDir: src, logger: () => {} });
+      const res = await runWeeklyOffdiskSync({ backupsDir: src, targetDir: dst, dataDir: src, logger: () => {} });
       expect(res.copied).toBeNull();
       expect(res.pruned).toEqual([]);
     } finally {
@@ -498,7 +498,7 @@ describe("weekly off-disk copy", () => {
       // this job wrote. It must neither suppress copies nor be pruned.
       writeFileSync(join(dst, "canonical-evil.sqlite"), "x");
       const logs: string[] = [];
-      const res = await runWeeklyOffdiskCopy({
+      const res = await runWeeklyOffdiskSync({
         backupsDir: src,
         targetDir: dst,
         dataDir: src,
@@ -524,7 +524,7 @@ describe("weekly off-disk copy", () => {
       makeDb(join(backups, "canonical-202612071200.sqlite"), "new");
       const target = join(backups, "evil-target");
       const logs: string[] = [];
-      const res = await runWeeklyOffdiskCopy({
+      const res = await runWeeklyOffdiskSync({
         backupsDir: backups,
         targetDir: target,
         dataDir: root,
@@ -550,7 +550,7 @@ describe("weekly off-disk copy", () => {
       makeDb(join(backups, "canonical-202612071200.sqlite"), "new");
       const target = join(volRoot, "Backup"); // parent exists, leaf missing: unmounted volume
       const logs: string[] = [];
-      const res = await runWeeklyOffdiskCopy({
+      const res = await runWeeklyOffdiskSync({
         backupsDir: backups,
         targetDir: target,
         dataDir: dataRoot,
@@ -576,7 +576,7 @@ describe("weekly off-disk copy", () => {
       const target = join(volRoot, "file-target");
       writeFileSync(target, "not a directory");
       const logs: string[] = [];
-      const res = await runWeeklyOffdiskCopy({
+      const res = await runWeeklyOffdiskSync({
         backupsDir: backups,
         targetDir: target,
         dataDir: dataRoot,
@@ -600,7 +600,7 @@ describe("weekly off-disk copy", () => {
       makeDb(join(backups, "canonical-202612071200.sqlite"), "new");
       const target = join(volRoot, "a", "b", "nlm");
       const logs: string[] = [];
-      const res = await runWeeklyOffdiskCopy({
+      const res = await runWeeklyOffdiskSync({
         backupsDir: backups,
         targetDir: target,
         dataDir: dataRoot,

@@ -48,11 +48,51 @@ themselves:
   WARN and the written snapshot still stands.
   A failed copy or failed verification discards the temp, keeps every
   existing copy, and prunes nothing; pruning without a fresh verified copy
-  re-verifies the newest target copy first and refuses on failure. A missing
-  target parent means the volume is not mounted: the run fails soft without
-  creating directories on the root volume. No target is configured in this
-  repo — set the env value to the mounted path rather than inventing one;
-  same-disk snapshots protect against bad migrations, not disk loss.
+  re-verifies the newest target copy first and refuses on failure.
+  T3400: every filesystem touch of the target runs in a child process,
+  never on the daemon main thread. The child is SIGKILLed past its budget
+  (60s for the inspect/listing phase, size-proportional for copy: base
+  120s + 5 MiB/s up to 15 min), logs one ERROR naming the path, and the
+  daemon keeps serving. A worker thread is NOT enough isolation here:
+  `worker.terminate()` hangs when the thread is parked in a blocking
+  `open()`, proven with a FIFO in `tests/unit/core/storage/offdisk-isolation.test.ts`.
+
+## External volumes and macOS privacy (TCC) — read before re-enabling
+
+RC15 (2026-12-08): the daemon main thread parked ~24 min in
+`fs.readdirSync → open()` on `/Volumes/Promise RAID/Backups/MSM5/nlm`;
+no logs, every HTTP/MCP request got TCP resets. `ls` from a shell worked
+the whole time. That combination — shell fine, daemon wedged — is the
+signature of a TCC gate, not a dead disk.
+
+- `/Volumes/*` is TCC-gated (service `SystemPolicyRemovableVolumes`):
+  access needs the **Files & Folders → Removable Volumes** toggle or
+  **Full Disk Access** for the *responsible* app identity — not just Unix
+  permission bits. A shell works because Terminal holds a grant; that
+  proves nothing about the daemon.
+- TCC judges a launchd job as **the job's program**. The daemon runs
+  Homebrew node, which is **ad-hoc signed** (`codesign -dv
+  /opt/homebrew/bin/node` → `Signature=adhoc`), and ad-hoc signatures
+  cannot persist TCC grants. With no GUI session to answer it, the
+  consent prompt is never answered, so `open()` blocks indefinitely
+  instead of failing fast.
+- Re-enabling `NLM_BACKUP_WEEKLY_DIR` therefore needs one of: run node
+  from a properly signed binary that holds the Removable Volumes (or
+  Full Disk Access) grant, or an MDM/PPPC profile granting the job's
+  program. Until then the var stays unset (current mitigation — do not
+  re-enable blindly).
+- References: headless-Mac TCC wedge mechanism
+  ([laz.dev](https://laz.dev/for-agents/headless-mac-tcc-consent-prompt-wedge.html));
+  daemonized-server TCC loss on reparenting
+  ([herdr#390](https://github.com/herdrdev/herdr/issues/390));
+  Removable Volumes vs Full Disk Access service names
+  (`SystemPolicyRemovableVolumes`, `SystemPolicyAllFiles`);
+  timeout-and-continue precedent for launchd restores from `/Volumes`
+  (trusty-search warm-boot docs).
+- Nothing in this repo changes system settings: no `tccutil`, no TCC.db
+  writes, no prompt-clicking. Verify grants in System Settings → Privacy
+  & Security, and confirm the daemon's binary identity with `codesign`
+  before re-enabling.
 
 ## Environment
 
