@@ -129,25 +129,38 @@ export class MuseAdapter implements TranscriptAdapter {
    * `<parent>/subagent/<sub-id>/session.jsonl` (runtime id
    * `<parent>/agent-<sub-id>`). Only readdir + one stat on the match; the
    * 4 GB store is never materialised. Accepts the `muse_`-prefixed chunk id
-   * too. Null when this store holds no such session.
+   * too (the literal id is tried first, so a session dir genuinely named
+   * `muse_*` still resolves). Null when this store holds no such session.
    */
   async resolveSession(sessionId: string): Promise<string | null> {
-    const raw = sessionId.startsWith("muse_") ? sessionId.slice("muse_".length) : sessionId;
-    if (!raw || raw.includes("..") || raw.includes("\0")) return null;
-    const slash = raw.indexOf("/");
-    if (slash >= 0) {
-      const parent = raw.slice(0, slash);
-      const leaf = raw.slice(slash + 1);
-      const sub = leaf.startsWith("agent-") ? leaf.slice("agent-".length) : leaf;
-      if (!parent || !sub || parent.includes("/") || sub.includes("/")) return null;
-      return this.findSessionDir(
-        (dir) =>
-          basename(dir) === sub &&
-          basename(dirname(dir)) === "subagent" &&
-          basename(dirname(dirname(dir))) === parent,
+    const raws = sessionId.startsWith("muse_") ? [sessionId, sessionId.slice("muse_".length)] : [sessionId];
+    for (const raw of raws) {
+      if (!raw || raw.includes("..") || raw.includes("\0")) continue;
+      const slash = raw.indexOf("/");
+      if (slash >= 0) {
+        const parent = raw.slice(0, slash);
+        const leaf = raw.slice(slash + 1);
+        const sub = leaf.startsWith("agent-") ? leaf.slice("agent-".length) : leaf;
+        if (!parent || !sub || parent.includes("/") || sub.includes("/")) continue;
+        const found = await this.findSessionDir(
+          (dir) =>
+            basename(dir) === sub &&
+            basename(dirname(dir)) === "subagent" &&
+            basename(dirname(dirname(dir))) === parent,
+        );
+        if (found) return found;
+        continue;
+      }
+      // A top-level query must not match a subagent leaf sharing the
+      // basename: its derived runtime id (<parent>/agent-<sub>) can never
+      // equal the query, and returning it would make the exact-ID filter
+      // report "no transcript found" for an existing session.
+      const found = await this.findSessionDir(
+        (dir) => basename(dir) === raw && basename(dirname(dir)) !== "subagent",
       );
+      if (found) return found;
     }
-    return this.findSessionDir((dir) => basename(dir) === raw);
+    return null;
   }
 
   /** Directory-name walk for resolveSession: no file contents are read. */
