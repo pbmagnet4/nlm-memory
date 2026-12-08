@@ -95,6 +95,29 @@ describe("T3330 round 2: bounded intervals, overlap window, one lookup path", ()
   });
 });
 
+describe("T3330 round 3: open runs consult the window", () => {
+  it("excludes a reused name when neither its live run nor a past run overlapped", async () => {
+    const set = createActiveJobSet();
+    set.enter("scheduler-tick")(); // closed run, released immediately
+    await sleep(30); // separation: the past window below sits strictly after the release
+    const now = performance.now();
+    const leaveLive = set.enter("scheduler-tick"); // live run started after the window
+    const names = set.activeDuring(now - 20, now - 10);
+    leaveLive();
+    expect(names).not.toContain("scheduler-tick");
+  });
+
+  it("excludes a job entered after the queried window ended", () => {
+    const set = createActiveJobSet();
+    const now = performance.now();
+    const leave = set.enter("late-job"); // entered at ~now, after the window below
+    expect(set.activeDuring(now - 100, now - 50)).not.toContain("late-job");
+    leave();
+    // ...but a window covering its enter names it.
+    expect(set.activeDuring(now - 100, now + 1_000)).toContain("late-job");
+  });
+});
+
 describe("T3330 stall records persist attribution, old records still load", () => {
   let tmp: string;
   let statePath: string;
