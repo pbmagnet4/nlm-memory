@@ -176,8 +176,10 @@ export class CodexAdapter implements TranscriptAdapter {
     prune = false,
     depth = 0,
   ): Promise<void> {
-    // The sessions root itself is never pruned (see muse.ts).
-    if (prune && since && depth > 0 && !dirChangedSince(dir, since.getTime())) return;
+    // Only day dirs (depth 3+: YYYY/MM/DD[/...], the level directly
+    // containing rollout files) are pruned: a new rollout bumps only DD/,
+    // never MM/ or YYYY/. See muse.ts for the same shape.
+    if (prune && since && depth >= 3 && !dirChangedSince(dir, since.getTime())) return;
     let entries;
     try {
       entries = await fs.readdir(dir, { withFileTypes: true });

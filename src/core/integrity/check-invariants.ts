@@ -784,6 +784,21 @@ export interface StalePruneSource {
   readonly root: string;
 }
 
+/**
+ * Map registry rows to prune sources: enabled rows with a path only.
+ * `jsonl-generic` sources serve adapter names of the form `jsonl:<name>`.
+ */
+export function stalePruneSources(
+  rows: ReadonlyArray<{ kind: string; name: string; pathOrUrl: string | null; enabled: boolean }>,
+): StalePruneSource[] {
+  return rows
+    .filter((s) => s.enabled && s.pathOrUrl)
+    .map((s) => ({
+      adapterName: s.kind === "jsonl-generic" ? `jsonl:${s.name}` : s.kind,
+      root: s.pathOrUrl as string,
+    }));
+}
+
 export type StalePruneSkipReason = "root-unavailable" | "claimed" | "over-cap";
 
 export interface StalePruneSkip {
@@ -844,11 +859,33 @@ function oldestMissingAncestor(path: string, exists: (p: string) => boolean): st
   return oldest;
 }
 
+/**
+ * Split a state path into the filesystem object whose existence decides
+ * staleness. DB-keyed adapters (`<dbPath>::<sessionId>`) address rows inside
+ * a database file: the key itself never exists on disk, so the DB part is
+ * tested instead — a missing DB means every row under it is stale, while a
+ * live DB keeps its rows regardless of what the key string looks like.
+ */
+function staleParts(sourcePath: string): { file: string; dir: string; keyed: boolean } {
+  const keyAt = sourcePath.lastIndexOf("::");
+  const file = keyAt >= 0 ? sourcePath.slice(0, keyAt) : sourcePath;
+  return { file, dir: dirname(file), keyed: keyAt >= 0 };
+}
+
 function filterStaleAdapterState(
   rows: ReadonlyArray<{ adapter_name: string; source_path: string }>,
   pathExists: (p: string) => boolean = existsSync,
 ): Array<{ adapter_name: string; source_path: string }> {
-  return rows.filter((r) => !pathExists(r.source_path) && !pathExists(dirname(r.source_path)));
+  return rows.filter((r) => {
+    const { file, dir, keyed } = staleParts(r.source_path);
+    if (!pathExists(file)) {
+      // DB-keyed rows name no directory of their own: the DB file is the
+      // whole story. Plain files additionally require their directory gone,
+      // so a bare deleted transcript keeps its row and resumes on return.
+      return keyed || !pathExists(dir);
+    }
+    return false;
+  });
 }
 
 export function planStaleAdapterStatePrune(
@@ -924,7 +961,10 @@ function planStaleAdapterStatePruneForRows(
       }
       g.members.push(row);
     } else {
-      const oldRoot = oldestMissingAncestor(r.source_path, exists);
+      // Anchor orphans on the filesystem object the staleness test used
+      // (the DB part for `::` keys), so a live directory never becomes a
+      // dead-looking "old root" for a database that simply moved away.
+      const oldRoot = oldestMissingAncestor(staleParts(r.source_path).file, exists);
       const claimed = opts.sources.some(
         (s) => s.root === oldRoot || s.root.startsWith(`${oldRoot}/`),
       );

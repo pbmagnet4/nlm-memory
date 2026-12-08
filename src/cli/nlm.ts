@@ -173,7 +173,7 @@ import { installScope } from "../core/signals/install-scope.js";
 import { buildWorkDigest } from "../core/work-digest/build-work-digest.js";
 import { composeWorkDigest } from "../core/work-digest/compose-work-digest.js";
 import { defaultTopicProvider, aliasTopicProvider, type TopicProvider } from "../core/work-digest/topics.js";
-import { runChecksOnSqlite, runChecksOnPg, applyFixOnSqlite, applyFixOnPg, planConflictRepairsOnSqlite, planConflictRepairsOnPg, planDanglingRepairsOnSqlite, planDanglingRepairsOnPg, planStaleAdapterStatePrune, planStaleAdapterStatePruneOnPg } from "../core/integrity/check-invariants.js";
+import { runChecksOnSqlite, runChecksOnPg, applyFixOnSqlite, applyFixOnPg, planConflictRepairsOnSqlite, planConflictRepairsOnPg, planDanglingRepairsOnSqlite, planDanglingRepairsOnPg, planStaleAdapterStatePrune, planStaleAdapterStatePruneOnPg, stalePruneSources, type StalePruneSource } from "../core/integrity/check-invariants.js";
 import { conflictRepairLine, danglingRepairLine, fixReportLines } from "./doctor-fix-report.js";
 import { resolveRecallScope } from "../core/recall/resolve-scope.js";
 import { suggestMerges } from "../core/entities/dedup-suggest.js";
@@ -3507,13 +3507,16 @@ program
   .action(async (opts) => {
     const storage = await buildStorage(dbPath());
     // Enabled registry roots for the stale prune: a state row is only
-    // prunable when its source root exists and is readable.
-    const staleSources = (await storage.sources.list(DEFAULT_TEAM_ID))
-      .filter((s) => s.enabled && s.pathOrUrl)
-      .map((s) => ({
-        adapterName: s.kind === "jsonl-generic" ? `jsonl:${s.name}` : s.kind,
-        root: s.pathOrUrl as string,
-      }));
+    // prunable when its source root exists and is readable. The registry
+    // read stays outside the diagnostics try/finally, so fall back to an
+    // empty source list (everything root-guarded as orphan) rather than
+    // aborting the whole command when the sources table is unreadable.
+    let staleSources: StalePruneSource[] = [];
+    try {
+      staleSources = stalePruneSources(await storage.sources.list(DEFAULT_TEAM_ID));
+    } catch (e) {
+      console.log(`WARN stale prune running without registry roots (sources unreadable): ${e instanceof Error ? e.message : String(e)}`);
+    }
     const pruneStaleAll = Boolean(opts.pruneStaleAll);
     let violations;
     let fixReport;

@@ -259,10 +259,12 @@ export class MuseAdapter implements TranscriptAdapter {
     prune = false,
     depth = 0,
   ): Promise<void> {
-    // The sessions root itself is never pruned: year dirs appear once a year,
-    // so its mtime is almost always older than the mark while its children
-    // change daily.
-    if (prune && since && depth > 0 && !dirChangedSince(dir, since.getTime())) return;
+    // Only session-id dirs (depth 4+: YYYY/MM/DD/<id>[/...]) are pruned: a
+    // new session bumps only its own <id>/ dir and ancestors, never the
+    // intermediate year/month/day dirs, so pruning on intermediate mtimes
+    // would hide new sessions until the next full scan. Appends to known
+    // files are still caught through the scan-once known-path union.
+    if (prune && since && depth >= 4 && !dirChangedSince(dir, since.getTime())) return;
     let entries;
     try {
       entries = await fs.readdir(dir, { withFileTypes: true });
