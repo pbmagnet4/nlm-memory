@@ -26,7 +26,7 @@
  * Format reference: verified against a live 11k-line session on 2026-09-27.
  */
 
-import { promises as fs } from "node:fs";
+import { promises as fs, readdirSync } from "node:fs";
 import { existsSync, statSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
 import { homedir } from "node:os";
@@ -72,18 +72,45 @@ export function museRuntimeSessionId(path: string): string {
 }
 
 /**
- * True when dir holds a fresh `subagent/` child. Unlike dirChangedSince, a
- * missing or unreadable child reads as stale (not as changed): absence
- * carries no information, and the parent dir's own mtime already covers the
- * case where the child was just created.
+ * True when dir holds session activity under `subagent/` newer than the
+ * high-water mark. Fail-open like dirChangedSince: only a provably absent
+ * child (ENOENT) reads as stale — absence carries no information and the
+ * parent dir's own mtime already covers the case where the child was just
+ * created — while any other stat failure reads as fresh so doubt leads to
+ * scanning rather than pruning.
  */
 function subagentFresh(dir: string, sinceMs: number): boolean {
+  let st;
   try {
-    const st = statSync(join(dir, "subagent"));
-    return st.isDirectory() && st.mtimeMs >= sinceMs;
-  } catch {
-    return false;
+    st = statSync(join(dir, "subagent"));
+  } catch (e) {
+    return (e as { code?: unknown })?.code !== "ENOENT";
   }
+  if (!st.isDirectory()) return false;
+  if (st.mtimeMs >= sinceMs) return true;
+  // A transcript created inside a pre-existing <subid>/ bumps only that
+  // dir, never subagent/ itself: probe one bounded extra level before
+  // pruning the session subtree.
+  return grandchildFresh(join(dir, "subagent"), sinceMs);
+}
+
+/** True when a direct child dir of `sub` is fresh (or doubtfully statted). */
+function grandchildFresh(sub: string, sinceMs: number): boolean {
+  let entries;
+  try {
+    entries = readdirSync(sub, { withFileTypes: true });
+  } catch (e) {
+    return (e as { code?: unknown })?.code !== "ENOENT";
+  }
+  for (const ent of entries) {
+    if (!ent.isDirectory()) continue;
+    try {
+      if (statSync(join(sub, ent.name)).mtimeMs >= sinceMs) return true;
+    } catch (e) {
+      if ((e as { code?: unknown })?.code !== "ENOENT") return true;
+    }
+  }
+  return false;
 }
 
 /** Muse `recorded_at` is microseconds; common.normalizeTimestamp wants ms. */
@@ -287,15 +314,19 @@ export class MuseAdapter implements TranscriptAdapter {
     prune = false,
     depth = 0,
   ): Promise<void> {
-    // Only session-id dirs (depth 4+: YYYY/MM/DD/<id>[/...]) are pruned: a
-    // new session bumps only its own <id>/ dir and ancestors, never the
+    // Only session-id dirs (depth 4: YYYY/MM/DD/<id>) are pruned: a new
+    // session bumps only its own <id>/ dir and ancestors, never the
     // intermediate year/month/day dirs, so pruning on intermediate mtimes
     // would hide new sessions until the next full scan. Appends to known
     // files are still caught through the scan-once known-path union.
     // A new nested subagent (<id>/subagent/<subid>/) bumps only subagent/,
-    // never <id>/ itself, so a stale session dir with a fresh subagent dir
-    // is still entered (mirrors the claude-code uuid/subagents gating).
-    if (prune && since && depth >= 4 && !dirChangedSince(dir, since.getTime()) && !subagentFresh(dir, since.getTime())) return;
+    // never <id>/ itself, so a stale session dir with a fresh subagent
+    // subtree is still entered (mirrors the claude-code uuid/subagents
+    // gating); a stale subagent/ dir with a fresh grandchild is entered
+    // too. Deeper levels are never gated: once <id>/ is entered the walk
+    // below it is complete, so a gate that passes on grandchild freshness
+    // cannot be re-pruned on descent.
+    if (prune && since && depth === 4 && !dirChangedSince(dir, since.getTime()) && !subagentFresh(dir, since.getTime())) return;
     let entries;
     try {
       entries = await fs.readdir(dir, { withFileTypes: true });

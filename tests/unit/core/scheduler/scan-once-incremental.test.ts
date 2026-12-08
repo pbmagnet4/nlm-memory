@@ -9,7 +9,7 @@
  */
 
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { copyFileSync, mkdirSync, mkdtempSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
+import { copyFileSync, mkdirSync, mkdtempSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { SqliteStorage } from "../../../../src/core/storage/sqlite-storage.js";
@@ -202,11 +202,14 @@ describe("incremental discover in nested date layouts (T3331 review)", () => {
     // gating the parent dir on its own mtime hides it until a full scan.
     const parent = join(sessions, "2026", "12", "07", "parentid");
     const sub1 = join(parent, "subagent", "subid1");
+    const other = join(sessions, "2026", "12", "07", "otherid");
     mkdirSync(sub1, { recursive: true });
+    mkdirSync(other, { recursive: true });
     copyFileSync(join(CLAUDE_FIXTURES, "short_session.jsonl"), join(parent, "session.jsonl"));
     copyFileSync(join(CLAUDE_FIXTURES, "short_session.jsonl"), join(sub1, "session.jsonl"));
-    for (const p of [join(parent, "session.jsonl"), join(sub1, "session.jsonl")]) age(p, 2 * 3_600_000);
-    for (const p of [parent, join(parent, "subagent"), sub1]) age(p, 2 * 3_600_000);
+    copyFileSync(join(CLAUDE_FIXTURES, "short_session.jsonl"), join(other, "session.jsonl"));
+    for (const p of [join(parent, "session.jsonl"), join(sub1, "session.jsonl"), join(other, "session.jsonl")]) age(p, 2 * 3_600_000);
+    for (const p of [parent, join(parent, "subagent"), sub1, other]) age(p, 2 * 3_600_000);
     age(join(sessions, "2026", "12", "07"), 2 * 3_600_000);
     age(join(sessions, "2026", "12"), 2 * 3_600_000);
     age(join(sessions, "2026"), 90 * 86_400_000);
@@ -216,11 +219,49 @@ describe("incremental discover in nested date layouts (T3331 review)", () => {
     age(join(sub2, "session.jsonl"), 2 * 3_600_000);
     const adapter = new MuseAdapter({ sessionsPath: sessions });
     const found = await adapter.discover({ since: SINCE(), pruneUnchangedDirs: true });
-    // The new subagent session is discovered; the untouched first subagent
-    // stays pruned. (The parent session.jsonl is also listed — harmless:
-    // scan-once drops known-unchanged files by size before parsing.)
+    // The new subagent session is discovered even though every ancestor
+    // above <subid2>/ is stale. Files in the entered tree are listed
+    // regardless of age (scan-once drops known-unchanged ones by size
+    // before parsing); the unrelated stale session stays pruned.
     expect(found).toContain(join(sub2, "session.jsonl"));
-    expect(found).not.toContain(join(sub1, "session.jsonl"));
+    expect(found).not.toContain(join(other, "session.jsonl"));
+  });
+
+  it("muse: finds a retried write inside a pre-existing subid dir", async () => {
+    // sessions/2026/12/07/<parent>/subagent/<subid1>/session.jsonl where the
+    // write lands after mkdir straddled the high-water mark: <parent>/ and
+    // subagent/ are both stale; only <subid1>/ is fresh. The gate must probe
+    // the grandchild level or the transcript hides until a full scan.
+    const parent = join(sessions, "2026", "12", "07", "parentid");
+    const sub1 = join(parent, "subagent", "subid1");
+    mkdirSync(sub1, { recursive: true });
+    age(join(sessions, "2026"), 90 * 86_400_000);
+    age(join(sessions, "2026", "12"), 60 * 86_400_000);
+    age(join(sessions, "2026", "12", "07"), 2 * 3_600_000);
+    age(parent, 2 * 3_600_000);
+    age(join(parent, "subagent"), 2 * 3_600_000);
+    age(sub1, 2 * 3_600_000);
+    // Late first write: bumps only the pre-existing <subid1>/ dir.
+    copyFileSync(join(CLAUDE_FIXTURES, "short_session.jsonl"), join(sub1, "session.jsonl"));
+    age(join(sub1, "session.jsonl"), 2 * 3_600_000);
+    const adapter = new MuseAdapter({ sessionsPath: sessions });
+    const found = await adapter.discover({ since: SINCE(), pruneUnchangedDirs: true });
+    expect(found).toEqual([join(sub1, "session.jsonl")]);
+  });
+
+  it("muse: doubt about the subagent child leads to scanning, not pruning", async () => {
+    // A subagent/ symlink loop makes statSync throw ELOOP (an unexpected
+    // error, not ENOENT): fail open like dirChangedSince and enter the dir.
+    const parent = join(sessions, "2026", "12", "07", "parentid");
+    mkdirSync(parent, { recursive: true });
+    copyFileSync(join(CLAUDE_FIXTURES, "short_session.jsonl"), join(parent, "session.jsonl"));
+    symlinkSync("loop-b", join(parent, "subagent"));
+    symlinkSync("subagent", join(parent, "loop-b"));
+    age(join(parent, "session.jsonl"), 2 * 3_600_000);
+    age(parent, 2 * 3_600_000);
+    const adapter = new MuseAdapter({ sessionsPath: sessions });
+    const found = await adapter.discover({ since: SINCE(), pruneUnchangedDirs: true });
+    expect(found).toEqual([join(parent, "session.jsonl")]);
   });
 
   it("codex: finds new rollouts when only the leaf day dir is fresh", async () => {
