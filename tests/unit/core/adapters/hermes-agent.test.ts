@@ -576,3 +576,85 @@ describe("HermesAgentAdapter off-loop reads (T3367)", () => {
     expect(lines[0]).toContain("nosuchcol-parse.db");
   });
 });
+
+describe("HermesAgentAdapter schema drift on every read path (T3367b review)", () => {
+  it("statMany returns nulls without throwing when the sessions table is missing", async () => {
+    const driftPath = join(tmp, "drift-stat.db");
+    const drifted = new Database(driftPath);
+    drifted.exec("CREATE TABLE other (id TEXT)");
+    drifted.close();
+
+    const adapter = makeAdapter({ dbPath: driftPath });
+    const key = `${driftPath}::sess_old`;
+    await expect(adapter.statMany([key])).resolves.toEqual(new Map([[key, null]]));
+  });
+
+  it("stat returns null without throwing when the sessions table is missing", async () => {
+    const driftPath = join(tmp, "drift-stat2.db");
+    const drifted = new Database(driftPath);
+    drifted.exec("CREATE TABLE other (id TEXT)");
+    drifted.close();
+
+    const adapter = makeAdapter({ dbPath: driftPath });
+    expect(adapter.stat(`${driftPath}::sess_old`)).toBeNull();
+  });
+
+  it("through scanOnce: a drifted DB skips without a stat batch failure", async () => {
+    const driftPath = join(tmp, "drift-scan.db");
+    const drifted = new Database(driftPath);
+    drifted.exec("CREATE TABLE other (id TEXT)");
+    drifted.close();
+
+    const store = mkdtempSync(join(tmpdir(), "nlm-ha-drift-"));
+    const storage = SqliteStorage.create({ dbPath: join(store, "nlm.sqlite"), migrationsDir: MIGRATIONS_DIR });
+    await storage.init();
+    const logs: string[] = [];
+    try {
+      recordClassified(storage.rawDb(), "hermes-agent", `${driftPath}::sess_old`, "sess_old", 10);
+      const adapter = makeAdapter({ dbPath: driftPath });
+      try {
+        // Incremental tick: known state paths join the candidate set, so the
+        // drifted DB's statMany runs and (pre-fix) records a batch failure.
+        const chunks = await scanOnce(adapter, 15, storage.rawDb(), Date.now(), (m) => logs.push(m), undefined, {});
+        expect(chunks).toEqual([]);
+      } finally {
+        await adapter.close();
+      }
+    } finally {
+      await storage.close();
+      rmSync(store, { recursive: true, force: true });
+    }
+    expect(logs.filter((l) => l.includes("could not stat"))).toEqual([]);
+  });
+
+  it("warns again after the drifted DB is replaced (new file identity)", async () => {
+    const dbPath = join(tmp, "drift-replaced.db");
+    const v1 = new Database(dbPath);
+    v1.exec("CREATE TABLE other (id TEXT)");
+    v1.close();
+
+    const lines: string[] = [];
+    const origError = console.error;
+    console.error = (msg?: unknown) => {
+      lines.push(String(msg));
+    };
+    try {
+      const adapter = makeAdapter({ dbPath });
+      try {
+        expect(await adapter.discover()).toEqual([]);
+        rmSync(dbPath);
+        const v2 = new Database(dbPath);
+        v2.exec("CREATE TABLE sessions (id TEXT PRIMARY KEY, title TEXT, ended_at REAL)");
+        v2.close();
+        expect(await adapter.discover()).toEqual([]);
+      } finally {
+        await adapter.close();
+      }
+    } finally {
+      console.error = origError;
+    }
+    expect(lines).toHaveLength(2);
+    expect(lines[0]).toContain("no such table");
+    expect(lines[1]).toContain("no such column");
+  });
+});

@@ -143,15 +143,26 @@ function provisionalLabel(turns: ReadonlyArray<Turn>): string {
 }
 
 /**
- * Narrow catch guard for discover()/parseSession(): a missing table or column
- * is an expected shape (older/different schema we cannot read), so those
- * calls return []/null. Everything else — programming errors, a corrupt DB,
- * a failing worker — throws so the scheduler logs
- * `[scheduler] scanOnce error for hermes-agent` instead of ingesting nothing
- * forever (the T3367/T3363 merge proved a catch-all hides exactly that).
+ * Narrow catch guard for every hermes read path (discover, parseSession,
+ * statMany, stat/sessionStats): a missing table or column is an expected
+ * shape (older/different schema we cannot read), so those calls skip the DB.
+ * Everything else — programming errors, a corrupt DB, a failing worker —
+ * throws so the scheduler logs `[scheduler] scanOnce error for hermes-agent`
+ * instead of ingesting nothing forever (the T3367/T3363 merge proved a
+ * catch-all hides exactly that).
  */
 function isIncompatibleSchemaError(e: unknown): boolean {
   return e instanceof Error && /no such (table|column)/i.test(e.message);
+}
+
+/** path plus dev:ino identity of a DB file (or path plus "missing"). */
+function hermesFileIdentity(dbPath: string): string {
+  try {
+    const st = statSync(dbPath);
+    return `${dbPath}:${String(st.dev)}:${String(st.ino)}`;
+  } catch {
+    return `${dbPath}:missing`;
+  }
 }
 
 export class HermesAgentAdapter implements TranscriptAdapter {
@@ -171,17 +182,28 @@ export class HermesAgentAdapter implements TranscriptAdapter {
   /** Every session's change marker from one query, reused until the DB or its WAL changes (T1770). */
   private statSnapshot: { readonly signature: string; readonly stats: ReadonlyMap<string, SourceStat> } | null = null;
   /**
-   * Whether the incompatible-schema warning fired for this DB. Adapters are
-   * process singletons per DB path in the daemon, so one flag is one log line
-   * per path however often a drifted DB is scanned.
+   * File identities already warned about an incompatible schema. Adapters are
+   * process singletons per DB path in the daemon; keying by path plus dev:ino
+   * (not the path alone) means a replaced DB warns again, while a merely
+   * rescanned drifted DB stays silent after the first line.
    */
-  private schemaDriftWarned = false;
+  private readonly schemaDriftWarned = new Set<string>();
 
-  /** Log an incompatible schema once per DB path; the per-tick skip itself is silent. */
-  private warnSchemaDriftOnce(detail: string): void {
-    if (this.schemaDriftWarned) return;
-    this.schemaDriftWarned = true;
-    console.error(`[hermes-agent] incompatible schema in ${this.dbPath} (${detail}); skipping until the DB changes`);
+  /**
+   * Classify a read error from any hermes read path: an incompatible schema
+   * means skip-this-DB with one warning per file identity; everything else
+   * rethrows. Returns true when the caller should return its empty/skip
+   * value; the per-tick skip itself is silent.
+   */
+  private skipOnIncompatibleSchema(e: unknown): boolean {
+    if (!isIncompatibleSchemaError(e)) throw e;
+    const detail = e instanceof Error ? e.message : String(e);
+    const identity = hermesFileIdentity(this.dbPath);
+    if (!this.schemaDriftWarned.has(identity)) {
+      this.schemaDriftWarned.add(identity);
+      console.error(`[hermes-agent] incompatible schema in ${this.dbPath} (${detail}); skipping until the DB changes`);
+    }
+    return true;
   }
 
   constructor(opts: HermesAgentAdapterOptions = {}) {
@@ -239,10 +261,7 @@ export class HermesAgentAdapter implements TranscriptAdapter {
       );
       return rows.map((r) => this.sourceKey(r.id));
     } catch (e) {
-      if (isIncompatibleSchemaError(e)) {
-        this.warnSchemaDriftOnce(e instanceof Error ? e.message : String(e));
-        return [];
-      }
+      if (this.skipOnIncompatibleSchema(e)) return [];
       throw e;
     }
   }
@@ -277,13 +296,19 @@ export class HermesAgentAdapter implements TranscriptAdapter {
   async statMany(sources: ReadonlyArray<string>): Promise<ReadonlyMap<string, SourceStat | null>> {
     if (sources.length === 0) return new Map();
     if (!existsSync(this.dbPath)) return new Map(sources.map((s) => [s, null]));
-    const rows = await this.reader.query<{ id: string; last: number | null; n: number; started: number | null }>(
-      `SELECT s.id AS id, MAX(m.timestamp) AS last, COUNT(m.id) AS n, s.started_at AS started
-       FROM sessions s LEFT JOIN messages m ON m.session_id = s.id
-       GROUP BY s.id`,
-      [],
-      { label: "hermes-agent statMany worker" },
-    );
+    let rows: ReadonlyArray<{ id: string; last: number | null; n: number; started: number | null }>;
+    try {
+      rows = await this.reader.query<{ id: string; last: number | null; n: number; started: number | null }>(
+        `SELECT s.id AS id, MAX(m.timestamp) AS last, COUNT(m.id) AS n, s.started_at AS started
+         FROM sessions s LEFT JOIN messages m ON m.session_id = s.id
+         GROUP BY s.id`,
+        [],
+        { label: "hermes-agent statMany worker" },
+      );
+    } catch (e) {
+      if (this.skipOnIncompatibleSchema(e)) return new Map(sources.map((s) => [s, null]));
+      throw e;
+    }
     const byId = new Map(rows.map((r) => [r.id, {
       mtimeMs: (r.last ?? r.started ?? 0) * 1000,
       size: r.n,
@@ -309,6 +334,9 @@ export class HermesAgentAdapter implements TranscriptAdapter {
       const stats = new Map(rows.map((r) => [r.id, { mtimeMs: (r.last ?? r.started ?? 0) * 1000, size: r.n }]));
       this.statSnapshot = { signature, stats };
       return stats;
+    } catch (e) {
+      if (this.skipOnIncompatibleSchema(e)) return new Map();
+      throw e;
     } finally {
       db?.close();
     }
@@ -365,10 +393,7 @@ export class HermesAgentAdapter implements TranscriptAdapter {
         label,
       };
     } catch (e) {
-      if (isIncompatibleSchemaError(e)) {
-        this.warnSchemaDriftOnce(e instanceof Error ? e.message : String(e));
-        return null;
-      }
+      if (this.skipOnIncompatibleSchema(e)) return null;
       throw e;
     }
   }
