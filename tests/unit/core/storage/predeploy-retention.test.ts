@@ -540,6 +540,81 @@ describe("weekly off-disk copy", () => {
       rmSync(root, { recursive: true, force: true });
     }
   });
+
+  it("review round 2 #3: a stale mountpoint (existing parent, missing leaf) copies nothing and creates nothing", async () => {
+    const dataRoot = mkdtempSync(join(tmpdir(), "nlm-offdisk-r2data-"));
+    const volRoot = mkdtempSync(join(tmpdir(), "nlm-offdisk-r2vol-")); // stands in for /Volumes
+    try {
+      const backups = join(dataRoot, "backups");
+      mkdirSync(backups, { recursive: true });
+      makeDb(join(backups, "canonical-202612071200.sqlite"), "new");
+      const target = join(volRoot, "Backup"); // parent exists, leaf missing: unmounted volume
+      const logs: string[] = [];
+      const res = await runWeeklyOffdiskCopy({
+        backupsDir: backups,
+        targetDir: target,
+        dataDir: dataRoot,
+        logger: (m) => logs.push(m),
+      });
+      expect(res.copied).toBeNull();
+      expect(res.pruned).toEqual([]);
+      expect(existsSync(target)).toBe(false);
+      expect(logs.some((l) => /not mounted|does not exist/i.test(l))).toBe(true);
+    } finally {
+      rmSync(dataRoot, { recursive: true, force: true });
+      rmSync(volRoot, { recursive: true, force: true });
+    }
+  });
+
+  it("review round 2 #2/#3: an existing file as target fails soft instead of throwing", async () => {
+    const dataRoot = mkdtempSync(join(tmpdir(), "nlm-offdisk-r2file-"));
+    const volRoot = mkdtempSync(join(tmpdir(), "nlm-offdisk-r2volf-"));
+    try {
+      const backups = join(dataRoot, "backups");
+      mkdirSync(backups, { recursive: true });
+      makeDb(join(backups, "canonical-202612071200.sqlite"), "new");
+      const target = join(volRoot, "file-target");
+      writeFileSync(target, "not a directory");
+      const logs: string[] = [];
+      const res = await runWeeklyOffdiskCopy({
+        backupsDir: backups,
+        targetDir: target,
+        dataDir: dataRoot,
+        logger: (m) => logs.push(m),
+      });
+      expect(res.copied).toBeNull();
+      expect(res.pruned).toEqual([]);
+      expect(readFileSync(target, "utf8")).toBe("not a directory");
+    } finally {
+      rmSync(dataRoot, { recursive: true, force: true });
+      rmSync(volRoot, { recursive: true, force: true });
+    }
+  });
+
+  it("review round 2 #3: a deep missing tree is not built on the volume", async () => {
+    const dataRoot = mkdtempSync(join(tmpdir(), "nlm-offdisk-r2deep-"));
+    const volRoot = mkdtempSync(join(tmpdir(), "nlm-offdisk-r2vold-"));
+    try {
+      const backups = join(dataRoot, "backups");
+      mkdirSync(backups, { recursive: true });
+      makeDb(join(backups, "canonical-202612071200.sqlite"), "new");
+      const target = join(volRoot, "a", "b", "nlm");
+      const logs: string[] = [];
+      const res = await runWeeklyOffdiskCopy({
+        backupsDir: backups,
+        targetDir: target,
+        dataDir: dataRoot,
+        logger: (m) => logs.push(m),
+      });
+      expect(res.copied).toBeNull();
+      expect(res.pruned).toEqual([]);
+      expect(existsSync(join(volRoot, "a"))).toBe(false);
+      expect(logs.some((l) => /not mounted|does not exist/i.test(l))).toBe(true);
+    } finally {
+      rmSync(dataRoot, { recursive: true, force: true });
+      rmSync(volRoot, { recursive: true, force: true });
+    }
+  });
 });
 
 describe("review #3 resolveWeeklyDir", () => {
