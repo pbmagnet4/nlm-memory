@@ -420,7 +420,18 @@ async function buildStack() {
   // T3358: warm the read pool before serving so the first recall never pays
   // worker startup inside its lane budget. SQLite only: Pg init already ran
   // inside buildStorage and must not run twice.
-  if (storage instanceof SqliteStorage) await storage.init();
+  if (storage instanceof SqliteStorage) {
+    await storage.init();
+    // T3401 follow-up: the writer worker is lazy (see SqliteStorage.init),
+    // so warm it here — before serving — or the first insert would pay
+    // thread startup inside its 250ms slice. Best-effort like the pools: a
+    // failure falls back to boot-on-first-write.
+    try {
+      await storage.sessions.writeWorker?.warmup();
+    } catch (e) {
+      console.error(`[nlm] write worker warmup failed, continuing with lazy boot: ${e instanceof Error ? e.message : String(e)}`);
+    }
+  }
   // Dreaming lane settings (T1729): a stored row wins over the NLM_DREAM_*
   // env seed, and the store stays attached so every accepted
   // POST /api/dreaming writes the document back through this handle. A row

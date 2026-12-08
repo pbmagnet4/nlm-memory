@@ -153,13 +153,11 @@ export class SqliteStorage implements Storage {
     } catch (e) {
       console.warn(`[nlm] read pool warmup failed, continuing with lazy workers: ${e instanceof Error ? e.message : String(e)}`);
     }
-    // Boot the writer worker now so the first insert never pays thread
-    // startup inside its 250ms slice. Best-effort like the read pool.
-    try {
-      await this.sessions.writeWorker?.warmup();
-    } catch (e) {
-      console.warn(`[nlm] write worker warmup failed, continuing with lazy boot: ${e instanceof Error ? e.message : String(e)}`);
-    }
+    // T3401 follow-up: the writer worker boots LAZILY on its first routed
+    // write (enqueue spawns on demand), so read-only handles — thousands of
+    // test setups, one-shot CLI reads — pay nothing. The serving daemon
+    // warms it explicitly in buildStack before accepting traffic, so the
+    // first production insert never pays thread startup inside its slice.
   }
 
   async close(): Promise<void> {
