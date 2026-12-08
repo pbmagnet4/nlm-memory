@@ -1,5 +1,5 @@
-import { mkdtempSync, readFileSync, rmSync, writeFileSync, mkdirSync, readdirSync, existsSync } from "node:fs";
-import { tmpdir, homedir } from "node:os";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync, mkdirSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { execFileSync } from "node:child_process";
@@ -130,26 +130,24 @@ describe("memory context evaluator", () => {
     const external = join(f.dir, "external"); mkdirSync(external);
     writeFileSync(join(external, "outside-sentinel.jsonl"), JSON.stringify({ query: f.cases[0]!.question }));
     vi.stubEnv("NLM_CLAUDE_PROJECTS_ROOT", external); vi.stubEnv("XDG_DATA_HOME", external);
-    const parent = join(homedir(), ".nxtos", "worktrees");
     const revision = execFileSync("git", ["rev-parse", "HEAD"], { encoding: "utf8" }).trim();
     const report = await runMemoryContextEval({ manifestPath: f.manifestPath, baseline: revision, candidate: revision, outputPath: join(f.dir, "report.json") }, { tokenizer: null, reader: extractiveReader, now: () => performance.now(), openArm: async (commit, manifest) => {
-      const beforeOpen = new Set(existsSync(parent) ? readdirSync(parent) : []);
-      const arm = await openPinnedArm(resolve("."), commit, manifest);
-      const created = readdirSync(parent).filter((name) => name.startsWith("nlm-context-eval-") && !beforeOpen.has(name));
+      // The arm's own dir (via onArmDir), not a diff of the shared worktrees
+      // parent: a parallel suite can create same-prefixed sibling dirs, and
+      // any-match over that diff is fail-open — a foreign log already present
+      // would satisfy the wait before this arm's own telemetry lands.
+      let armDir = "";
+      const arm = await openPinnedArm(resolve("."), commit, manifest, { onArmDir: (dir) => { armDir = dir; } });
       const run = arm.run.bind(arm);
       arm.run = async (input, emit) => {
         const result = await run(input, emit);
         // The arm's query log is written by a detached fire-and-forget
         // telemetry call, so it can land after the bundle returns — seconds
         // later when the gate host is loaded. The 1s waitFor default flakes
-        // there; poll generously. A parallel full suite shares this parent
-        // dir, so `created` may include foreign dirs that never log: require
-        // at least one log (the arm's own — a missing log means isolation
-        // broke) and check every log that does appear.
+        // there; poll generously. readFileSync throws until the log lands, so
+        // a missing log (isolation broke) fails instead of passing.
         await vi.waitFor(() => {
-          const logs = created.map((name) => join(parent, name, "queries.jsonl")).filter((log) => existsSync(log));
-          expect(logs.length).toBeGreaterThan(0);
-          for (const log of logs) expect(readFileSync(log, "utf8")).not.toContain("outside-sentinel");
+          expect(readFileSync(join(armDir, "queries.jsonl"), "utf8")).not.toContain("outside-sentinel");
         }, { timeout: 30_000, interval: 100 });
         return result;
       };

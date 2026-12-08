@@ -38,6 +38,10 @@ export interface PinnedArmOptions {
   mode?: "keyword" | "default" | "hybrid";
   policy?: "cap2" | "cap1" | "tie-only";
   queryVectors?: { path: string; sha256: string };
+  /** Test hook (T3336): receives the arm's own isolated dir so callers can wait
+   *  on that arm's telemetry without diffing the shared worktrees parent dir,
+   *  which a parallel suite can pollute with same-prefixed sibling dirs. */
+  onArmDir?: (dir: string) => void;
 }
 interface QueryVectorCache {
   schema: number;
@@ -138,6 +142,7 @@ export async function openPinnedArm(repo: string, revision: string, manifest: Co
   const parent = join(homedir(), ".nxtos", "worktrees");
   mkdirSync(parent, { recursive: true });
   const dir = mkdtempSync(join(parent, "nlm-context-eval-"));
+  options.onArmDir?.(dir);
   const worktree = join(dir, "code");
   let registered = false;
   let child: ReturnType<typeof spawn> | undefined;
