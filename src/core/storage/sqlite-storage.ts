@@ -129,9 +129,11 @@ export class SqliteStorage implements Storage {
   }
 
   async init(): Promise<void> {
-    // SqliteSessionStore runs migrations in its constructor today; this is
-    // a no-op for the SQLite adapter. Reserved for backends (Postgres)
-    // that need explicit init.
+    // SqliteSessionStore runs migrations in its constructor today; the init
+    // step warms the read pool instead, so the first recall never pays worker
+    // startup inside its lane budget. Reserved for backends (Postgres) that
+    // need explicit init.
+    await this.sessions.readPool?.warmup();
   }
 
   async close(): Promise<void> {

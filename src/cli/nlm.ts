@@ -417,6 +417,10 @@ async function buildStack() {
     if (restored.archivedTo) console.error(`  previous db archived at ${restored.archivedTo}`);
   }
   const storage = await buildStorage(dbPath());
+  // T3358: warm the read pool before serving so the first recall never pays
+  // worker startup inside its lane budget. SQLite only: Pg init already ran
+  // inside buildStorage and must not run twice.
+  if (storage instanceof SqliteStorage) await storage.init();
   // Dreaming lane settings (T1729): a stored row wins over the NLM_DREAM_*
   // env seed, and the store stays attached so every accepted
   // POST /api/dreaming writes the document back through this handle. A row
@@ -801,13 +805,16 @@ program
     if (!(storage instanceof PgStorage)) {
           const WAL_CHECKPOINT_INTERVAL_MS = 5 * 60_000;
           const sqliteStore = store as import("../core/storage/sqlite-session-store.js").SqliteSessionStore;
-          // T3358: fire-and-forget — awaiting a worker round-trip would delay
-          // every sweep registration line by the worker startup (a voice
-          // wiring test boots the daemon and reads those lines). The 5-minute
-          // compactor retries, so a lost boot race changes nothing.
-          void withActiveJob("wal-checkpoint", () => sqliteStore.checkpointOffLoop()).catch(() => {
-            // Boot checkpoint can lose a race with readers — the interval retries.
-          });
+          // T3358: fire-and-forget for startup timing (awaiting a worker
+          // round-trip would delay every sweep registration line), but tracked
+          // so shutdown drains it: process.exit with an in-flight worker
+          // aborts (SIGABRT) instead of exiting 0. The 5-minute compactor
+          // retries, so a lost boot race changes nothing.
+          void workTracker.track(
+            withActiveJob("wal-checkpoint", () => sqliteStore.checkpointOffLoop()).catch(() => {
+              // Boot checkpoint can lose a race with readers — the interval retries.
+            }),
+          );
           // T1770 opportunistic pre-drain: a 5 s stat gate with a ~500-frame
           // threshold keeps the WAL below the 1000-page auto-checkpoint trip,
           // so the inline fsync burst fires less often on the writer path.

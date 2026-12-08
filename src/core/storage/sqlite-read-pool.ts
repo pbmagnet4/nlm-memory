@@ -183,6 +183,20 @@ export class SqliteReadPool {
     }
   }
 
+  /**
+   * Boot every slot before serving: the first query must not pay worker
+   * startup (thread spawn plus tsx compile under vitest, seconds on a loaded
+   * host) inside a request budget. Resolves when each slot answered once.
+   */
+  async warmup(): Promise<void> {
+    if (this.closed) return;
+    await Promise.all(
+      Array.from({ length: this.maxSlots }, (_, i) =>
+        this.query<{ one: number }>("SELECT 1 AS one", [], { label: `read pool warmup ${i}` }),
+      ),
+    );
+  }
+
   async close(): Promise<void> {
     this.closed = true;
     for (const pending of this.queue.splice(0)) {

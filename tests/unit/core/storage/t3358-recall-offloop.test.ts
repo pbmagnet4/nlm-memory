@@ -196,6 +196,23 @@ describe("T3358 pooled reads match the inline read", () => {
     await pool.close();
     await expect(pool.query("SELECT 1", [], { label: "t3358 pool closed" })).rejects.toThrow("closed");
   });
+
+  it("warmup boots every slot so the first query never pays startup", async () => {
+    const pool = new SqliteReadPool(dbPath, 2);
+    try {
+      await pool.warmup();
+      const t0 = performance.now();
+      const [a, b] = await Promise.all([
+        pool.query<{ one: number }>("SELECT 1 AS one", [], { label: "t3358 pool warm a" }),
+        pool.query<{ one: number }>("SELECT 1 AS one", [], { label: "t3358 pool warm b" }),
+      ]);
+      expect([a, b]).toEqual([[{ one: 1 }], [{ one: 1 }]]);
+      // Warm workers answer on a message round-trip, far below any lane budget.
+      expect(performance.now() - t0).toBeLessThan(1500);
+    } finally {
+      await pool.close();
+    }
+  });
 });
 
 describe("T3358 adapter statMany matches stat", () => {
