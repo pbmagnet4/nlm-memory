@@ -799,7 +799,7 @@ export function stalePruneSources(
     }));
 }
 
-export type StalePruneSkipReason = "root-unavailable" | "claimed" | "over-cap";
+export type StalePruneSkipReason = "root-unavailable" | "claimed" | "over-cap" | "sources-unavailable";
 
 export interface StalePruneSkip {
   /** Source root or orphan old root this decision covers. */
@@ -819,6 +819,13 @@ export interface StalePrunePlan {
 export interface StalePruneOptions {
   /** Enabled registry sources; rows matching none are treated as orphans. */
   readonly sources: ReadonlyArray<StalePruneSource>;
+  /**
+   * False when the registry could not be read: plan nothing and report the
+   * skip. Fail closed — with no roots the root-unavailable and claimed
+   * guards are vacuous, and only the cap (bypassable by flag) would stand
+   * between a transient registry error and mass deletion.
+   */
+  readonly sourcesAvailable?: boolean;
   /** `--prune-stale-all`: bypass the per-source share cap. */
   readonly pruneStaleAll?: boolean;
   /** Max prunable share of a source's rows without the flag. Default 0.5. */
@@ -917,6 +924,16 @@ function planStaleAdapterStatePruneForRows(
   const maxShare = opts.maxShare ?? STALE_PRUNE_MAX_SHARE;
   const prunable: StaleAdapterStateRow[] = [];
   const skipped: StalePruneSkip[] = [];
+  if (opts.sourcesAvailable === false) {
+    const candidates = filterStaleAdapterState(rows, exists);
+    skipped.push({
+      root: "",
+      reason: "sources-unavailable",
+      detail: `stale prune skipped: sources unavailable, not pruned (${candidates.length} candidate row(s) left in place)`,
+      rows: candidates.length,
+    });
+    return { prunable, skipped };
+  }
 
   interface Group {
     adapterName: string | null;
@@ -1045,6 +1062,8 @@ export interface FixGuardOptions {
   readonly auditPath?: string;
   /** Enabled registry sources for the stale prune (rows matching none are orphans). */
   readonly staleSources?: ReadonlyArray<StalePruneSource>;
+  /** False when the registry could not be read: prune nothing. */
+  readonly staleSourcesAvailable?: boolean;
   /** `--prune-stale-all`: bypass the per-source stale-prune share cap. */
   readonly pruneStaleAll?: boolean;
 }
@@ -1157,6 +1176,7 @@ export function applyFixOnSqlite(db: Database.Database, guard: FixGuardOptions =
   // stay (see skipped); the nightly sweep only prunes small safe fractions.
   const stalePlan = planStaleAdapterStatePrune(db, {
     sources: guard.staleSources ?? [],
+    sourcesAvailable: guard.staleSourcesAvailable ?? true,
     ...(guard.pruneStaleAll ? { pruneStaleAll: true as const } : {}),
   });
   const delStale = db.prepare("DELETE FROM adapter_state WHERE adapter_name = ? AND source_path = ?");
@@ -1231,6 +1251,7 @@ export async function applyFixOnPg(pool: Pool, guard: FixGuardOptions = {}): Pro
   // T3331: same stale-row prune as the SQLite path.
   const stalePlan = await planStaleAdapterStatePruneOnPg(pool, {
     sources: guard.staleSources ?? [],
+    sourcesAvailable: guard.staleSourcesAvailable ?? true,
     ...(guard.pruneStaleAll ? { pruneStaleAll: true as const } : {}),
   });
   let prunedStaleAdapterState = 0;

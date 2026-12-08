@@ -167,6 +167,38 @@ describe("stale adapter_state prune", () => {
     expect(plan.skipped[0]).toMatchObject({ reason: "claimed" });
   });
 
+  it("plans nothing and reports the skip when sources are unavailable, even flagged", () => {
+    const db = storage.sessions.rawDb();
+    const gone = join(tmp, "gone-root", "s.jsonl");
+    recordFailed(db, "claude-code", gone, 10);
+    const plan = planStaleAdapterStatePrune(db, {
+      sources: [],
+      sourcesAvailable: false,
+      pruneStaleAll: true,
+    });
+    expect(plan.prunable).toEqual([]);
+    expect(plan.skipped).toHaveLength(1);
+    expect(plan.skipped[0]).toMatchObject({ reason: "sources-unavailable" });
+    expect(plan.skipped[0]?.detail).toContain("not pruned");
+  });
+
+  it("applyFix prunes nothing when sources are unavailable, even flagged", () => {
+    const db = storage.sessions.rawDb();
+    const gone = join(tmp, "gone-root", "s.jsonl");
+    recordFailed(db, "claude-code", gone, 10);
+    const report = applyFixOnSqlite(db, {
+      staleSources: [],
+      staleSourcesAvailable: false,
+      pruneStaleAll: true,
+    });
+    expect(report.prunedStaleAdapterState).toBe(0);
+    expect(report.staleSkipped).toHaveLength(1);
+    expect(report.staleSkipped[0]).toMatchObject({ reason: "sources-unavailable" });
+    expect(
+      db.prepare("SELECT COUNT(*) AS n FROM adapter_state WHERE source_path = ?").get(gone),
+    ).toMatchObject({ n: 1 });
+  });
+
   it("splits DB-keyed rows: a live DB is not stale, a gone DB is root-guarded", () => {
     const db = storage.sessions.rawDb();
     const liveDb = join(tmp, "live", "m.db");
