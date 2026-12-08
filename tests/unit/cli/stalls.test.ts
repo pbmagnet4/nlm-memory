@@ -1,7 +1,9 @@
 import { describe, expect, it } from "vitest";
 import {
   formatStallReport,
+  parseSinceMs,
   parseStallLine,
+  resolveStallLogs,
   stallsSince,
 } from "../../../src/cli/stalls.js";
 
@@ -38,6 +40,53 @@ describe("stallsSince", () => {
     expect(stallsSince(text, since).map((s) => s.ms)).toEqual([507.8]);
     expect(stallsSince(text, 0).map((s) => s.ms)).toEqual([369.8, 507.8]);
     expect(stallsSince(text, Date.parse("2026-12-08T08:00:00.000Z"))).toEqual([]);
+  });
+
+  it("returns merged multi-file input in chronological order", () => {
+    expect(stallsSince([L2, L1].join("\n"), 0).map((s) => s.ms)).toEqual([369.8, 507.8]);
+  });
+});
+
+describe("parseSinceMs", () => {
+  it("accepts ISO timestamps and in-range epoch millis", () => {
+    expect(parseSinceMs("2026-12-08T07:00:00.000Z")).toBe(Date.parse("2026-12-08T07:00:00.000Z"));
+    expect(parseSinceMs("1765170000000")).toBe(1765170000000);
+    expect(parseSinceMs("0")).toBe(0);
+  });
+
+  it("rejects garbage, empty input, and magnitudes outside the Date range", () => {
+    expect(parseSinceMs("nope")).toBeNull();
+    expect(parseSinceMs("")).toBeNull();
+    expect(parseSinceMs("   ")).toBeNull();
+    expect(parseSinceMs("99999999999999999999")).toBeNull();
+    expect(parseSinceMs("-99999999999999999999")).toBeNull();
+    expect(parseSinceMs("8640000000000001")).toBeNull();
+  });
+});
+
+describe("resolveStallLogs", () => {
+  const root = "/state";
+  const installed = `${root}/logs/daemon-err.log`;
+  const legacy = `${root}/daemon.err`;
+  const exists = (present: readonly string[]) => (p: string) => present.includes(p);
+
+  it("explicit --log wins untouched", () => {
+    expect(resolveStallLogs("/custom/x.log", root, () => false)).toEqual({ paths: ["/custom/x.log"] });
+  });
+
+  it("reads every default that exists, install path first", () => {
+    expect(resolveStallLogs(undefined, root, exists([installed, legacy]))).toEqual({ paths: [installed, legacy] });
+    expect(resolveStallLogs(undefined, root, exists([legacy]))).toEqual({ paths: [legacy] });
+    expect(resolveStallLogs(undefined, root, exists([installed]))).toEqual({ paths: [installed] });
+  });
+
+  it("errors naming both candidates when neither exists", () => {
+    const resolved = resolveStallLogs(undefined, root, () => false);
+    expect("error" in resolved).toBe(true);
+    if ("error" in resolved) {
+      expect(resolved.error).toContain("logs/daemon-err.log");
+      expect(resolved.error).toContain("daemon.err");
+    }
   });
 });
 

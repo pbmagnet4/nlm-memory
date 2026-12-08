@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeEach, afterEach } from "vitest";
+import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import { mkdtempSync, rmSync, writeFileSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -128,5 +128,106 @@ describe("SloActual.mcpRecall (hook stats stay separate)", () => {
     const res = buildSloResponse(empty, "24h", NOW);
     expect(res.actual.mcpRecall).toMatchObject({ samples: 0, p50Ms: null, p95Ms: null, timeoutRate: null });
     expect(res.breaches).not.toContain("recallP95Ms");
+  });
+});
+
+describe("T3360 judged breaches (hook off -> mcpRecall, hook on -> union)", () => {
+  // RC13 shape: stale hook outcomes (2 timeouts of 6, p95 1500ms) beside a
+  // healthy MCP path (80 ok at ~250ms). Hook stats stay reported separately;
+  // only the breach basis changes.
+  const hookRecall = [
+    { ts: NOW - HOUR, outcome: "timeout" as const },
+    { ts: NOW - HOUR, outcome: "timeout" as const },
+    { ts: NOW - HOUR, outcome: "ok" as const, latencyMs: 1500 },
+    { ts: NOW - HOUR, outcome: "ok" as const, latencyMs: 1500 },
+    { ts: NOW - HOUR, outcome: "ok" as const, latencyMs: 1500 },
+    { ts: NOW - HOUR, outcome: "ok" as const, latencyMs: 1500 },
+    { ts: NOW - HOUR, outcome: "ok" as const, latencyMs: 1500 },
+  ];
+  const mcpEvents = Array.from({ length: 80 }, (_, i) => ({
+    ts: NOW - HOUR,
+    tool: "recall_context",
+    source: "mcp" as const,
+    outcome: "ok" as const,
+    latencyMs: 240 + (i % 10),
+  }));
+  const state: SloState = {
+    savedAt: NOW,
+    stageSamples: [],
+    recall: hookRecall,
+    mcpRecall: mcpEvents,
+    stalls: [],
+    ingest: null,
+    relevance: null,
+  };
+
+  it("hook off judges timeoutRate/recallP95 on mcpRecall only", async () => {
+    const { buildSloResponse } = await import("../../../../src/core/health/slo-metrics.js");
+    const res = buildSloResponse(state, "24h", NOW, undefined, { hookPromptRecallOff: true });
+    expect(res.actual.judgedRecall).toMatchObject({ basis: "mcp", samples: 80, timeoutRate: 0 });
+    expect(res.breaches).not.toContain("timeoutRate");
+    expect(res.breaches).not.toContain("recallP95Ms");
+    // Hook numbers stay visible, separately.
+    expect(res.actual.outcomes).toMatchObject({ total: 7 });
+    expect(res.actual.outcomes.timeoutRate).toBeCloseTo(2 / 7, 4);
+    expect(res.actual.recallLatency).toMatchObject({ samples: 5, p95Ms: 1500 });
+  });
+
+  it("hook on judges the union of hook and MCP outcomes", async () => {
+    const { buildSloResponse } = await import("../../../../src/core/health/slo-metrics.js");
+    const res = buildSloResponse(state, "24h", NOW, undefined, { hookPromptRecallOff: false });
+    expect(res.actual.judgedRecall.basis).toBe("union");
+    expect(res.actual.judgedRecall.samples).toBe(87);
+    // 2 timeouts of 87 still breach 2%; the five slow hook samples put the
+    // union p95 at 1500ms, breaching 1s — both prove hook data is judged.
+    expect(res.actual.judgedRecall.timeoutRate).toBeCloseTo(2 / 87, 4);
+    expect(res.actual.judgedRecall.p95Ms).toBe(1500);
+    expect(res.breaches).toContain("timeoutRate");
+    expect(res.breaches).toContain("recallP95Ms");
+  });
+
+  it("omitted options keep the legacy union basis", async () => {
+    const { buildSloResponse } = await import("../../../../src/core/health/slo-metrics.js");
+    const res = buildSloResponse(state, "24h", NOW);
+    expect(res.actual.judgedRecall.basis).toBe("union");
+    expect(res.actual.judgedRecall.samples).toBe(87);
+  });
+
+  it("flag parsing matches the digest reading (off/0/false/no)", async () => {
+    const { isHookPromptRecallOff } = await import("../../../../src/core/health/slo-metrics.js");
+    for (const [value, off] of [["off", true], ["OFF", true], ["0", true], ["false", true], ["no", true], ["  off ", true], ["on", false], ["1", false], ["", false]] as const) {
+      vi.stubEnv("NLM_HOOK_PROMPT_RECALL", value);
+      expect(isHookPromptRecallOff()).toBe(off);
+    }
+    vi.unstubAllEnvs();
+  });
+
+  it("existing fixtures are immune to ambient NLM_HOOK_PROMPT_RECALL (review)", async () => {
+    // The slo-metrics.test.ts breach fixture and the health-slo STATE shape:
+    // hook outcomes plus an empty MCP section. Pure computation must return
+    // identical results whether or not the flag is set in process.env; the
+    // basis is chosen only by the explicit options arg.
+    const { buildSloResponse, computeSloActual } = await import("../../../../src/core/health/slo-metrics.js");
+    const legacy: SloState = {
+      savedAt: NOW,
+      stageSamples: [],
+      recall: [
+        { ts: NOW - HOUR, outcome: "timeout" },
+        { ts: NOW - HOUR, outcome: "ok", latencyMs: 1500 },
+      ],
+      mcpRecall: [],
+      stalls: [{ ts: NOW - HOUR, ms: 900 }],
+      ingest: { sampledAt: NOW - 1000, lagMinutes: 40, classifyLagMinutes: 30, lagging: true, timeouts1h: 2, summary: "s" },
+      relevance: null,
+    };
+    const before = buildSloResponse(legacy, "24h", NOW);
+    expect(before.breaches).toEqual(["timeoutRate", "recallP95Ms", "maxStallMs", "lagMinutes"]);
+    vi.stubEnv("NLM_HOOK_PROMPT_RECALL", "off");
+    try {
+      expect(buildSloResponse(legacy, "24h", NOW)).toEqual(before);
+      expect(computeSloActual(legacy, "24h", NOW)).toEqual(before.actual);
+    } finally {
+      vi.unstubAllEnvs();
+    }
   });
 });

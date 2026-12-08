@@ -387,6 +387,10 @@ describe("defaultDbPath", () => {
 });
 
 describe("OpenCodeAdapter through scanOnce", () => {
+  let adapter: OpenCodeAdapter | undefined;
+  // statMany boots the adapter's pooled read worker; close it so it does
+  // not live for the process (T3363 follow-up).
+  afterEach(async () => { await adapter?.close(); adapter = undefined; });
   it("yields each idle session once, then skips it until it changes", async () => {
     const updated = Date.now() - 3600_000;
     addSession(db, { id: "sess_scan", timeCreated: updated - 60_000, timeUpdated: updated });
@@ -400,14 +404,14 @@ describe("OpenCodeAdapter through scanOnce", () => {
     const storage = SqliteStorage.create({ dbPath: join(store, "nlm.sqlite"), migrationsDir: MIGRATIONS_DIR });
     await storage.init();
     try {
-      const adapter = new OpenCodeAdapter({ dbPath });
-      const first = await scanOnce(adapter, 15, storage.rawDb());
+      adapter = new OpenCodeAdapter({ dbPath });
+      const first = await scanOnce(adapter, 15, storage.rawDb(), Date.now(), console.error, undefined, undefined, storage.sessions.readPool);
       expect(first).toHaveLength(1);
       const { chunk, fileSize } = first[0]!;
       expect(chunk.sourcePath).toBe(`${dbPath}::sess_scan`);
 
       recordClassified(storage.rawDb(), adapter.name, chunk.sourcePath, chunk.id, fileSize);
-      expect(await scanOnce(adapter, 15, storage.rawDb())).toHaveLength(0);
+      expect(await scanOnce(adapter, 15, storage.rawDb(), Date.now(), console.error, undefined, undefined, storage.sessions.readPool)).toHaveLength(0);
     } finally {
       await storage.close();
       rmSync(store, { recursive: true, force: true });

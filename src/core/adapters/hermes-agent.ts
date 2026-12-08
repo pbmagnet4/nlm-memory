@@ -22,7 +22,7 @@ import { existsSync, readFileSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import Database from "better-sqlite3";
-import { queryReadonly } from "@core/storage/sqlite-read-offloop.js";
+import { PooledFileReader } from "./pooled-file-reader.js";
 import type {
   DetectionResult,
   DiscoverOptions,
@@ -149,12 +149,25 @@ export class HermesAgentAdapter implements TranscriptAdapter {
 
   private readonly dbPath: string;
   private readonly excludeSources: ReadonlyArray<string>;
+  /**
+   * T3363: one persistent read-only worker for this state.db instead of a
+   * one-shot spawn per statMany call (~180ms a spawn). The worker boots
+   * lazily on first query; lifetime is the adapter's (a process singleton
+   * in the daemon), same as the warmed storage pools.
+   */
+  private readonly reader: PooledFileReader;
   /** Every session's change marker from one query, reused until the DB or its WAL changes (T1770). */
   private statSnapshot: { readonly signature: string; readonly stats: ReadonlyMap<string, SourceStat> } | null = null;
 
   constructor(opts: HermesAgentAdapterOptions = {}) {
     this.dbPath = opts.dbPath ?? defaultDbPath();
     this.excludeSources = opts.excludeSources ?? DEFAULT_EXCLUDED_SOURCES;
+    this.reader = new PooledFileReader(this.dbPath);
+  }
+
+  /** Terminate the pooled read worker (daemon shutdown, test afterEach). */
+  close(): Promise<void> {
+    return this.reader.close();
   }
 
   detect(): DetectionResult {
@@ -242,8 +255,7 @@ export class HermesAgentAdapter implements TranscriptAdapter {
   async statMany(sources: ReadonlyArray<string>): Promise<ReadonlyMap<string, SourceStat | null>> {
     if (sources.length === 0) return new Map();
     if (!existsSync(this.dbPath)) return new Map(sources.map((s) => [s, null]));
-    const rows = await queryReadonly<{ id: string; last: number | null; n: number; started: number | null }>(
-      this.dbPath,
+    const rows = await this.reader.query<{ id: string; last: number | null; n: number; started: number | null }>(
       `SELECT s.id AS id, MAX(m.timestamp) AS last, COUNT(m.id) AS n, s.started_at AS started
        FROM sessions s LEFT JOIN messages m ON m.session_id = s.id
        GROUP BY s.id`,

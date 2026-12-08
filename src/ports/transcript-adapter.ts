@@ -96,6 +96,14 @@ export interface TranscriptAdapter {
    * chunk's sources outstanding.
    */
   statMany?(sources: ReadonlyArray<string>): Promise<ReadonlyMap<string, SourceStat | null>>;
+
+  /**
+   * Release background resources (pool workers, watchers). Adapters without
+   * any hold no resources and omit it; the daemon shutdown calls it after
+   * the scheduler stops and before the DB closes, and tests call it in
+   * afterEach for adapters that ran a pooled read.
+   */
+  close?(): void | Promise<void>;
 }
 
 /**
