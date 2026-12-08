@@ -23,6 +23,7 @@ import type { SourceStat, TranscriptAdapter } from "@ports/transcript-adapter.js
 import { MAX_CLASSIFY_FAILURES } from "@core/scheduler/scan-once.js";
 import type { SyncSliceTimingOptions } from "@core/scheduler/loop-monitor.js";
 import { queryDbReadonly } from "@core/storage/sqlite-read-offloop.js";
+import type { SqliteReadPool } from "@core/storage/sqlite-read-pool.js";
 import { yieldToEventLoop } from "@core/util/yield-loop.js";
 import { PgSessionStore } from "@core/storage/pg-session-store.js";
 import type { SqliteSessionStore } from "@core/storage/sqlite-session-store.js";
@@ -101,22 +102,32 @@ export function adapterStateReader(
   timing: SyncSliceTimingOptions = {},
 ): AdapterStateReader {
   if (store instanceof PgSessionStore) return pgStateReader(store.pool);
-  return sqliteStateReader(store.rawDb(), timing);
+  return sqliteStateReader(store.rawDb(), timing, store.readPool);
 }
 
-function sqliteStateReader(db: Database.Database, _timing: SyncSliceTimingOptions): AdapterStateReader {
+function sqliteStateReader(
+  db: Database.Database,
+  _timing: SyncSliceTimingOptions,
+  pool?: SqliteReadPool,
+): AdapterStateReader {
   return async (adapterName) => {
     // T3358: one statement for every row of this adapter's `adapter_state`
-    // (one per source path ever ingested) — now on a read-only worker instead
-    // of a timed sync slice. Same rows, same Map; `:memory:` runs inline.
+    // (one per source path ever ingested) — now on a pooled read-only worker
+    // instead of a timed sync slice (one-shot worker without a pool; inline
+    // for `:memory:`). Same rows, same Map.
     // `_timing` only re-routes the (now removed) `[loop] sync` line in tests.
     void _timing;
-    const rows = await queryDbReadonly<{ source_path: string; file_size: number | null; failure_count: number }>(
-      db,
-      "SELECT source_path, file_size, COALESCE(failure_count, 0) AS failure_count FROM adapter_state WHERE adapter_name = ?",
-      [adapterName],
-      { label: `ingest-lag adapter_state:${adapterName} worker` },
-    );
+    const sql =
+      "SELECT source_path, file_size, COALESCE(failure_count, 0) AS failure_count FROM adapter_state WHERE adapter_name = ?";
+    const label = `ingest-lag adapter_state:${adapterName} worker`;
+    const rows = pool
+      ? await pool.query<{ source_path: string; file_size: number | null; failure_count: number }>(sql, [adapterName], { label })
+      : await queryDbReadonly<{ source_path: string; file_size: number | null; failure_count: number }>(
+          db,
+          sql,
+          [adapterName],
+          { label },
+        );
     return new Map(rows.map((r) => [r.source_path, { fileSize: r.file_size, failureCount: r.failure_count }]));
   };
 }

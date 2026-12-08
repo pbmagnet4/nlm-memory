@@ -16,6 +16,7 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { SqliteStorage } from "../../../../src/core/storage/sqlite-storage.js";
 import { keywordSearchOffLoop } from "../../../../src/core/storage/sqlite-fts-offloop.js";
 import { queryDbReadonly } from "../../../../src/core/storage/sqlite-read-offloop.js";
+import { SqliteReadPool } from "../../../../src/core/storage/sqlite-read-pool.js";
 import { runOneShotWorker } from "../../../../src/core/storage/one-shot-worker.js";
 import { HermesAgentAdapter } from "../../../../src/core/adapters/hermes-agent.js";
 import { OpenCodeAdapter } from "../../../../src/core/adapters/opencode.js";
@@ -139,6 +140,61 @@ describe("T3358 recall reads run through the worker path", () => {
         },
       }),
     ).rejects.toThrow("lane gone");
+  });
+});
+
+describe("T3358 pooled reads match the inline read", () => {
+  let dir: string;
+  let dbPath: string;
+
+  beforeEach(() => {
+    dir = mkdtempSync(join(tmpdir(), "nlm-t3358-pool-"));
+    dbPath = join(dir, "p.sqlite");
+    const db = new Database(dbPath);
+    db.exec("CREATE TABLE t (id TEXT PRIMARY KEY, n INTEGER); INSERT INTO t VALUES ('a', 1), ('b', 2);");
+    db.close();
+  });
+
+  afterEach(() => {
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  it("serves the same rows as the inline read", async () => {
+    const pool = new SqliteReadPool(dbPath);
+    try {
+      const rows = await pool.query<{ id: string; n: number }>("SELECT id, n FROM t ORDER BY id", [], {
+        label: "t3358 pool parity",
+      });
+      expect(rows).toEqual([
+        { id: "a", n: 1 },
+        { id: "b", n: 2 },
+      ]);
+      expect(await pool.query("SELECT COUNT(*) AS c FROM t", [], { label: "t3358 pool count" })).toEqual([{ c: 2 }]);
+    } finally {
+      await pool.close();
+    }
+  });
+
+  it("rejects on abort and stays usable afterwards", async () => {
+    const pool = new SqliteReadPool(dbPath);
+    try {
+      const controller = new AbortController();
+      controller.abort(new Error("lane gone"));
+      await expect(
+        pool.query("SELECT 1", [], { label: "t3358 pool abort", signal: controller.signal }),
+      ).rejects.toThrow("lane gone");
+      expect(await pool.query<{ one: number }>("SELECT 1 AS one", [], { label: "t3358 pool after abort" })).toEqual([
+        { one: 1 },
+      ]);
+    } finally {
+      await pool.close();
+    }
+  });
+
+  it("rejects after close", async () => {
+    const pool = new SqliteReadPool(dbPath);
+    await pool.close();
+    await expect(pool.query("SELECT 1", [], { label: "t3358 pool closed" })).rejects.toThrow("closed");
   });
 });
 

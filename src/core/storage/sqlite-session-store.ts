@@ -27,6 +27,7 @@ import { isAbsolute } from "node:path";
 
 import { bodyVersion, persistedText } from "@core/context/source-version.js";
 import { readSemanticSessions } from "./sqlite-semantic-sessions.js";
+import type { SqliteReadPool } from "./sqlite-read-pool.js";
 import type { SqliteSemanticReader } from "./sqlite-semantic-reader.js";
 import { existsSync, mkdirSync } from "node:fs";
 import { dirname, resolve } from "node:path";
@@ -245,6 +246,10 @@ export class SqliteSessionStore implements SessionStore {
   private vocabStmt?: Database.Statement<[string], { doc: number }>;
 
   semanticReader?: SqliteSemanticReader;
+  /** T3358 pooled read-only workers for the recall/health SQL reads. Wired by
+   *  SqliteStorage.create for file-backed handles; unset keeps the one-shot
+   *  worker (`:memory:`/anonymous keep the inline read). */
+  readPool?: SqliteReadPool | undefined;
   // Keyed by tenantId — a single-tenant Map entry today (DEFAULT_TEAM_ID),
   // but the overlay's content is tenant-scoped (program spec §4.6 hardening
   // 1) and must never bleed across tenants once M3 adds real multi-tenant
@@ -1112,49 +1117,75 @@ export class SqliteSessionStore implements SessionStore {
   ): Promise<ReadonlyArray<KeywordNeighbor>> {
     const wsIds = opts?.workstreamIds;
     if (wsIds !== undefined && wsIds.length === 0) return [];
-    // T3358: file-backed handles run the whole FTS read on a one-shot
-    // read-only worker (no `fts:keyword-search` sync slice on the loop).
-    // `:memory:`/anon handles keep the inline path below.
+    // T3358: pooled workers first (amortized boot, message round-trip per
+    // query), then the one-shot worker, then the inline read. No path runs
+    // FTS on the loop (`:memory:`/anon keep the inline read).
+    if (this.readPool) return this.keywordSearchPooled(tenantId, query, limit, opts);
     const offLoop = await keywordSearchOffLoop(this.db, tenantId, query, limit, opts);
     if (offLoop !== null) return offLoop;
     const matchExpr = toMatchExpression(this.keywordTerms(query));
     if (!matchExpr) return [];
-    const k = Math.max(1, Math.trunc(limit));
-    const statusFilter =
-      opts?.includeSuperseded === true
-        ? "AND s.status != 'replaced'"
-        : "AND s.status NOT IN ('superseded', 'replaced')";
     const tc = tenantClause(tenantId, "s.tenant_id");
-    let wsFilter = "";
-    const params: unknown[] = [matchExpr];
-    if (wsIds?.length) {
-      const ph = wsIds.map(() => "?").join(",");
-      wsFilter = `AND s.workstream_id IN (${ph})`;
-      params.push(...wsIds);
-    }
-    if (opts?.property !== undefined) {
-      wsFilter += " AND (EXISTS (SELECT 1 FROM facts pf WHERE pf.source_session_id = s.id AND pf.tenant_id = s.tenant_id AND pf.property_slug = ?) OR EXISTS (SELECT 1 FROM session_properties sp WHERE sp.session_id = s.id AND sp.tenant_id = s.tenant_id AND sp.property_slug = ?))";
-      params.push(opts.property, opts.property);
-    }
-    params.push(tc.param);
-    params.push(k);
-    const rows = timeSyncSlice("fts", "keyword-search", () =>
-      this.db
-        .prepare<unknown[], KeywordRow>(`
-          SELECT s.id AS session_id,
-                 -rank AS score
-          FROM sessions_fts
-          JOIN sessions s ON s.rowid = sessions_fts.rowid
-          WHERE sessions_fts MATCH ?
-            AND rank MATCH 'bm25(10.0, 4.0, 1.0)'
-            ${statusFilter}
-            ${wsFilter}
-            AND ${tc.sql}
-          ORDER BY rank ASC
-          LIMIT ?
-        `)
-        .all(...params),
+    const { sql, params } = buildKeywordSearchQuery(
+      {
+        tenantId,
+        limit,
+        ...(wsIds !== undefined ? { workstreamIds: [...wsIds] } : {}),
+        ...(opts?.includeSuperseded !== undefined ? { includeSuperseded: opts.includeSuperseded } : {}),
+        ...(opts?.property !== undefined ? { property: opts.property } : {}),
+      },
+      matchExpr,
+      tc,
     );
+    const rows = timeSyncSlice("fts", "keyword-search", () =>
+      this.db.prepare<unknown[], KeywordRow>(sql).all(...params),
+    );
+    return rows.map((r) => ({ sessionId: r.session_id, score: r.score }));
+  }
+
+  /**
+   * T3358 pooled keyword search: tokenize on the caller, vocab docfreq and
+   * the MATCH on pool workers. Point selects stay point selects (T1770k: a
+   * single IN read measured 4-15x slower); on a pool they are cheap messages,
+   * not spawns.
+   */
+  private async keywordSearchPooled(
+    tenantId: string,
+    query: string,
+    limit: number,
+    opts?: SearchOptions,
+  ): Promise<ReadonlyArray<KeywordNeighbor>> {
+    const pool = this.readPool!;
+    const wsIds = opts?.workstreamIds;
+    const terms = [...new Set(tokenize(query))];
+    let picked: ReadonlyArray<string> = terms;
+    if (terms.length > KEYWORD_MAX_TERMS) {
+      const docFreq = new Map<string, number>();
+      for (const term of terms) {
+        const row = (
+          await pool.query<{ doc: number }>("SELECT doc FROM sessions_fts_vocab WHERE term = ?", [term], {
+            label: "fts vocab-docfreq pool",
+          })
+        )[0];
+        if (row !== undefined) docFreq.set(term, row.doc);
+      }
+      picked = selectRarestKeywordTerms(terms, docFreq);
+    }
+    const matchExpr = toMatchExpression(picked);
+    if (!matchExpr) return [];
+    const tc = tenantClause(tenantId, "s.tenant_id");
+    const { sql, params } = buildKeywordSearchQuery(
+      {
+        tenantId,
+        limit,
+        ...(wsIds !== undefined ? { workstreamIds: [...wsIds] } : {}),
+        ...(opts?.includeSuperseded !== undefined ? { includeSuperseded: opts.includeSuperseded } : {}),
+        ...(opts?.property !== undefined ? { property: opts.property } : {}),
+      },
+      matchExpr,
+      tc,
+    );
+    const rows = await pool.query<KeywordRow>(sql, params, { label: "fts keyword-search pool" });
     return rows.map((r) => ({ sessionId: r.session_id, score: r.score }));
   }
 
@@ -1564,43 +1595,14 @@ export class SqliteSessionStore implements SessionStore {
 }
 
 /**
- * Upper bound on the OR-terms of a single keyword MATCH. Hook recalls send
- * whole prompts as the query, and each term is another FTS5 phrase: 128-256
- * terms cost seconds, synchronously on the daemon's event loop. A measured
- * constant, so no env knob.
+ * T3358: the pure keyword helpers live in `@core/recall/fts-keyword.js` so
+ * the off-loop FTS worker can import them without compiling this store
+ * module. Re-exported here so existing importers keep working.
  */
-export const KEYWORD_MAX_TERMS = 24;
-
-/**
- * Picks the terms of a deduplicated query for the MATCH expression. At or
- * below the cap the query is passed through untouched; above it the terms in
- * the fewest documents win, ties keeping their query order. A term with no
- * `docFreq` entry has no vocabulary row, so it could not match any document
- * and does not get to spend part of the cap.
- *
- * `terms` must already be lowercased and deduplicated (see `tokenize`).
- */
-export function selectRarestKeywordTerms(
-  terms: ReadonlyArray<string>,
-  docFreq: ReadonlyMap<string, number>,
-): string[] {
-  if (terms.length <= KEYWORD_MAX_TERMS) return [...terms];
-  return terms
-    .map((term) => ({ term, doc: docFreq.get(term) }))
-    .filter((t): t is { term: string; doc: number } => t.doc !== undefined)
-    // Array#sort is stable (ES2019), so equally frequent terms stay in order.
-    .sort((a, b) => a.doc - b.doc)
-    .slice(0, KEYWORD_MAX_TERMS)
-    .map((t) => t.term);
-}
-
-/**
- * Builds a safe FTS5 MATCH expression from already-tokenized terms. Each term
- * becomes a double-quoted string literal; literals are OR-joined. Quoting
- * neutralizes FTS5 operators (AND, OR, NEAR, *, parentheses, colon), so raw
- * user input never reaches the MATCH parser. Returns null with no terms.
- */
-function toMatchExpression(terms: ReadonlyArray<string>): string | null {
-  if (terms.length === 0) return null;
-  return terms.map((t) => `"${t.replace(/"/g, '""')}"`).join(" OR ");
-}
+export { KEYWORD_MAX_TERMS, selectRarestKeywordTerms } from "@core/recall/fts-keyword.js";
+import {
+  KEYWORD_MAX_TERMS,
+  buildKeywordSearchQuery,
+  selectRarestKeywordTerms,
+  toMatchExpression,
+} from "@core/recall/fts-keyword.js";

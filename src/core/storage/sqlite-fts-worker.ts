@@ -8,7 +8,7 @@ import { parentPort, workerData } from "node:worker_threads";
 import Database from "better-sqlite3";
 import { tenantClause } from "@core/tenancy/tenant-clause.js";
 import { tokenize } from "@core/recall/tokenize.js";
-import { KEYWORD_MAX_TERMS, selectRarestKeywordTerms } from "./sqlite-session-store.js";
+import { KEYWORD_MAX_TERMS, buildKeywordSearchQuery, selectRarestKeywordTerms, toMatchExpression } from "@core/recall/fts-keyword.js";
 import type { KeywordSearchWorkerData } from "./sqlite-fts-offloop.js";
 import type { KeywordNeighbor } from "@ports/session-store.js";
 
@@ -42,40 +42,22 @@ try {
     if (picked.length === 0) {
       reply = { neighbors: [] };
     } else {
-      const matchExpr = picked.map((t) => `"${t.replace(/"/g, '""')}"`).join(" OR ");
-      const k = Math.max(1, Math.trunc(data.limit));
-      const statusFilter =
-        data.includeSuperseded === true
-          ? "AND s.status != 'replaced'"
-          : "AND s.status NOT IN ('superseded', 'replaced')";
+      // Non-empty `picked` always builds an expression (null only for no terms).
+      const matchExpr = toMatchExpression(picked) ?? "";
       const tc = tenantClause(data.tenantId, "s.tenant_id");
-      let wsFilter = "";
-      const params: unknown[] = [matchExpr];
-      if (wsIds?.length) {
-        wsFilter = `AND s.workstream_id IN (${wsIds.map(() => "?").join(",")})`;
-        params.push(...wsIds);
-      }
-      if (data.property !== undefined) {
-        wsFilter +=
-          " AND (EXISTS (SELECT 1 FROM facts pf WHERE pf.source_session_id = s.id AND pf.tenant_id = s.tenant_id AND pf.property_slug = ?) OR EXISTS (SELECT 1 FROM session_properties sp WHERE sp.session_id = s.id AND sp.tenant_id = s.tenant_id AND sp.property_slug = ?))";
-        params.push(data.property, data.property);
-      }
-      params.push(tc.param);
-      params.push(k);
+      const { sql, params } = buildKeywordSearchQuery(
+        {
+          tenantId: data.tenantId,
+          limit: data.limit,
+          ...(wsIds !== undefined ? { workstreamIds: [...wsIds] } : {}),
+          ...(data.includeSuperseded !== undefined ? { includeSuperseded: data.includeSuperseded } : {}),
+          ...(data.property !== undefined ? { property: data.property } : {}),
+        },
+        matchExpr,
+        tc,
+      );
       const rows = opened
-        .prepare<unknown[], { session_id: string; score: number }>(
-          `SELECT s.id AS session_id,
-                -rank AS score
-           FROM sessions_fts
-           JOIN sessions s ON s.rowid = sessions_fts.rowid
-           WHERE sessions_fts MATCH ?
-             AND rank MATCH 'bm25(10.0, 4.0, 1.0)'
-             ${statusFilter}
-             ${wsFilter}
-             AND ${tc.sql}
-           ORDER BY rank ASC
-           LIMIT ?`,
-        )
+        .prepare<unknown[], { session_id: string; score: number }>(sql)
         .all(...params);
       reply = { neighbors: rows.map((r) => ({ sessionId: r.session_id, score: r.score })) };
     }

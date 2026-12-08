@@ -27,7 +27,8 @@ import { PROPERTY_COLUMNS, propertyFromRow, type PropertyRow } from "./property-
  */
 
 
-import { queryDbReadonly } from "./sqlite-read-offloop.js";
+import { queryDbReadonly, type ReadOnlyParams } from "./sqlite-read-offloop.js";
+import type { SqliteReadPool } from "./sqlite-read-pool.js";
 import { SOURCE_ANCHOR_COLUMNS, anchorColumns, anchorFromRow, type SourceAnchorRow } from "./fact-source-anchor.js";
 import { persistedText } from "@core/context/source-version.js";
 import type Database from "better-sqlite3";
@@ -78,7 +79,18 @@ export class SqliteFactStore implements FactStore {
    */
   constructor(private readonly db: Database.Database, private readonly semanticReader?: SqliteSemanticReader) {}
 
+  /** T3358 pooled read-only workers for the recall SQL reads. Wired by
+   *  SqliteStorage.create for file-backed handles; unset keeps the one-shot
+   *  worker (`:memory:`/anonymous keep the inline read). */
+  readPool?: SqliteReadPool | undefined;
+
   private cachedInsertStmt: Database.Statement<FactRow> | undefined;
+
+  /** Pooled query when a pool is wired, else the one-shot worker (same SQL, same rows). */
+  private queryReadonly<T>(sql: string, params: ReadOnlyParams, label: string): Promise<ReadonlyArray<T>> {
+    if (this.readPool) return this.readPool.query<T>(sql, params, { label });
+    return queryDbReadonly<T>(this.db, sql, params, { label });
+  }
 
   async insert(tenantId: string, fact: Fact): Promise<void> {
     this.insertStmt().run(this.toRow(fact, null, tenantId));
@@ -185,13 +197,12 @@ export class SqliteFactStore implements FactStore {
     const filter = opts?.includeSuperseded === true ? "" : " AND superseded_by IS NULL AND retired_at IS NULL";
     const tc = tenantClause(tenantId);
     // T3358: recall-hydration read leaves the loop via a read-only worker.
-    const rows = await queryDbReadonly<FactRow>(
-      this.db,
+    const rows = await this.queryReadonly<FactRow>(
       `SELECT id, kind, subject, predicate, value, source_session_id,
               source_quote, created_at, superseded_by, confidence, retired_at, ${SOURCE_ANCHOR_COLUMNS}, ${PROPERTY_COLUMNS}
        FROM facts ${SOURCE_ANCHOR_JOIN} WHERE source_session_id IN (${ph}) AND ${tc.sql}${filter} ORDER BY created_at ASC`,
       [...sessionIds, tc.param],
-      { label: "fact listBySessions worker" },
+      "fact listBySessions worker",
     );
     return rows.map((r) => this.rowToFact(r));
   }
@@ -250,9 +261,7 @@ export class SqliteFactStore implements FactStore {
     `;
     // T3358: the recall pre-filter (facts_fts MATCH + filters) leaves the
     // loop via a read-only worker; same SQL, same rows.
-    const rows = await queryDbReadonly<FactRow>(this.db, sql, params, {
-      label: "fact listForRecall worker",
-    });
+    const rows = await this.queryReadonly<FactRow>(sql, params, "fact listForRecall worker");
     return rows.map((r) => this.rowToFact(r));
   }
 
@@ -271,9 +280,9 @@ export class SqliteFactStore implements FactStore {
       params.push(...query.workstreamIds);
     }
     // T3358: exact-lookup aggregate leaves the loop via a read-only worker.
-    const rows = await queryDbReadonly<{
+    const rows = await this.queryReadonly<{
       distinct_count: number; source_count: number; value: string | null; source_session_id: string | null;
-    }>(this.db, `
+    }>(`
       WITH eligible AS MATERIALIZED (
         SELECT f.value, f.source_session_id FROM facts f JOIN sessions s ON s.id = f.source_session_id
         WHERE ${where.join(" AND ")}
@@ -284,7 +293,7 @@ export class SqliteFactStore implements FactStore {
         GROUP BY value ORDER BY value COLLATE BINARY LIMIT 2
       )
       SELECT totals.*, examples.* FROM totals LEFT JOIN examples ON TRUE ORDER BY value COLLATE BINARY
-    `, params, { label: "fact summarizeCurrentValues worker" });
+    `, params, "fact summarizeCurrentValues worker");
     return { distinctValueCount: rows[0]!.distinct_count, sourceSessionCount: rows[0]!.source_count,
       examples: rows.flatMap((r) => r.value === null ? [] : [{ value: r.value, sourceSessionId: r.source_session_id! }]) };
   }
@@ -385,9 +394,7 @@ export class SqliteFactStore implements FactStore {
       session_count: number;
     };
     // T3358: corroboration aggregate leaves the loop via a read-only worker.
-    const rows = await queryDbReadonly<Row>(this.db, sql, [...args, corrTc.param], {
-      label: "fact corroborationCounts worker",
-    });
+    const rows = await this.queryReadonly<Row>(sql, [...args, corrTc.param], "fact corroborationCounts worker");
     for (const r of rows) {
       out.set(corroborationKey(r.subject, r.predicate, r.value, r.property), r.session_count);
     }

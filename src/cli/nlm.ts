@@ -801,13 +801,13 @@ program
     if (!(storage instanceof PgStorage)) {
           const WAL_CHECKPOINT_INTERVAL_MS = 5 * 60_000;
           const sqliteStore = store as import("../core/storage/sqlite-session-store.js").SqliteSessionStore;
-          try {
-            // T3358: boot checkpoint off the loop (worker TRUNCATE, fail-fast
-            // on locks) so a large WAL after a prune never stalls startup.
-            await withActiveJob("wal-checkpoint", () => sqliteStore.checkpointOffLoop());
-          } catch {
+          // T3358: fire-and-forget — awaiting a worker round-trip would delay
+          // every sweep registration line by the worker startup (a voice
+          // wiring test boots the daemon and reads those lines). The 5-minute
+          // compactor retries, so a lost boot race changes nothing.
+          void withActiveJob("wal-checkpoint", () => sqliteStore.checkpointOffLoop()).catch(() => {
             // Boot checkpoint can lose a race with readers — the interval retries.
-          }
+          });
           // T1770 opportunistic pre-drain: a 5 s stat gate with a ~500-frame
           // threshold keeps the WAL below the 1000-page auto-checkpoint trip,
           // so the inline fsync burst fires less often on the writer path.
