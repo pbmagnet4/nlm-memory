@@ -169,15 +169,13 @@ describe("scanOnce pacing", () => {
     expect(yields).toBe(1);
   });
 
-  it("names the adapter_state read in its own [loop] sync line", async () => {
+  it("emits no [loop] sync line for the adapter_state read (T3358: worker read)", async () => {
     const lines: string[] = [];
     await scanOnce(listAdapter(corpus(2)), IDLE_MINUTES, db, Date.now(), () => {}, {
       loopLogger: (m) => lines.push(m),
       loopThresholdMs: 0,
     });
-    expect(lines.filter((l) => /^\[loop\] sync scan:adapter_state:claude-code \d+(\.\d+)?ms$/.test(l))).toHaveLength(
-      1,
-    );
+    expect(lines.filter((l) => l.startsWith("[loop] sync scan:adapter_state:"))).toHaveLength(0);
   });
 
   it("stays silent when loop measurement is off", async () => {

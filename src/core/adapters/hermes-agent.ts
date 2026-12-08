@@ -22,6 +22,7 @@ import { existsSync, readFileSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import Database from "better-sqlite3";
+import { queryReadonly } from "@core/storage/sqlite-read-offloop.js";
 import type {
   DetectionResult,
   DiscoverOptions,
@@ -221,6 +222,27 @@ export class HermesAgentAdapter implements TranscriptAdapter {
   stat(source: string): SourceStat | null {
     if (!existsSync(this.dbPath)) return null;
     return this.sessionStats().get(this.sessionIdOf(source)) ?? null;
+  }
+
+  /**
+   * T3358: one off-loop GROUP BY for the whole pass instead of N synchronous
+   * opens. Same rows as `stat` (last message time, message count), same keys.
+   */
+  async statMany(sources: ReadonlyArray<string>): Promise<ReadonlyMap<string, SourceStat | null>> {
+    if (!existsSync(this.dbPath)) return new Map(sources.map((s) => [s, null]));
+    const rows = await queryReadonly<{ id: string; last: number | null; n: number; started: number | null }>(
+      this.dbPath,
+      `SELECT s.id AS id, MAX(m.timestamp) AS last, COUNT(m.id) AS n, s.started_at AS started
+       FROM sessions s LEFT JOIN messages m ON m.session_id = s.id
+       GROUP BY s.id`,
+      [],
+      { label: "hermes-agent statMany worker" },
+    );
+    const byId = new Map(rows.map((r) => [r.id, {
+      mtimeMs: (r.last ?? r.started ?? 0) * 1000,
+      size: r.n,
+    } satisfies SourceStat]));
+    return new Map(sources.map((s) => [s, byId.get(this.sessionIdOf(s)) ?? null]));
   }
 
   private sessionStats(): ReadonlyMap<string, SourceStat> {

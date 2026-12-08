@@ -1,6 +1,8 @@
 import { SqlitePropertyStore } from "./sqlite-property-store.js";
 import { SqliteNxtosSessionStartStore } from "./sqlite-nxtos-session-start-store.js";
+import { SqliteReadPool } from "./sqlite-read-pool.js";
 import { SqliteSemanticReader } from "./sqlite-semantic-reader.js";
+import { fileBackedDbPath } from "./one-shot-worker.js";
 /**
  * SqliteStorage — canonical Storage adapter for better-sqlite3 + sqlite-vec.
  *
@@ -103,7 +105,14 @@ export class SqliteStorage implements Storage {
     const db = sessions.rawDb();
     const reader = new SqliteSemanticReader(db.name);
     sessions.semanticReader = reader;
+    // T3358: pooled read-only workers for the recall/health SQL reads. Only
+    // file-backed handles get a pool (`:memory:`/anonymous run inline); the
+    // pool boots lazily on the first query and is closed with the storage.
+    const dbPath = fileBackedDbPath(db);
+    const readPool = dbPath === null ? undefined : new SqliteReadPool(dbPath);
+    sessions.readPool = readPool;
     const facts = new SqliteFactStore(db, reader);
+    facts.readPool = readPool;
     const signals = new SqliteSignalStore(db);
     const exemplars = new SqliteCodeExemplarStore(db);
     const writingSamples = new SqliteWritingSampleStore(db, reader, { installScopeProvider: opts.installScopeProvider });
@@ -120,13 +129,16 @@ export class SqliteStorage implements Storage {
   }
 
   async init(): Promise<void> {
-    // SqliteSessionStore runs migrations in its constructor today; this is
-    // a no-op for the SQLite adapter. Reserved for backends (Postgres)
-    // that need explicit init.
+    // SqliteSessionStore runs migrations in its constructor today; the init
+    // step warms the read pool instead, so the first recall never pays worker
+    // startup inside its lane budget. Reserved for backends (Postgres) that
+    // need explicit init.
+    await this.sessions.readPool?.warmup();
   }
 
   async close(): Promise<void> {
     await this.sessions.semanticReader?.close();
+    await this.sessions.readPool?.close();
     this.sessions.close();
   }
 
