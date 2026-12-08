@@ -43,6 +43,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { dirname, join } from "node:path";
+import { timeSyncSlice, type SyncSliceTimingOptions } from "@core/scheduler/loop-monitor.js";
 import { tenantStatePath } from "@core/tenancy/tenant-state-path.js";
 import { DEFAULT_TEAM_ID } from "@core/tenancy/default-team.js";
 import { hookLogPath } from "@core/recall/hook-recall-log.js";
@@ -741,6 +742,8 @@ export interface SloMetricsDeps {
   readonly queryLogPath?: string;
   /** State file. Default $NLM_SLO_STATE or <state root>/slo-metrics.json. */
   readonly statePath?: string;
+  /** Loop-monitor sink/threshold for the `[loop] sync slo-metrics:<phase>` lines. */
+  readonly timing?: SyncSliceTimingOptions;
 }
 
 /** Shared SLO surface (T3332): the daemon hands the same store to the MCP
@@ -790,12 +793,19 @@ export interface SloMetricsStore {
 /** Most query_log bytes one poll reads (T1770: keep every poll's synchronous slice small). */
 export const QUERY_LOG_MAX_READ_BYTES = 2 * 1024 * 1024;
 
+/** Most hook-log.jsonl bytes one poll reads (T3361: same bound as the query_log
+ *  tail — the slo-metrics job takes the hit otherwise). The remainder is
+ *  picked up on the next refresh; the legacy one-shot reconciliation still
+ *  sees the whole file on its single pass. */
+export const HOOK_LOG_MAX_READ_BYTES = 2 * 1024 * 1024;
+
 export function createSloMetricsStore(deps: SloMetricsDeps = {}): SloMetricsStore {
   const now = deps.now ?? Date.now;
   const logPath = () => deps.hookLogPath ?? hookLogPath(DEFAULT_TEAM_ID);
   const qLogPath = () => deps.queryLogPath ?? queryLogPath(DEFAULT_TEAM_ID);
   const statePath = () =>
     deps.statePath ?? process.env["NLM_SLO_STATE"] ?? tenantStatePath(DEFAULT_TEAM_ID, "slo-metrics.json");
+  const timing = deps.timing;
 
   let state: SloState = { ...EMPTY_STATE };
   let hookCursor: HookCursor | null = null;
@@ -860,7 +870,12 @@ export function createSloMetricsStore(deps: SloMetricsDeps = {}): SloMetricsStor
           legacyNormalize = false;
           return 0;
         }
-        const buf = Buffer.alloc(size - start);
+        // Bounded per poll so a long gap never becomes one big synchronous
+        // read; the rest is picked up on the next refresh. The pending
+        // legacy reconciliation still reads whole so its first pass sees
+        // every raw line exactly like the pre-bound tail did.
+        const want = legacyNormalize ? size - start : Math.min(size - start, HOOK_LOG_MAX_READ_BYTES);
+        const buf = Buffer.alloc(want);
         const read = readSync(fd, buf, 0, buf.length, start);
         // Byte-exact newline scan on the read portion, before decoding: the
         // offset advances by raw bytes through the last newline, so malformed
@@ -982,8 +997,10 @@ export function createSloMetricsStore(deps: SloMetricsDeps = {}): SloMetricsStor
     },
 
     async refresh(ingestLag?: IngestLagSampler): Promise<void> {
-      this.pollHookLog();
-      this.pollQueryLog();
+      // Each phase is synchronous file/JSON work on the slo-metrics job; wrap
+      // them so a stall inside names the phase instead of the job alone.
+      timeSyncSlice("slo-metrics", "poll-hook-log", () => this.pollHookLog(), timing ?? {});
+      timeSyncSlice("slo-metrics", "poll-query-log", () => this.pollQueryLog(), timing ?? {});
       if (ingestLag) {
         try {
           this.recordIngestReport(await ingestLag.get());
@@ -991,7 +1008,7 @@ export function createSloMetricsStore(deps: SloMetricsDeps = {}): SloMetricsStor
           // stale sample stays; next tick retries
         }
       }
-      this.persist();
+      timeSyncSlice("slo-metrics", "persist", () => this.persist(), timing ?? {});
     },
   };
 

@@ -28,6 +28,7 @@
  */
 
 import { stat } from "node:fs/promises";
+import { timeSyncSlice, type SyncSliceTimingOptions } from "@core/scheduler/loop-monitor.js";
 import { runOneShotWorker } from "./one-shot-worker.js";
 
 /** Stat-gate cadence for the pre-drain check (wire with managedTimers). */
@@ -69,6 +70,8 @@ export interface WalPredrainDeps {
   readonly workerTimeoutMs?: number;
   readonly statWal?: (walPath: string) => Promise<WalStat | null>;
   readonly checkpointOffLoop?: () => Promise<WalCheckpointResult>;
+  /** Loop-monitor sink/threshold for the `[loop] sync wal-predrain:gate` line. */
+  readonly timing?: SyncSliceTimingOptions;
 }
 
 export interface WalPredrain {
@@ -140,12 +143,24 @@ export function createWalPredrainer(deps: WalPredrainDeps): WalPredrain {
           lastDrained = null;
           return { kind: "skipped", reason: "missing-wal" };
         }
-        if (walFrameCount(current.size, deps.pageSize) < threshold) {
-          lastDrained = null;
-          return { kind: "skipped", reason: "subthreshold" };
-        }
-        if (lastDrained !== null && lastDrained.size === current.size && lastDrained.mtimeMs === current.mtimeMs) {
-          return { kind: "skipped", reason: "already-drained" };
+        // Sync gate over the already-awaited stat: the only main-thread work
+        // in this job (everything else awaits the stat or the worker).
+        // Instrumented so a future stall here names the gate.
+        const gated = timeSyncSlice(
+          "wal-predrain",
+          "gate",
+          (): "subthreshold" | "already-drained" | null => {
+            if (walFrameCount(current.size, deps.pageSize) < threshold) return "subthreshold";
+            if (lastDrained !== null && lastDrained.size === current.size && lastDrained.mtimeMs === current.mtimeMs) {
+              return "already-drained";
+            }
+            return null;
+          },
+          deps.timing ?? {},
+        );
+        if (gated !== null) {
+          if (gated === "subthreshold") lastDrained = null;
+          return { kind: "skipped", reason: gated };
         }
         workerActive = true;
         try {

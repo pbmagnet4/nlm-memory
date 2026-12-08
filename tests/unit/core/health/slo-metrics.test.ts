@@ -15,6 +15,7 @@ import {
   SLO_TARGETS,
   type SloState,
   QUERY_LOG_MAX_READ_BYTES,
+  HOOK_LOG_MAX_READ_BYTES,
 } from "../../../../src/core/health/slo-metrics.js";
 import type { IngestLagReport } from "../../../../src/core/health/ingest-lag.js";
 
@@ -837,5 +838,52 @@ describe("createSloMetricsStore — hook cursor (T1769)", () => {
     s3.load();
     expect(s3.pollHookLog()).toBe(0);
     expect(s3.snapshot().recall).toHaveLength(2);
+  });
+});
+
+describe("T3361 refresh phase instrumentation", () => {
+  let tmp: string;
+  let logPath: string;
+  let qLogPath: string;
+  let statePath: string;
+
+  beforeEach(() => {
+    tmp = mkdtempSync(join(tmpdir(), "nlm-slo-phase-"));
+    logPath = join(tmp, "hook-log.jsonl");
+    qLogPath = join(tmp, "query_log.jsonl");
+    statePath = join(tmp, "slo-metrics.json");
+  });
+  afterEach(() => rmSync(tmp, { recursive: true, force: true }));
+
+  it("names the poll and persist phases when they cross the instrumented threshold", async () => {
+    writeFileSync(logPath, hookLine(NOW - HOUR, "ok") + "\n", "utf8");
+    writeFileSync(qLogPath, "", "utf8");
+    const lines: string[] = [];
+    const s = createSloMetricsStore({
+      hookLogPath: logPath,
+      queryLogPath: qLogPath,
+      statePath,
+      now: () => NOW,
+      timing: { logger: (m) => lines.push(m), thresholdMs: 0 },
+    });
+    await s.refresh();
+    expect(s.snapshot().recall).toHaveLength(1);
+    expect(lines).toEqual([
+      expect.stringMatching(/^\[loop\] sync slo-metrics:poll-hook-log \d/),
+      expect.stringMatching(/^\[loop\] sync slo-metrics:poll-query-log \d/),
+      expect.stringMatching(/^\[loop\] sync slo-metrics:persist \d/),
+    ]);
+  });
+
+  it("reads at most HOOK_LOG_MAX_READ_BYTES per poll and catches up on later polls", () => {
+    const line = hookLine(NOW - HOUR, "ok") + "\n";
+    const lines = Math.ceil((HOOK_LOG_MAX_READ_BYTES * 1.5) / Buffer.byteLength(line));
+    writeFileSync(logPath, line.repeat(lines), "utf8");
+    const s = createSloMetricsStore({ hookLogPath: logPath, statePath, now: () => NOW });
+    const first = s.pollHookLog();
+    expect(first).toBeGreaterThan(0);
+    expect(first).toBeLessThan(lines);
+    expect(first + s.pollHookLog()).toBe(lines);
+    expect(s.snapshot().recall).toHaveLength(lines);
   });
 });

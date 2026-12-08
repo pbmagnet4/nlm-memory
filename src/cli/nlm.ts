@@ -109,6 +109,7 @@ import {
 import { runSupersedeCommand } from "./supersede.js";
 import { runInitCommand } from "./init.js";
 import { DEFAULT_TEAM_ID } from "../core/tenancy/default-team.js";
+import { tenantStatePath } from "../core/tenancy/tenant-state-path.js";
 import { hashTeamToken } from "../core/tenancy/team-auth.js";
 import { formatDecision, guardSweep } from "../core/util/sweep-guard.js";
 import { runScopeBackfill, formatBackfillResult } from "./scope-backfill.js";
@@ -1744,6 +1745,31 @@ program
     } finally {
       await storage.close();
     }
+  });
+
+program
+  .command("stalls")
+  .description("Print event-loop stalls since a timestamp with attribution (checks the 250ms target from logs)")
+  .requiredOption("--since <ts>", "only stalls at/after this ISO timestamp or epoch ms")
+  .option("--log <path>", "daemon log to scan (default: <state root>/daemon.err)")
+  .action(async (opts) => {
+    const { formatStallReport, stallsSince } = await import("./stalls.js");
+    const sinceMs = /^\d+$/.test(opts.since) ? Number(opts.since) : Date.parse(opts.since);
+    if (!Number.isFinite(sinceMs)) {
+      console.error(`nlm stalls: cannot parse --since '${opts.since}' (ISO timestamp or epoch ms)`);
+      process.exitCode = 1;
+      return;
+    }
+    const logPath = opts.log ?? tenantStatePath(DEFAULT_TEAM_ID, "daemon.err");
+    let text: string;
+    try {
+      text = readFileSync(logPath, "utf8");
+    } catch {
+      console.error(`nlm stalls: cannot read log '${logPath}'`);
+      process.exitCode = 1;
+      return;
+    }
+    console.log(formatStallReport(stallsSince(text, sinceMs), sinceMs));
   });
 
 program
