@@ -23,6 +23,7 @@ import { autoloadEnv } from "../llm/env-autoload.js";
 import { recallOverHttp, type RecallOutcome } from "./recall-over-http.js";
 import { parseScoreFloor, parseRelativeFloor } from "./score-floor.js";
 import { readStdin, hookModeFromEnv, isMainModule } from "./hook-helpers.js";
+import { promptRecallEnabled } from "@core/hook/prompt-recall-enabled.js";
 
 // Keyword recall returns raw BM25 scores (unbounded, not the 0..1 hybrid
 // scale). FTS5 MATCH already gates relevance — only lexically-matching
@@ -131,12 +132,11 @@ export function hookRuntimeFromEnv(
  * so existing installs are untouched. Independent of NLM_HOOK_MODE, which
  * governs the once-per-session passive layer (session-start hook), which
  * stays on.
+ *
+ * Single source of truth lives in `@core/hook/prompt-recall-enabled.js`;
+ * this re-export keeps the existing import path working.
  */
-export function promptRecallEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
-  const raw = env["NLM_HOOK_PROMPT_RECALL"]?.trim();
-  if (raw === undefined || raw === "") return false;
-  return raw.toLowerCase() !== "off";
-}
+export { promptRecallEnabled };
 
 export interface HookInput {
   readonly prompt: string;

@@ -26,6 +26,7 @@ import { checkHookLiveness, type SessionRow, type HookLogEntry } from "@core/dig
 import { checkHookInjection } from "@core/digest/hook-injection.js";
 import { checkHookVersionParity } from "@core/digest/hook-version-parity.js";
 import { NLM_VERSION } from "@shared/version.js";
+import { promptRecallEnabled } from "@core/hook/prompt-recall-enabled.js";
 import { hookAuthHeaders } from "../hook/hook-auth.js";
 import { computeOutcomeCoverage, type OutcomeCoverage } from "@core/outcome/coverage.js";
 import { loadOutcomeCoverageInput } from "@core/storage/sqlite-outcome-store.js";
@@ -68,6 +69,16 @@ export interface DigestResult {
   readonly text: string;
   readonly delivered: "stdout" | "telegram" | "telegram-alert";
   readonly daemonReachable: boolean;
+}
+
+/**
+ * Whether the operator digest expects ambient per-prompt injection.
+ * Delegates to the hook's own reading so the digest, the SLO route and the
+ * hook never disagree about the flag. Exported as the test seam for that
+ * agreement (T3360 round 3).
+ */
+export function isAmbientRecallEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
+  return promptRecallEnabled(env);
 }
 
 export async function runDigest(opts: DigestOptions): Promise<DigestResult> {
@@ -119,9 +130,9 @@ export async function runDigest(opts: DigestOptions): Promise<DigestResult> {
     hookLogPath,
     hookLogExists,
   });
-  // "off"/"0"/"false" all disable ambient injection; unset means enabled.
-  const promptRecall = (process.env["NLM_HOOK_PROMPT_RECALL"] ?? "").trim().toLowerCase();
-  const ambientRecallEnabled = !["off", "0", "false", "no"].includes(promptRecall);
+  // Same reading as the hook itself (promptRecallEnabled): unset/empty means
+  // the ambient lane is off; any set value other than "off" means on.
+  const ambientRecallEnabled = isAmbientRecallEnabled();
   const injectionResult = checkHookInjection(hookLog, undefined, ambientRecallEnabled);
   // Liveness proves hooks fired; parity proves the CURRENT hooks fired. The
   // second is what catches an install still pointing at a stale dist/.

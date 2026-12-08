@@ -7,11 +7,14 @@
  *     records to hook-log.jsonl, so the daemon tail-reads the file by byte
  *     offset instead of watching a writer it does not own. Records carrying a
  *     known `recallOutcome` (the ones without `kind`: prompt-recall and
- *     session-start fires) count toward the timeout-rate SLO; a numeric
- *     `latencyMs` on a record becomes a latency sample (p95). No latency
- *     field exists in the hook build today, so real deployments report
- *     `p95Ms: null` and the route omits the recallP95Ms breach — the shape is
- *     fixed now so the hook can add the field without an endpoint change.
+ *     session-start fires) feed the hook-lane outcomes; whether they judge
+ *     the timeout-rate/recallP95 breaches depends on the judged basis
+ *     (T3360: MCP-only when the hook lane is off, hook+MCP union when on).
+ *     A numeric `latencyMs` on a record becomes a latency sample (p95). No
+ *     latency field exists in the hook build today, so real deployments
+ *     report `p95Ms: null` and the route omits the recallP95Ms breach — the
+ *     shape is fixed now so the hook can add the field without an endpoint
+ *     change.
  *   • Loop stalls — `recordStall(ms)` is fed by the lag monitor's
  *     `onStallObserved` (blocks over SLO_TARGETS.maxStallMs).
  *   • Ingest/classify lag — the last /api/health/ingest report the daemon
@@ -56,20 +59,6 @@ export const SLO_WINDOW_MS: Record<SloWindow, number> = {
   "24h": 24 * 60 * 60_000,
   "7d": 7 * 24 * 60 * 60_000,
 };
-
-/**
- * Whether ambient per-prompt hook recall is off (T3360). Same reading as the
- * operator digest (`src/cli/digest.ts`): "off"/"0"/"false"/"no" (case and
- * surrounding whitespace ignored) disable it; unset or any other value leaves
- * the hook lane in the judged union, so pre-existing hook samples keep their
- * old meaning until the operator explicitly turns the lane off.
- * Entry points only (the /api/health/slo route): the pure computation takes
- * the basis via SloComputeOptions and must never call this.
- */
-export function isHookPromptRecallOff(env: NodeJS.ProcessEnv = process.env): boolean {
-  const raw = (env["NLM_HOOK_PROMPT_RECALL"] ?? "").trim().toLowerCase();
-  return raw !== "" && ["off", "0", "false", "no"].includes(raw);
-}
 
 /** Targets GET /api/health/slo reports against. Fixed for now; the response
  *  echoes them so a dashboard never hardcodes a copy. */
@@ -329,11 +318,13 @@ export function p50(samples: readonly number[]): number | null {
   return sorted[idx]!;
 }
 
-/** Options for the pure SLO computation (review round: the computation itself
- *  never reads ambient env). Omit `hookPromptRecallOff` (or leave it
- *  undefined) for the legacy union basis; pass true for the MCP-only basis.
- *  Only route/daemon entry points read `NLM_HOOK_PROMPT_RECALL` (via
- *  isHookPromptRecallOff) and pass the result in here. */
+/** Options for the pure SLO computation (review rounds: the computation itself
+ *  never reads ambient env). Omit `hookPromptRecallOff` for the default
+ *  basis — hook off, i.e. MCP-only, matching the hook authority
+ *  (`promptRecallEnabled`: unset/empty = off). Pass false explicitly for the
+ *  union basis on hook-on installs. Only route/daemon entry points read
+ *  `NLM_HOOK_PROMPT_RECALL` (via `promptRecallEnabled`) and pass the result
+ *  in here. */
 export interface SloComputeOptions {
   readonly hookPromptRecallOff?: boolean;
 }
@@ -389,7 +380,7 @@ export function computeSloActual(
   // union judges when it is on. mcpEvents above is the MCP-source slice for
   // the per-path view; the judged set takes the whole recorded array.
   const judgedMcp = (state.mcpRecall ?? []).filter((e) => e.ts >= from && e.ts <= nowMs);
-  const hookOff = opts.hookPromptRecallOff ?? false;
+  const hookOff = opts.hookPromptRecallOff ?? true;
   const judgedLatencies = hookOff
     ? judgedMcp.map((e) => e.latencyMs)
     : [...latencies, ...judgedMcp.map((e) => e.latencyMs)];
