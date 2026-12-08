@@ -501,6 +501,21 @@ describe("classifier judge lane (T3333)", () => {
     }
   });
 
+  it("accepts leading whitespace and list bullets on score lines (review T3333-round2-2)", async () => {
+    for (const content of ["  m0: 2\n  m1: 0", "- m0: 2\n- m1: 0", "\tm0: 2\nm1: 0"]) {
+      const fetchImpl = (async () => new Response(JSON.stringify({
+        choices: [{ message: { content } }],
+      }), { status: 200 })) as typeof fetch;
+      const { answers } = await askViaClassifyLane(
+        { prompt: "p" },
+        relevanceQuestions([{ id: "s1", label: "L1", summary: "S1" }, { id: "s2", label: "L2", summary: "S2" }], "same"),
+        { baseUrl: "http://gw", apiKey: "k", model: "m", timeoutMs: 1000, fetchImpl },
+      );
+      expect(answers["m0"]).toMatchObject({ type: "score", score: 2 });
+      expect(answers["m1"]).toMatchObject({ type: "score", score: 0 });
+    }
+  });
+
   it("fails the night when the lane reply has no score line", async () => {
     const fetchImpl = (async () => new Response(JSON.stringify({
       choices: [{ message: { content: "both look fine" } }],

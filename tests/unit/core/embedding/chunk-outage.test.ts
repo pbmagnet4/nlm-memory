@@ -135,3 +135,24 @@ describe("consumed half-open probe with no outcome (review T3333-1)", () => {
     expect(breaker.allow()).toBe(true);
   });
 });
+
+describe("half-open probe on store throw (review T3333-round2-1)", () => {
+  it("releases the probe when chunkText throws before any outcome", async () => {
+    let now = 1_000_000;
+    const breaker = createChunkOutageBreaker(() => now);
+    const storm = fakeStore(["a", "b", "c"], outage500());
+    const failer = { embed: async () => { throw outage500(); } };
+    await sweepChunkEmbeddings({ store: storm, embedder: failer as never, breaker: breaker as never, batchSize: 10 });
+    expect(breaker.snapshot().state).toBe("open");
+    now += CHUNK_OUTAGE_COOLDOWN_MS + 1;
+    expect(breaker.snapshot().state).toBe("half-open");
+    // Transient sqlite error on the first chunkText: the sweep throws with
+    // zero reported outcomes and the half-open probe consumed.
+    const flaky = fakeStore(["x"], outage500());
+    (flaky as unknown as { chunkText: () => Promise<never> }).chunkText = async () => { throw new Error("SQLITE_BUSY"); };
+    await expect(sweepChunkEmbeddings({ store: flaky, embedder: failer as never, breaker: breaker as never, batchSize: 10 })).rejects.toThrow(/SQLITE_BUSY/);
+    // The probe must be released: the next tick may probe again instead of
+    // wedging on outageOpen until restart.
+    expect(breaker.allow()).toBe(true);
+  });
+});
