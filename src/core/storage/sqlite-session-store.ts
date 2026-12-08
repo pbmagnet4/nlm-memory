@@ -62,7 +62,6 @@ import {
   timeSyncSlice,
   type SyncSliceTimingOptions,
 } from "@core/scheduler/loop-monitor.js";
-import { yieldToEventLoop } from "@core/util/yield-loop.js";
 import { keywordSearchOffLoop } from "./sqlite-fts-offloop.js";
 import { NXTLOGS_LESSON_RUNTIME } from "@core/sources/nxtlogs-inbox.js";
 import { DEFAULT_TEAM_ID } from "@core/tenancy/default-team.js";
@@ -472,16 +471,15 @@ export class SqliteSessionStore implements SessionStore {
         ...timing,
         thresholdMs: timing?.thresholdMs ?? INGEST_SEGMENT_THRESHOLD_MS,
       });
-    const runPhases = async (propertyOrigin: ResolvedRepositoryOrigin): Promise<void> => {
-      // Phase 1: session row (+FTS trigger) and facts ingest in ONE
-      // transaction — the source-anchor contract requires row+facts to commit
-      // or roll back together (factstore-design.md §2; the re-ingest repair
-      // path depends on it), and other insertSession callers (reprocess,
-      // reclassify, ingest-session, lessons inbox) have no storage-failure
-      // retry. Nested segments still name the row vs facts work separately.
-      const changed = db.transaction((): number => {
-        const result = seg("insert-session-row", () =>
-          db.prepare(`
+    // Single atomic transaction for the whole insert: session row (+FTS
+    // trigger), markers, entities, edges, properties and facts commit or roll
+    // back together (source-anchor contract). One sync-slice line names the
+    // txn when it crosses 100ms; phased commits left partial sessions that
+    // no retry would repair.
+    const runTxn = (propertyOrigin: ResolvedRepositoryOrigin) =>
+      seg("insert-session", () =>
+        db.transaction((): void => {
+          const result = db.prepare(`
             INSERT INTO sessions (
               id, runtime, runtime_session_id, started_at, ended_at, duration_min,
               label, summary, body, body_version, status,
@@ -539,31 +537,17 @@ export class SqliteSessionStore implements SessionStore {
             totalTokens: record.totalTokens ?? null,
             skill: record.skill ?? null,
             tenantId,
-          })
-        );
-        if (result.changes === 0) return 0;
+          });
+          if (result.changes === 0) return;
           if (factSink !== null) {
-            seg("insert-facts", () =>
-              factSink.factStore.ingestSessionFactsInTxn(tenantId, record.id, factSink.facts, record.scope),
-            );
+            factSink.factStore.ingestSessionFactsInTxn(tenantId, record.id, factSink.facts, record.scope);
           }
-          return result.changes;
-        })();
-      if (changed === 0) return;
-      await yieldToEventLoop();
-      seg("insert-markers", () =>
-        db.transaction(() => {
           db.prepare("DELETE FROM markers WHERE session_id = ?").run(record.id);
           const markerStmt = db.prepare(
             "INSERT INTO markers (session_id, kind, text, position) VALUES (?, ?, ?, ?)",
           );
           record.decisions.forEach((d, i) => markerStmt.run(record.id, "decision", d.trim(), i));
           record.openQuestions.forEach((q, i) => markerStmt.run(record.id, "open", q.trim(), i));
-        })(),
-      );
-      await yieldToEventLoop();
-      seg("insert-entities", () =>
-        db.transaction(() => {
           // Replace entity-link semantics: delete the session's existing links, then
           // re-insert for the new entity list. Without this, nlm reprocess amplifies
           // stale links (INSERT OR IGNORE keeps dropped entities forever) and
@@ -618,11 +602,6 @@ export class SqliteSessionStore implements SessionStore {
           for (const name of new Set([...oldEntities, ...newEntities])) {
             recomputeCount.run(tenantId, name, tenantId, name);
           }
-        })(),
-      );
-      await yieldToEventLoop();
-      seg("insert-edges", () =>
-        db.transaction(() => {
           if (supersedes && supersedes.priorSessionId !== record.id) {
             const predecessorStatus = supersedes.kind === "replaces" ? "replaced" : "superseded";
             db.prepare(
@@ -642,16 +621,8 @@ export class SqliteSessionStore implements SessionStore {
               ).run(record.id, priorId);
             }
           }
-        })(),
-      );
-      await yieldToEventLoop();
-      seg("insert-properties", () =>
-        db.transaction(() => {
           new SqlitePropertyStore(this.db).attributeSession(tenantId, record, propertyOrigin);
-        })(),
-      );
-      await yieldToEventLoop();
-    };
+        })());
     const needsAsync = propertyAssociationsEnabled() && !!record.projectDir && isAbsolute(record.projectDir);
     const key = JSON.stringify([tenantId, record.id]);
     const pending = this.insertChains.get(key);
@@ -661,14 +632,14 @@ export class SqliteSessionStore implements SessionStore {
       const previousSync = db.pragma("synchronous", { simple: true }) as number;
       db.pragma("synchronous = FULL");
       try {
-        await runPhases({ origin: null, catalog: null });
+        runTxn({ origin: null, catalog: null });
       } finally {
         db.pragma(`synchronous = ${previousSync}`);
       }
       return;
     }
     if (!needsAsync && !pending) {
-      await runPhases({ origin: null, catalog: null });
+      runTxn({ origin: null, catalog: null });
     } else {
       const prev = pending ?? Promise.resolve();
       let release!: () => void;
@@ -676,7 +647,7 @@ export class SqliteSessionStore implements SessionStore {
       this.insertChains.set(key, turn);
       try {
         await prev;
-        await runPhases(needsAsync
+        runTxn(needsAsync
           ? await new SqlitePropertyStore(this.db).resolveRepositoryOrigin(tenantId, record.projectDir)
           : { origin: null, catalog: null });
       } finally {

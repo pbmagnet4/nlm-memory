@@ -8,7 +8,7 @@
  * worker when the handle is file-backed.
  */
 
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import Database from "better-sqlite3";
@@ -253,24 +253,48 @@ describe("T3358 adapter statMany matches stat", () => {
     db.exec("INSERT INTO messages (session_id, timestamp) VALUES ('a', 1100), ('a', 1200), ('b', 2100);");
     db.close();
     const adapter = new HermesAgentAdapter({ dbPath });
-    const sources = [`${dbPath}::a`, `${dbPath}::b`, `${dbPath}::gone`];
-    const batched = await adapter.statMany!(sources);
-    for (const s of sources) {
-      expect(batched.get(s)).toEqual(adapter.stat(s));
+    try {
+      const sources = [`${dbPath}::a`, `${dbPath}::b`, `${dbPath}::gone`];
+      const batched = await adapter.statMany!(sources);
+      for (const s of sources) {
+        expect(batched.get(s)).toEqual(adapter.stat(s));
+      }
+      expect(batched.get(sources[0]!)).toEqual({ mtimeMs: 1200_000, size: 2 });
+    } finally {
+      await adapter.close();
     }
-    expect(batched.get(sources[0]!)).toEqual({ mtimeMs: 1200_000, size: 2 });
   });
 
   it("hermes-agent statMany rejects whole-pass on a broken DB (no silent nulls)", async () => {
     // Hermes has no chunked fallback: one GROUP BY answers the whole pass, so
-    // a broken store rejects and the callers' whole-pass paths (UNREADABLE /
-    // skip-all with a log line) apply unchanged.
+    // a corrupt (not-a-database) store rejects and the callers' whole-pass
+    // paths (UNREADABLE / skip-all with a log line) apply unchanged. A merely
+    // drifted store (valid SQLite, wrong shape) is covered by the next case.
     const dbPath = join(dir, "state.db");
+    writeFileSync(dbPath, "this is not a database");
+    const adapter = new HermesAgentAdapter({ dbPath });
+    try {
+      await expect(adapter.statMany!([`${dbPath}::a`])).rejects.toThrow();
+    } finally {
+      await adapter.close();
+    }
+  });
+
+  it("hermes-agent statMany skips (nulls, no throw) on a drifted DB missing its tables", async () => {
+    // Schema drift is not corruption: a valid SQLite file with the wrong
+    // shape returns nulls (one warning per file identity) instead of
+    // rejecting, so incremental scans skip silently with no batch failure.
+    const dbPath = join(dir, "drifted.db");
     const db = new Database(dbPath);
     db.exec("CREATE TABLE unrelated (id TEXT PRIMARY KEY);");
     db.close();
     const adapter = new HermesAgentAdapter({ dbPath });
-    await expect(adapter.statMany!([`${dbPath}::a`])).rejects.toThrow();
+    const key = `${dbPath}::a`;
+    try {
+      await expect(adapter.statMany!([key])).resolves.toEqual(new Map([[key, null]]));
+    } finally {
+      await adapter.close();
+    }
   });
 
   it("opencode statMany equals one stat per source", async () => {
@@ -280,11 +304,15 @@ describe("T3358 adapter statMany matches stat", () => {
     db.exec("INSERT INTO session_v2 (id, time_updated) VALUES ('x', 111), ('y', 222);");
     db.close();
     const adapter = new OpenCodeAdapter({ dbPath });
-    const sources = [`${dbPath}::x`, `${dbPath}::y`, `${dbPath}::gone`];
-    const batched = await adapter.statMany!(sources);
-    for (const s of sources) {
-      expect(batched.get(s)).toEqual(adapter.stat(s));
+    try {
+      const sources = [`${dbPath}::x`, `${dbPath}::y`, `${dbPath}::gone`];
+      const batched = await adapter.statMany!(sources);
+      for (const s of sources) {
+        expect(batched.get(s)).toEqual(adapter.stat(s));
+      }
+      expect(batched.get(sources[0]!)).toEqual({ mtimeMs: 111, size: 111 });
+    } finally {
+      await adapter.close();
     }
-    expect(batched.get(sources[0]!)).toEqual({ mtimeMs: 111, size: 111 });
   });
 });
