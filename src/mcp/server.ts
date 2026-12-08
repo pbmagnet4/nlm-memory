@@ -61,7 +61,7 @@ import type {
   RecallMode,
   RecallQuery,
 } from "@shared/types.js";
-import { SIGNAL_OUTCOMES } from "@shared/types.js";
+import { normalizeModeUnavailable, SIGNAL_OUTCOMES } from "@shared/types.js";
 import type Database from "better-sqlite3";
 
 import { buildContextBundle } from "@core/context/context-bundle.js";
@@ -490,7 +490,7 @@ export async function recallContextHandler(
     const { intent, exact } = context;
     const responseMetadata = { intent, scope: { ...context.scope, ...(args.property !== undefined ? { property: args.property } : {}), ...(args.workstream !== undefined ? { workstream: args.workstream } : {}) },
       coverage: context.coverage,
-      ...(context.modeUnavailable ? { modeUnavailable: context.modeUnavailable } : {}),
+      ...(context.modeUnavailable ? { modeUnavailable: normalizeModeUnavailable(context.modeUnavailable) ?? context.modeUnavailable } : {}),
       ...(!deps.factRecall ? { factsUnavailable: true } : {}),
     };
     const bundle = buildContextBundle(args.query, context.facts, context.sessions, context.sources,

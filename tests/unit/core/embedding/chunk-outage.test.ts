@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { isOutageEmbedError, createChunkOutageBreaker } from "../../../../src/core/embedding/chunk-outage.js";
+import { CHUNK_OUTAGE_COOLDOWN_MS, isOutageEmbedError, createChunkOutageBreaker } from "../../../../src/core/embedding/chunk-outage.js";
 import { sweepChunkEmbeddings, type ChunkRetryStore } from "../../../../src/core/embedding/chunk-retry.js";
 import { LLMUnreachableError } from "../../../../src/ports/llm-client.js";
 
@@ -110,5 +110,28 @@ describe("outage-aware chunk sweep", () => {
     breaker.success();
     const report = await sweepChunkEmbeddings({ store, embedder: embedder as never, breaker: breaker as never, batchSize: 10 });
     expect(report.repaired).toBe(3);
+  });
+});
+
+describe("consumed half-open probe with no outcome (review T3333-1)", () => {
+  it("releases the probe so the next tick may probe again", async () => {
+    let now = 1_000_000;
+    const breaker = createChunkOutageBreaker(() => now);
+    // Open the breaker with a storm, then advance past the cooldown.
+    const storm = fakeStore(["a", "b", "c"], outage500());
+    const failer = { embed: async () => { throw outage500(); } };
+    await sweepChunkEmbeddings({ store: storm, embedder: failer as never, breaker: breaker as never, batchSize: 10 });
+    expect(breaker.snapshot().state).toBe("open");
+    now += CHUNK_OUTAGE_COOLDOWN_MS + 1;
+    expect(breaker.snapshot().state).toBe("half-open");
+    // All due rows resolve to null text: the half-open probe is consumed but
+    // no embed attempt reports an outcome.
+    const gone = fakeStore(["x"], outage500());
+    (gone as unknown as { chunkText: () => Promise<null> }).chunkText = async () => null;
+    const report = await sweepChunkEmbeddings({ store: gone, embedder: failer as never, breaker: breaker as never, batchSize: 10 });
+    expect(report.attempted).toBe(0);
+    // The probe must be released: the next tick may probe again instead of
+    // stalling on outageOpen forever.
+    expect(breaker.allow()).toBe(true);
   });
 });

@@ -525,7 +525,7 @@ export async function askViaClassifyLane(
   }
   const answers: Record<string, JudgeAnswer> = {};
   for (let i = 0; i < keys.length; i += 1) {
-    const m = new RegExp(`m${i}\\s*:\\s*([0-3](?:\\.\\d+)?)`).exec(text);
+    const m = new RegExp(`^m${i}\\s*:\\s*([0-3])\\s*$`, "m").exec(text);
     if (!m) throw new Error(`judge reply had no score for m${i}`);
     const score = Number(m[1]);
     if (!Number.isFinite(score) || score < 0 || score > 3) throw new Error(`judge reply had no score for m${i}`);
