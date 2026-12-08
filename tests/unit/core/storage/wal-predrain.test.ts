@@ -57,6 +57,35 @@ function openChurningDb(path: string): Database.Database {
   return db;
 }
 
+describe("T3361 gate instrumentation", () => {
+  let tmp: string;
+  beforeEach(() => {
+    tmp = mkdtempSync(join(tmpdir(), "nlm-wal-gate-"));
+  });
+  afterEach(() => {
+    rmSync(tmp, { recursive: true, force: true });
+  });
+
+  it("names the gate section when it crosses the instrumented threshold", async () => {
+    const dbPath = join(tmp, "small.sqlite");
+    const db = openChurningDb(dbPath);
+    try {
+      db.prepare("INSERT INTO docs(body) VALUES (?)").run("tiny");
+      const lines: string[] = [];
+      const predrainer = createWalPredrainer({
+        dbPath,
+        pageSize: PAGE_SIZE,
+        timing: { logger: (m) => lines.push(m), thresholdMs: 0 },
+        checkpointOffLoop: (async () => ({ busy: 0, log: 1, checkpointed: 1 })) as () => Promise<WalCheckpointResult>,
+      });
+      expect(await predrainer.maybePredrain()).toEqual({ kind: "skipped", reason: "subthreshold" });
+      expect(lines).toEqual([expect.stringMatching(/^\[loop\] sync wal-predrain:gate \d/)]);
+    } finally {
+      db.close();
+    }
+  });
+});
+
 describe("walFrameCount", () => {
   it("counts zero for a missing/short WAL and whole frames above the header", () => {
     expect(walFrameCount(0, PAGE_SIZE)).toBe(0);

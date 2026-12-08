@@ -57,7 +57,7 @@ import { storedBatchWinners } from "./fact-batch.js";
 import type { FactJudge } from "@core/facts/write-judge.js";
 import { tenantClause } from "@core/tenancy/tenant-clause.js";
 import { applySqliteCacheSize } from "./sqlite-cache.js";
-import { timeSyncSlice } from "@core/scheduler/loop-monitor.js";
+import { timeSyncSlice, type SyncSliceTimingOptions } from "@core/scheduler/loop-monitor.js";
 import { keywordSearchOffLoop } from "./sqlite-fts-offloop.js";
 import { NXTLOGS_LESSON_RUNTIME } from "@core/sources/nxtlogs-inbox.js";
 import { DEFAULT_TEAM_ID } from "@core/tenancy/default-team.js";
@@ -156,6 +156,34 @@ type SessionRow = {
 type EntityRow = { session_id: string; entity_canonical: string };
 type MarkerRow = { session_id: string; kind: "decision" | "open"; text: string };
 type KeywordRow = { session_id: string; score: number };
+
+/** Fold entity rows into per-session canonical lists. Shared by the inline
+ *  and pooled hydration paths so the two cannot diverge. */
+function groupEntityRows(rows: ReadonlyArray<EntityRow>): Map<string, string[]> {
+  const out = new Map<string, string[]>();
+  for (const r of rows) {
+    const list = out.get(r.session_id);
+    if (list) list.push(r.entity_canonical);
+    else out.set(r.session_id, [r.entity_canonical]);
+  }
+  return out;
+}
+
+/** Fold marker rows into per-session decision/open buckets. Shared by the
+ *  inline and pooled hydration paths so the two cannot diverge. */
+function groupMarkerRows(rows: ReadonlyArray<MarkerRow>): Map<string, { decisions: string[]; open: string[] }> {
+  const out = new Map<string, { decisions: string[]; open: string[] }>();
+  for (const r of rows) {
+    let bucket = out.get(r.session_id);
+    if (!bucket) {
+      bucket = { decisions: [], open: [] };
+      out.set(r.session_id, bucket);
+    }
+    if (r.kind === "decision") bucket.decisions.push(r.text);
+    else bucket.open.push(r.text);
+  }
+  return out;
+}
 
 export interface RecentWrite {
   id: string;
@@ -1038,26 +1066,88 @@ export class SqliteSessionStore implements SessionStore {
    * never reads, and SELECTing it for the corpus is what wedged the
    * daemon. Resolved sessions carry `body: ""`.
    */
-  async getByIds(tenantId: string, ids: ReadonlyArray<string>): Promise<ReadonlyArray<Session>> {
+  async getByIds(
+    tenantId: string,
+    ids: ReadonlyArray<string>,
+    timing?: SyncSliceTimingOptions,
+  ): Promise<ReadonlyArray<Session>> {
     if (ids.length === 0) return [];
-    const placeholders = ids.map(() => "?").join(",");
-    const tc = tenantClause(tenantId);
-    const rows = this.db
-      .prepare<unknown[], Omit<SessionRow, "body">>(`
-        SELECT id, runtime, runtime_session_id, started_at, ended_at, duration_min,
-               label, summary, status, transcript_kind, transcript_path, body_version
-        FROM sessions
-        WHERE id IN (${placeholders}) AND ${tc.sql}
-      `)
-      .all(...ids, tc.param);
+    // T3361: pooled workers first — hydration fans out per hit on the recall
+    // path and the IN queries block the loop on a large corpus. Same SQL and
+    // folds as the inline path; only the transport differs.
+    if (this.readPool) return this.getByIdsPooled(tenantId, ids, timing);
+    // Fully synchronous hydration on the caller's thread (recall_context fans
+    // out here per hit). Instrumented so a stall inside names the segment.
+    return timeSyncSlice("recall", "hydrate", () => {
+      const placeholders = ids.map(() => "?").join(",");
+      const tc = tenantClause(tenantId);
+      const rows = this.db
+        .prepare<unknown[], Omit<SessionRow, "body">>(`
+          SELECT id, runtime, runtime_session_id, started_at, ended_at, duration_min,
+                 label, summary, status, transcript_kind, transcript_path, body_version
+          FROM sessions
+          WHERE id IN (${placeholders}) AND ${tc.sql}
+        `)
+        .all(...ids, tc.param);
 
+      if (rows.length === 0) return [];
+      const foundIds = rows.map((r) => r.id);
+      const entitiesByIdMap = this.loadEntities(tenantId, foundIds);
+      const markersByIdMap = this.loadMarkers(foundIds);
+      const overlay = this.overlay(tenantId);
+      return rows.map((r) =>
+        this.rowToSession({ ...r, body: null }, entitiesByIdMap, markersByIdMap, overlay),
+      );
+    }, timing ?? {});
+  }
+
+  private async getByIdsPooled(
+    tenantId: string,
+    ids: ReadonlyArray<string>,
+    timing?: SyncSliceTimingOptions,
+  ): Promise<ReadonlyArray<Session>> {
+    const pool = this.readPool!;
+    const tc = tenantClause(tenantId);
+    const placeholders = ids.map(() => "?").join(",");
+    const rows = await pool.query<Omit<SessionRow, "body">>(
+      `SELECT id, runtime, runtime_session_id, started_at, ended_at, duration_min,
+              label, summary, status, transcript_kind, transcript_path, body_version
+       FROM sessions
+       WHERE id IN (${placeholders}) AND ${tc.sql}`,
+      [...ids, tc.param],
+      { label: "recall hydrate sessions pool" },
+    );
     if (rows.length === 0) return [];
     const foundIds = rows.map((r) => r.id);
-    const entitiesByIdMap = this.loadEntities(tenantId, foundIds);
-    const markersByIdMap = this.loadMarkers(foundIds);
+    const foundPlaceholders = foundIds.map(() => "?").join(",");
+    const [entityRows, markerRows] = await Promise.all([
+      pool.query<EntityRow>(
+        `SELECT session_id, entity_canonical
+         FROM session_entities
+         WHERE session_id IN (${foundPlaceholders}) AND ${tc.sql}
+         ORDER BY session_id`,
+        [...foundIds, tc.param],
+        { label: "recall hydrate entities pool" },
+      ),
+      pool.query<MarkerRow>(
+        `SELECT session_id, kind, text
+         FROM markers
+         WHERE session_id IN (${foundPlaceholders})
+         ORDER BY session_id, position`,
+        foundIds,
+        { label: "recall hydrate markers pool" },
+      ),
+    ]);
+    const entitiesByIdMap = groupEntityRows(entityRows);
+    const markersByIdMap = groupMarkerRows(markerRows);
     const overlay = this.overlay(tenantId);
-    return rows.map((r) =>
-      this.rowToSession({ ...r, body: null }, entitiesByIdMap, markersByIdMap, overlay),
+    // Row mapping (incl. per-row transcript stat) still runs on the caller;
+    // named if it ever blocks.
+    return timeSyncSlice(
+      "recall",
+      "hydrate-map",
+      () => rows.map((r) => this.rowToSession({ ...r, body: null }, entitiesByIdMap, markersByIdMap, overlay)),
+      timing ?? {},
     );
   }
 
@@ -1215,23 +1305,47 @@ export class SqliteSessionStore implements SessionStore {
     });
   }
 
-  async resolveSuccessors(tenantId: string, ids: ReadonlyArray<string>): Promise<Map<string, string>> {
+  async resolveSuccessors(
+    tenantId: string,
+    ids: ReadonlyArray<string>,
+    timing?: SyncSliceTimingOptions,
+  ): Promise<Map<string, string>> {
     if (ids.length === 0) return new Map();
-    const placeholders = ids.map(() => "?").join(",");
-    const tc = tenantClause(tenantId, "s.tenant_id");
-    const rows = this.db
-      .prepare<unknown[], { from_session: string; to_session: string }>(`
-        SELECT se.from_session, se.to_session
-        FROM session_edges se
-        JOIN sessions s ON s.id = se.to_session
-        WHERE se.kind = 'supersedes'
-          AND se.to_session IN (${placeholders})
-          AND ${tc.sql}
-      `)
-      .all(...ids, tc.param);
-    const out = new Map<string, string>();
-    for (const r of rows) out.set(r.to_session, r.from_session);
-    return out;
+    // T3361: pooled workers first; same query as the inline path.
+    if (this.readPool) {
+      const tc = tenantClause(tenantId, "s.tenant_id");
+      const placeholders = ids.map(() => "?").join(",");
+      const rows = await this.readPool.query<{ from_session: string; to_session: string }>(
+        `SELECT se.from_session, se.to_session
+         FROM session_edges se
+         JOIN sessions s ON s.id = se.to_session
+         WHERE se.kind = 'supersedes'
+           AND se.to_session IN (${placeholders})
+           AND ${tc.sql}`,
+        [...ids, tc.param],
+        { label: "recall successors pool" },
+      );
+      const out = new Map<string, string>();
+      for (const r of rows) out.set(r.to_session, r.from_session);
+      return out;
+    }
+    return timeSyncSlice("recall", "successors", () => {
+      const placeholders = ids.map(() => "?").join(",");
+      const tc = tenantClause(tenantId, "s.tenant_id");
+      const rows = this.db
+        .prepare<unknown[], { from_session: string; to_session: string }>(`
+          SELECT se.from_session, se.to_session
+          FROM session_edges se
+          JOIN sessions s ON s.id = se.to_session
+          WHERE se.kind = 'supersedes'
+            AND se.to_session IN (${placeholders})
+            AND ${tc.sql}
+        `)
+        .all(...ids, tc.param);
+      const out = new Map<string, string>();
+      for (const r of rows) out.set(r.to_session, r.from_session);
+      return out;
+    }, timing ?? {});
   }
 
   async updateStatus(tenantId: string, sessionId: string, status: SessionStatus): Promise<void> {
@@ -1475,13 +1589,7 @@ export class SqliteSessionStore implements SessionStore {
       `)
       .all(...ids, tc.param);
 
-    const out = new Map<string, string[]>();
-    for (const r of rows) {
-      const list = out.get(r.session_id);
-      if (list) list.push(r.entity_canonical);
-      else out.set(r.session_id, [r.entity_canonical]);
-    }
-    return out;
+    return groupEntityRows(rows);
   }
 
   private loadSessionEdges(
@@ -1525,17 +1633,7 @@ export class SqliteSessionStore implements SessionStore {
       `)
       .all(...ids);
 
-    const out = new Map<string, { decisions: string[]; open: string[] }>();
-    for (const r of rows) {
-      let bucket = out.get(r.session_id);
-      if (!bucket) {
-        bucket = { decisions: [], open: [] };
-        out.set(r.session_id, bucket);
-      }
-      if (r.kind === "decision") bucket.decisions.push(r.text);
-      else bucket.open.push(r.text);
-    }
-    return out;
+    return groupMarkerRows(rows);
   }
 
   private rowToSession(

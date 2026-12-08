@@ -1,0 +1,70 @@
+import { describe, expect, it } from "vitest";
+import {
+  formatStallReport,
+  parseStallLine,
+  stallsSince,
+} from "../../../src/cli/stalls.js";
+
+const L1 = "2026-12-08T07:01:23.177Z INFO [loop] stall 369.8ms during: scheduler-tick, slo-metrics, wal-predrain";
+const L2 = "2026-12-08T07:05:00.971Z INFO [loop] stall 507.8ms during: scheduler-tick, http POST /mcp";
+const LAG = "2026-12-08T07:02:17.523Z INFO [loop] lag p99=52.3ms (p50=22.1ms max=369.8ms window=300s)";
+
+describe("parseStallLine", () => {
+  it("parses timestamp, ms and attribution", () => {
+    expect(parseStallLine(L1)).toEqual({
+      ts: Date.parse("2026-12-08T07:01:23.177Z"),
+      ms: 369.8,
+      jobs: ["scheduler-tick", "slo-metrics", "wal-predrain"],
+    });
+  });
+
+  it("keeps concrete HTTP routes verbatim", () => {
+    expect(parseStallLine(L2)?.jobs).toEqual(["scheduler-tick", "http POST /mcp"]);
+  });
+
+  it("returns null for lag lines, boot lines and garbage", () => {
+    expect(parseStallLine(LAG)).toBeNull();
+    expect(parseStallLine("nlm-deploy: switching current to 0.21.21-rc13.1 1796713026")).toBeNull();
+    expect(parseStallLine("")).toBeNull();
+    expect(parseStallLine("[loop] stall broken")).toBeNull();
+  });
+});
+
+describe("stallsSince", () => {
+  const text = [L1, LAG, L2].join("\n") + "\n";
+
+  it("filters to lines at/after sinceMs", () => {
+    const since = Date.parse("2026-12-08T07:05:00.000Z");
+    expect(stallsSince(text, since).map((s) => s.ms)).toEqual([507.8]);
+    expect(stallsSince(text, 0).map((s) => s.ms)).toEqual([369.8, 507.8]);
+    expect(stallsSince(text, Date.parse("2026-12-08T08:00:00.000Z"))).toEqual([]);
+  });
+});
+
+describe("formatStallReport", () => {
+  const text = [L1, L2].join("\n") + "\n";
+
+  it("prints each stall with attribution plus the max and the target verdict", () => {
+    const out = formatStallReport(stallsSince(text, 0), 0);
+    expect(out).toContain("369.8ms during: scheduler-tick, slo-metrics, wal-predrain");
+    expect(out).toContain("507.8ms during: scheduler-tick, http POST /mcp");
+    expect(out).toContain("max 507.8ms");
+    expect(out).toContain("OVER 250ms target");
+  });
+
+  it("reports a clean window explicitly", () => {
+    const out = formatStallReport([], Date.parse("2026-12-08T08:00:00.000Z"));
+    expect(out).toContain("no stalls");
+    expect(out).not.toContain("OVER");
+  });
+
+  it("passes when the max stays under the target", () => {
+    const small = formatStallReport(
+      stallsSince("2026-12-08T07:01:23.177Z INFO [loop] stall 100.7ms during: scheduler-tick\n", 0),
+      0,
+    );
+    expect(small).toContain("max 100.7ms");
+    expect(small).toContain("under 250ms target");
+    expect(small).not.toContain("OVER");
+  });
+});

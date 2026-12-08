@@ -35,6 +35,7 @@ import type Database from "better-sqlite3";
 import { readSemanticFacts } from "./sqlite-semantic-facts.js";
 import type { SqliteSemanticReader } from "./sqlite-semantic-reader.js";
 import { tokenize } from "@core/recall/tokenize.js";
+import { timeSyncSlice, type SyncSliceTimingOptions } from "@core/scheduler/loop-monitor.js";
 import type {
   CurrentValueQuery,
   CurrentValueSummary,
@@ -319,6 +320,7 @@ export class SqliteFactStore implements FactStore {
     subject: string,
     predicate?: string,
     property?: string,
+    timing?: SyncSliceTimingOptions,
   ): Promise<ReadonlyArray<FactHistoryChain>> {
     const tc = tenantClause(tenantId);
     const sql = predicate
@@ -332,9 +334,18 @@ export class SqliteFactStore implements FactStore {
          FROM facts ${SOURCE_ANCHOR_JOIN}
          WHERE subject = ? AND ${tc.sql}
          ORDER BY predicate ASC, created_at DESC`;
-    const rows = predicate
-      ? this.db.prepare<[string, string, string], FactRow>(sql).all(subject, predicate, tc.param)
-      : this.db.prepare<[string, string], FactRow>(sql).all(subject, tc.param);
+    // T3361: pooled workers first; same query, bucketing shared below.
+    // Otherwise a fully synchronous history read — instrumented so a stall
+    // inside names the segment.
+    const rows = this.readPool
+      ? await this.readPool.query<FactRow>(
+        sql,
+        predicate ? [subject, predicate, tc.param] : [subject, tc.param],
+        { label: "recall facts-history pool" },
+      )
+      : timeSyncSlice("recall", "facts-history", () => predicate
+        ? this.db.prepare<[string, string, string], FactRow>(sql).all(subject, predicate, tc.param)
+        : this.db.prepare<[string, string], FactRow>(sql).all(subject, tc.param), timing ?? {});
 
     const byPred = new Map<string, Fact[]>();
     for (const r of rows) {
