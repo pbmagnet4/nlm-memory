@@ -56,12 +56,26 @@ export const SLO_WINDOW_MS: Record<SloWindow, number> = {
   "7d": 7 * 24 * 60 * 60_000,
 };
 
+/**
+ * Whether ambient per-prompt hook recall is off (T3360). Same reading as the
+ * operator digest (`src/cli/digest.ts`): "off"/"0"/"false"/"no" (case and
+ * surrounding whitespace ignored) disable it; unset or any other value leaves
+ * the hook lane in the judged union, so pre-existing hook samples keep their
+ * old meaning until the operator explicitly turns the lane off.
+ */
+export function isHookPromptRecallOff(env: NodeJS.ProcessEnv = process.env): boolean {
+  const raw = (env["NLM_HOOK_PROMPT_RECALL"] ?? "").trim().toLowerCase();
+  return raw !== "" && ["off", "0", "false", "no"].includes(raw);
+}
+
 /** Targets GET /api/health/slo reports against. Fixed for now; the response
  *  echoes them so a dashboard never hardcodes a copy. */
 export const SLO_TARGETS = {
-  /** Fraction of hook-lane recall outcomes that timed out. */
+  /** Fraction of judged recall outcomes that timed out — the MCP pull path
+   *  (all recall_* tools) when the hook lane is off, the hook+MCP union
+   *  when it is on. */
   timeoutRate: 0.02,
-  /** Prompt-recall p95 latency; not evaluated when no latency samples exist. */
+  /** Judged recall p95 latency; not evaluated when no latency samples exist. */
   recallP95Ms: 1000,
   /** Longest tolerated synchronous event-loop block. */
   maxStallMs: 250,
@@ -225,6 +239,19 @@ export interface SloMcpToolActual {
   readonly timeoutRate: number | null;
 }
 
+/** The recall numbers the timeoutRate/recallP95Ms breaches are judged on
+ *  (T3360). `basis` names the judged set: "mcp" (every directly-recorded
+ *  recall_* call, all tools and sources) when the hook lane is off,
+ *  "union" (hook outcomes plus those calls) when it is on. The hook-lane
+ *  `outcomes`/`recallLatency` sections keep reporting their own numbers
+ *  either way. */
+export interface SloJudgedRecall {
+  readonly basis: "mcp" | "union";
+  readonly samples: number;
+  readonly timeoutRate: number | null;
+  readonly p95Ms: number | null;
+}
+
 export interface SloActual {
   readonly outcomes: {
     readonly total: number;
@@ -249,6 +276,8 @@ export interface SloActual {
     readonly timeoutRate: number | null;
     readonly byTool: Readonly<Record<string, SloMcpToolActual>>;
   };
+  /** Breach basis for timeoutRate/recallP95Ms (T3360). */
+  readonly judgedRecall: SloJudgedRecall;
   readonly stalls: {
     readonly count: number;
     readonly maxMs: number | null;
@@ -338,6 +367,25 @@ export function computeSloActual(state: SloState, window: SloWindow, nowMs: numb
     };
   }
   const mcpTimeoutRate = mcpEvents.length === 0 ? null : round1((mcpTimeouts / mcpEvents.length) * 10000) / 10000;
+  // T3360: the breach basis. Every directly-recorded recall_* call (all
+  // tools, every source) judges when the hook lane is off; the hook+MCP
+  // union judges when it is on. mcpEvents above is the MCP-source slice for
+  // the per-path view; the judged set takes the whole recorded array.
+  const judgedMcp = (state.mcpRecall ?? []).filter((e) => e.ts >= from && e.ts <= nowMs);
+  const hookOff = isHookPromptRecallOff();
+  const judgedLatencies = hookOff
+    ? judgedMcp.map((e) => e.latencyMs)
+    : [...latencies, ...judgedMcp.map((e) => e.latencyMs)];
+  const judgedTimeouts = hookOff
+    ? judgedMcp.filter((e) => e.outcome === "timeout").length
+    : byOutcome.timeout + judgedMcp.filter((e) => e.outcome === "timeout").length;
+  const judgedTotal = hookOff ? judgedMcp.length : recall.length + judgedMcp.length;
+  const judgedRecall: SloJudgedRecall = {
+    basis: hookOff ? "mcp" : "union",
+    samples: judgedTotal,
+    timeoutRate: judgedTotal === 0 ? null : round1((judgedTimeouts / judgedTotal) * 10000) / 10000,
+    p95Ms: p95(judgedLatencies),
+  };
   const stageValues = new Map<string, number[]>();
   for (const s of state.stageSamples) {
     if (s.ts < from || s.ts > nowMs) continue;
@@ -391,6 +439,7 @@ export function computeSloActual(state: SloState, window: SloWindow, nowMs: numb
       timeoutRate: mcpTimeoutRate,
       byTool: mcpToolActual,
     },
+    judgedRecall,
     stalls: {
       count: stalls.length,
       maxMs: stalls.length === 0 ? null : Math.max(...stalls.map((e) => e.ms)),
@@ -409,9 +458,12 @@ export function sloBreaches(
   targets: typeof SLO_TARGETS = SLO_TARGETS,
 ): SloTargetName[] {
   const breaches: SloTargetName[] = [];
-  const rate = actual.outcomes.timeoutRate;
+  // T3360: timeoutRate/recallP95Ms judge the judged recall set (MCP pull
+  // path when the hook lane is off, hook+MCP union when on) — never the
+  // hook lane alone. The hook sections stay reported separately above.
+  const rate = actual.judgedRecall.timeoutRate;
   if (rate !== null && rate > targets.timeoutRate) breaches.push("timeoutRate");
-  const p = actual.recallLatency.p95Ms;
+  const p = actual.judgedRecall.p95Ms;
   if (p !== null && p > targets.recallP95Ms) breaches.push("recallP95Ms");
   const stall = actual.stalls.maxMs;
   if (stall !== null && stall > targets.maxStallMs) breaches.push("maxStallMs");
