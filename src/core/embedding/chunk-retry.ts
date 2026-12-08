@@ -80,6 +80,22 @@ export interface ChunkSweepReport {
   readonly outageOpen?: boolean | undefined;
 }
 
+/**
+ * T3401 follow-up: with insertSession on a second write connection, a sweep
+ * write can collide with a large insert txn and fail fast with SQLITE_BUSY
+ * (better-sqlite3 reports `database is locked`). That is pure contention —
+ * nothing is wrong with the chunk or the provider — so the sweep defers it
+ * instead of counting a failure. Deliberately SQLite-specific: the Postgres
+ * store has no second connection, and its write errors must keep failing.
+ */
+export function isWriteContentionError(err: unknown): boolean {
+  if (typeof err !== "object" || err === null) return false;
+  const code = (err as { code?: unknown }).code;
+  if (code === "SQLITE_BUSY") return true;
+  const message = err instanceof Error ? err.message : String(err);
+  return message.includes("database is locked") || message.includes("SQLITE_BUSY");
+}
+
 export interface ChunkSweepOptions {
   readonly store: ChunkRetryStore;
   readonly embedder: LLMClient;
@@ -106,12 +122,33 @@ export async function sweepChunkEmbeddings(opts: ChunkSweepOptions): Promise<Chu
   let deferred = 0;
   let shed = false;
   let outageStreak = 0;
+  /**
+   * Run a persistence write (mark/defer) that a real chunk failure already
+   * paid for. If the write itself collides with the insert worker, the
+   * UPSERT never applied, so the attempt is unspent: count a deferral and
+   * leave the row for the next pass instead of aborting the batch.
+   */
+  const persistWithoutBurning = async (write: () => void | Promise<void>): Promise<void> => {
+    try {
+      await write();
+    } catch (persistErr) {
+      if (!isWriteContentionError(persistErr)) throw persistErr;
+      deferred += 1;
+    }
+  };
   try {
     for (const { sessionId, chunkIdx } of due) {
       const text = await opts.store.chunkText(sessionId, chunkIdx);
       if (text === null) {
         // The session was rewritten shorter; there is no such chunk to embed.
-        await opts.store.clearChunkEmbedPending(sessionId, chunkIdx);
+        try {
+          await opts.store.clearChunkEmbedPending(sessionId, chunkIdx);
+        } catch (err) {
+          // Write contention with the insert worker: the row stays pending
+          // and the next pass re-reads it. Never aborts the batch.
+          if (!isWriteContentionError(err)) throw err;
+          deferred += 1;
+        }
         continue;
       }
       if (!tryAcquire()) {
@@ -126,6 +163,15 @@ export async function sweepChunkEmbeddings(opts: ChunkSweepOptions): Promise<Chu
         outageStreak = 0;
         breaker.success();
       } catch (err) {
+        if (isWriteContentionError(err)) {
+          // T3401: the insert worker holds the write lock. Nothing is wrong
+          // with the chunk or the provider — the row is untouched and still
+          // due, so the next pass retries it with no attempt spent. The
+          // outage streak and breaker are untouched: contention says nothing
+          // about provider health.
+          deferred += 1;
+          continue;
+        }
         const msg = String(err);
         const at = now();
         if (isOutageEmbedError(err)) {
@@ -135,7 +181,7 @@ export async function sweepChunkEmbeddings(opts: ChunkSweepOptions): Promise<Chu
           failed += 1;
           deferred += 1;
           if (opts.store.deferChunkEmbedPending) {
-            await opts.store.deferChunkEmbedPending(sessionId, chunkIdx, msg, at);
+            await persistWithoutBurning(() => opts.store.deferChunkEmbedPending!(sessionId, chunkIdx, msg, at));
           }
           outageStreak += 1;
           if (outageStreak >= outageStopAfter) {
@@ -149,7 +195,7 @@ export async function sweepChunkEmbeddings(opts: ChunkSweepOptions): Promise<Chu
           failed += 1;
           outageStreak = 0;
           breaker.success();
-          await opts.store.markChunkEmbedPending(sessionId, chunkIdx, msg, at);
+          await persistWithoutBurning(() => opts.store.markChunkEmbedPending(sessionId, chunkIdx, msg, at));
         }
       } finally {
         release();
