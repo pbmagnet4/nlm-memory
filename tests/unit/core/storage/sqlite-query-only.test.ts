@@ -6,6 +6,8 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { SqliteStorage } from "../../../../src/core/storage/sqlite-storage.js";
 import { onlineBackupSnapshot } from "../../../../src/core/storage/db-restore.js";
 
+import { withMainWrites } from "../../../helpers/with-main-writes.js";
+
 const migrationsDir = resolve(__dirname, "../../../../migrations");
 
 describe("file-backed SQLite main connection", () => {
@@ -27,6 +29,14 @@ describe("file-backed SQLite main connection", () => {
     expect(db.prepare("SELECT 1 AS n").get()).toEqual({ n: 1 });
     await storage.nxtosSessionStarts.record("team_local", "guard-test");
     expect(db.prepare("SELECT session_id FROM nxtos_session_starts WHERE session_id = ?").get("guard-test")).toEqual({ session_id: "guard-test" });
+  });
+
+  it("restores the guard even when fixture setup throws", async () => {
+    await expect(withMainWrites(storage, async () => {
+      storage.rawDb().exec("CREATE TABLE fixture (id INTEGER)");
+      throw new Error("fixture failure");
+    })).rejects.toThrow("fixture failure");
+    expect(() => storage.rawDb().exec("INSERT INTO fixture VALUES (1)")).toThrow(/readonly database/);
   });
 
   it("allows checkpoint and online backup", async () => {

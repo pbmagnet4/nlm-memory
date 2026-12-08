@@ -1,3 +1,4 @@
+import { withMainWrites } from "../helpers/with-main-writes.js";
 // tests/integration/sqlite-workstream-store.test.ts
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -33,12 +34,14 @@ const harness: WorkstreamStoreContractHarness = {
   },
 
   async seedEntity(storage: Storage, canonical: string): Promise<void> {
+    await withMainWrites(storage as SqliteStorage, () => {
     (storage as SqliteStorage)
       .rawDb()
       .prepare(
         "INSERT OR IGNORE INTO entities (canonical, type, status, source) VALUES (?, 'candidate', 'candidate', 'test')",
       )
       .run(canonical);
+    });
   },
 };
 
@@ -69,6 +72,7 @@ describe("SqliteWorkstreamStore: sqlite-specific assertions", () => {
   });
 
   it("upsertEntities increments session_count on each call", async () => {
+    await withMainWrites(storage, () => {
     storage
       .rawDb()
       .prepare(
@@ -81,6 +85,7 @@ describe("SqliteWorkstreamStore: sqlite-specific assertions", () => {
         "INSERT OR IGNORE INTO entities (canonical, type, status, source) VALUES (?, 'candidate', 'candidate', 'test')",
       )
       .run("Daemon");
+    });
     await storage.workstreams.create("team_local", { id: "ws_1", label: "NLM", scope: null });
     await storage.workstreams.upsertEntities("team_local", "ws_1", ["NLM", "Daemon"]);
     await storage.workstreams.upsertEntities("team_local", "ws_1", ["NLM"]);

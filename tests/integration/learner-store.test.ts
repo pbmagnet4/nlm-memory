@@ -1,3 +1,4 @@
+import { withMainWrites } from "../helpers/with-main-writes.js";
 /**
  * SqliteStorage adapter: LearnerStore contract.
  */
@@ -41,7 +42,7 @@ const harness: LearnerStoreContractHarness = {
 
   async ensureTeam(storage: Storage, teamId: string): Promise<void> {
     const db = (storage as SqliteStorage).rawDb();
-    db.prepare("INSERT OR IGNORE INTO teams (id, name) VALUES (?, ?)").run(teamId, teamId);
+    await withMainWrites(storage as SqliteStorage, () => { db.prepare("INSERT OR IGNORE INTO teams (id, name) VALUES (?, ?)").run(teamId, teamId); });
   },
 };
 
