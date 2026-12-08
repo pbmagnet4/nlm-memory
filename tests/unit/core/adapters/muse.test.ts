@@ -157,6 +157,84 @@ describe("MuseAdapter.resolveSession — pinned lookup touches only the target (
     }
   });
 
+  it("a single-segment query never resolves a subagent leaf sharing the basename (review 1)", async () => {
+    const { dir } = layout();
+    try {
+      // No top-level dir by that name exists — only a subagent leaf, whose
+      // runtime id (<parent>/agent-<sub>) can never equal the query.
+      rmSync(join(dir, "2026", "12", "07", "target-id"), { recursive: true, force: true });
+      const leafDir = join(dir, "2026", "12", "06", "other-id", "subagent", "target-id");
+      mkdirSync(leafDir, { recursive: true });
+      writeFileSync(join(leafDir, "session.jsonl"), sessionBody("sub question", "sub answer"));
+      const adapter = new MuseAdapter({ sessionsPath: dir });
+      expect(await adapter.resolveSession("target-id")).toBeNull();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("prefers the top-level session when a subagent leaf shares its basename (review 1)", async () => {
+    const { dir, target } = layout();
+    try {
+      const leafDir = join(dir, "2026", "12", "06", "other-id", "subagent", "target-id");
+      mkdirSync(leafDir, { recursive: true });
+      writeFileSync(join(leafDir, "session.jsonl"), sessionBody("sub question", "sub answer"));
+      const adapter = new MuseAdapter({ sessionsPath: dir });
+      expect(await adapter.resolveSession("target-id")).toBe(target);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("resolves a session dir literally named with a muse_ prefix (review 3)", async () => {
+    const { dir } = layout();
+    try {
+      const literalDir = join(dir, "2026", "12", "07", "muse_abc");
+      mkdirSync(literalDir, { recursive: true });
+      const literal = join(literalDir, "session.jsonl");
+      writeFileSync(literal, sessionBody("literal question", "literal answer"));
+      const adapter = new MuseAdapter({ sessionsPath: dir });
+      expect(await adapter.resolveSession("muse_abc")).toBe(literal);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("prefers the literal dir when both muse_abc and abc exist (review 3)", async () => {
+    const { dir } = layout();
+    try {
+      const literalDir = join(dir, "2026", "12", "07", "muse_abc");
+      const strippedDir = join(dir, "2026", "12", "07", "abc");
+      mkdirSync(literalDir, { recursive: true });
+      mkdirSync(strippedDir, { recursive: true });
+      const literal = join(literalDir, "session.jsonl");
+      writeFileSync(literal, sessionBody("literal question", "literal answer"));
+      writeFileSync(join(strippedDir, "session.jsonl"), sessionBody("stripped question", "stripped answer"));
+      const adapter = new MuseAdapter({ sessionsPath: dir });
+      // Matches legacy discover+parse-all, which equated runtimeSessionId muse_abc.
+      expect(await adapter.resolveSession("muse_abc")).toBe(literal);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("a bare <parent>/<sub> query returns the subagent session (review 2)", async () => {
+    const { dir } = layout();
+    try {
+      const subDir = join(dir, "2026", "12", "07", "target-id", "subagent", "sub-1");
+      mkdirSync(subDir, { recursive: true });
+      writeFileSync(join(subDir, "session.jsonl"), sessionBody("sub question", "sub answer"));
+      const adapter = new MuseAdapter({ sessionsPath: dir });
+      const { findCurrentSession } = await import("../../../../src/core/transcript/current-session.js");
+      const res = await findCurrentSession({ adapters: [adapter], sessionId: "target-id/sub-1" });
+      expect(res?.selection).toBe("exact-session-id");
+      expect(res?.session.runtimeSessionId).toBe("target-id/agent-sub-1");
+      expect(res?.session.text).toContain("sub question");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it("a pinned findCurrentSession parses only the resolved file", async () => {
     const { dir } = layout();
     try {

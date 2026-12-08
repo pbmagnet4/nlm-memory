@@ -99,7 +99,7 @@ function endedAtMs(chunk: SessionChunk): number {
 }
 
 export async function findCurrentSession(options: CurrentSessionOptions): Promise<CurrentSessionResult | null> {
-  const candidates: { adapterName: string; session: SessionChunk }[] = [];
+  const candidates: { adapterName: string; session: SessionChunk; ref?: string }[] = [];
   await Promise.all(
     options.adapters.map(async (adapter) => {
       if (options.sessionId && adapter.resolveSession) {
@@ -119,7 +119,7 @@ export async function findCurrentSession(options: CurrentSessionOptions): Promis
         } catch {
           return;
         }
-        if (session) candidates.push({ adapterName: adapter.name, session });
+        if (session) candidates.push({ adapterName: adapter.name, session, ref });
         return;
       }
       let refs: ReadonlyArray<string>;
@@ -140,10 +140,13 @@ export async function findCurrentSession(options: CurrentSessionOptions): Promis
 
   if (options.sessionId) {
     const id = options.sessionId;
+    // A resolved ref answers the query even under an alias form the adapter
+    // accepts (e.g. muse's bare <parent>/<sub> for <parent>/agent-<sub>),
+    // where the canonical ids differ textually from the query.
     const exact = candidates
-      .filter(({ session }) => session.runtimeSessionId === id || session.id === id)
+      .filter(({ session, ref }) => session.runtimeSessionId === id || session.id === id || (ref !== undefined && session.sourcePath === ref))
       .sort(newestFirst)[0];
-    return exact ? { ...exact, selection: "exact-session-id" } : null;
+    return exact ? { adapterName: exact.adapterName, session: exact.session, selection: "exact-session-id" } : null;
   }
 
   const cwd = options.cwd ? resolve(options.cwd) : null;
