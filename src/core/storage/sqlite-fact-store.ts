@@ -100,11 +100,13 @@ export class SqliteFactStore implements FactStore {
   }
 
   async insert(tenantId: string, fact: Fact): Promise<void> {
+    if (this.writeWorker) return this.writeWorker.call<void>("facts", "insert", [tenantId, fact]);
     this.insertStmt().run(this.toRow(fact, null, tenantId));
   }
 
   async insertMany(tenantId: string, facts: ReadonlyArray<Fact>): Promise<void> {
     if (facts.length === 0) return;
+    if (this.writeWorker) return this.writeWorker.call<void>("facts", "insertMany", [tenantId, facts]);
     const stmt = this.insertStmt();
     const txn = this.db.transaction((rows: ReadonlyArray<FactRow>) => {
       for (const row of rows) stmt.run(row);
@@ -486,6 +488,7 @@ export class SqliteFactStore implements FactStore {
    * the caller's tenant is a no-op, not a fallthrough write.
    */
   async upsertEmbedding(tenantId: string, factId: string, vector: Float32Array): Promise<void> {
+    if (this.writeWorker) return this.writeWorker.call<void>("facts", "upsertEmbedding", [tenantId, factId, vector]);
     const tc = tenantClause(tenantId);
     const owned = this.db
       .prepare<[string, string], { id: string }>(`SELECT id FROM facts WHERE id = ? AND ${tc.sql}`)
@@ -547,6 +550,7 @@ export class SqliteFactStore implements FactStore {
   }
 
   async markSuperseded(tenantId: string, oldId: string, newId: string | null): Promise<void> {
+    if (this.writeWorker) return this.writeWorker.call<void>("facts", "markSuperseded", [tenantId, oldId, newId]);
     if (newId !== null && oldId === newId) {
       throw new Error("A fact cannot supersede itself");
     }

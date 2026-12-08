@@ -29,6 +29,7 @@ export class SqliteWorkstreamStore implements WorkstreamStore {
   writeWorker?: SqliteWriteWorker | undefined;
 
   async create(tenantId: string, input: { id: string; label: string; scope: string | null }): Promise<Workstream> {
+    if (this.writeWorker) return this.writeWorker.call<Workstream>("workstreams", "create", [tenantId, input]);
     this.db.prepare("INSERT INTO workstreams (id, label, scope, tenant_id) VALUES (?, ?, ?, ?)")
       .run(input.id, input.label, input.scope, tenantId);
     return (await this.getById(tenantId, input.id))!;
@@ -54,6 +55,7 @@ export class SqliteWorkstreamStore implements WorkstreamStore {
   }
 
   async touchLastSession(tenantId: string, id: string, atIso: string): Promise<void> {
+    if (this.writeWorker) return this.writeWorker.call<void>("workstreams", "touchLastSession", [tenantId, id, atIso]);
     const tc = tenantClause(tenantId);
     this.db.prepare(`UPDATE workstreams SET last_session_at = ?, updated_at = datetime('now') WHERE id = ? AND ${tc.sql}`)
       .run(atIso, id, tc.param);
@@ -113,6 +115,7 @@ export class SqliteWorkstreamStore implements WorkstreamStore {
   }
 
   async upsertEntities(tenantId: string, workstreamId: string, entities: ReadonlyArray<string>): Promise<void> {
+    if (this.writeWorker) return this.writeWorker.call<void>("workstreams", "upsertEntities", [tenantId, workstreamId, entities]);
     const stmt = this.db.prepare(`
       INSERT INTO workstream_entities (workstream_id, entity_canonical, session_count, tenant_id)
       VALUES (?, ?, 1, ?)

@@ -49,13 +49,22 @@ const CALL_ALLOWLIST: Readonly<Record<string, Readonly<Record<string, (...args: 
     ) => store.setWorkstreamBinding(tenantId, sessionId, workstreamId, source, confidence),
   },
   facts: {
+    insert: (...args: Parameters<SqliteFactStore["insert"]>) => factStore.insert(...args),
+    insertMany: (...args: Parameters<SqliteFactStore["insertMany"]>) => factStore.insertMany(...args),
+    upsertEmbedding: (...args: Parameters<SqliteFactStore["upsertEmbedding"]>) => factStore.upsertEmbedding(...args),
+    markSuperseded: (...args: Parameters<SqliteFactStore["markSuperseded"]>) => factStore.markSuperseded(...args),
     retire: (tenantId: string, factId: string) => factStore.retire(tenantId, factId),
   },
   signals: {
+    insertMany: (...args: Parameters<SqliteSignalStore["insertMany"]>) => signalStore.insertMany(...args),
+    pruneOlderThan: (...args: Parameters<SqliteSignalStore["pruneOlderThan"]>) => signalStore.pruneOlderThan(...args),
     insert: (tenantId: string, signal: Parameters<SqliteSignalStore["insert"]>[1]) =>
       signalStore.insert(tenantId, signal),
   },
   workstreams: {
+    create: (...args: Parameters<SqliteWorkstreamStore["create"]>) => workstreamStore.create(...args),
+    touchLastSession: (...args: Parameters<SqliteWorkstreamStore["touchLastSession"]>) => workstreamStore.touchLastSession(...args),
+    upsertEntities: (...args: Parameters<SqliteWorkstreamStore["upsertEntities"]>) => workstreamStore.upsertEntities(...args),
     setLabel: (tenantId: string, id: string, label: string) => workstreamStore.setLabel(tenantId, id, label),
     setStatus: (tenantId: string, id: string, status: Parameters<SqliteWorkstreamStore["setStatus"]>[2]) =>
       workstreamStore.setStatus(tenantId, id, status),
