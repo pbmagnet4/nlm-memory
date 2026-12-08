@@ -6,6 +6,7 @@
  */
 
 const RETIRED_KEYS = [
+  "NLM_INGEST_GATE",
   "NLM_CLEF_BASE_URL",
   "NLM_CLEF_PATH",
   "NLM_CLEF_MODEL",

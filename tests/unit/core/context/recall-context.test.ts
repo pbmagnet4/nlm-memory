@@ -63,3 +63,15 @@ describe("one recall request budget", () => {
     expect(JSON.stringify(result)).toBe(frozen);
   });
 });
+
+describe("legacy semantic-degrade labels (review T3333-3)", () => {
+  it("normalizes a legacy ollama_unreachable from either lane", async () => {
+    const { run, deps } = fixture();
+    const legacy = { query: "alpha", mode: "keyword", results: [], total: 0, modeUnavailable: "ollama_unreachable" as const };
+    deps.factRecall.search.mockImplementation(() => delay(legacy));
+    deps.recall.search.mockImplementation(() => delay(legacy));
+    const pending = run();
+    await vi.advanceTimersByTimeAsync(100);
+    expect((await pending).modeUnavailable).toBe("semantic_unavailable");
+  });
+});

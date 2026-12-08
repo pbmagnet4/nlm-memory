@@ -5,6 +5,7 @@ import type { FactStore, CurrentValueSummary } from "@ports/fact-store.js";
 import type { SessionStore } from "@ports/session-store.js";
 import type { WorkstreamStore } from "@ports/workstream-store.js";
 import type { FactHit, FactRecallResult, RecallHit, RecallMode, RecallResult, Session } from "@shared/types.js";
+import { normalizeModeUnavailable } from "@shared/types.js";
 import { DEFAULT_FACT_MIN_CONFIDENCE, type FactRecallService } from "@core/recall-facts/fact-recall-service.js";
 import type { RecallService } from "@core/recall/recall-service.js";
 import type { RecallExecutionOptions } from "@core/recall/execution-options.js";
@@ -231,7 +232,7 @@ export async function recallContext(tenantId: string, input: ContextRequest, dep
         }
         await publishFacts(factBudget, { ...result, results: hits });
         factCoverage = !deps.factRecall ? (hits.length ? "partial" : "unavailable") : result.modeUnavailable ? (input.mode === "semantic" ? "unavailable" : "partial") : "complete";
-        if (result.modeUnavailable) { modeUnavailable = result.modeUnavailable; reasons.push("facts_semantic_unavailable"); }
+        if (result.modeUnavailable) { modeUnavailable = normalizeModeUnavailable(result.modeUnavailable) ?? result.modeUnavailable; reasons.push("facts_semantic_unavailable"); }
       } catch {
         reasons.push(factBudget.signal.aborted ? "facts_deadline_or_cancelled" : "facts_failed");
         // Publish-before-hydrate keeps retrieved hits even when hydration ran
@@ -250,7 +251,7 @@ export async function recallContext(tenantId: string, input: ContextRequest, dep
         });
         await publishSessions(sessionBudget, result);
         sessionCoverage = result.modeUnavailable ? (input.mode === "semantic" ? "unavailable" : "partial") : "complete";
-        if (result.modeUnavailable) { modeUnavailable = result.modeUnavailable; reasons.push("sessions_semantic_unavailable"); }
+        if (result.modeUnavailable) { modeUnavailable = normalizeModeUnavailable(result.modeUnavailable) ?? result.modeUnavailable; reasons.push("sessions_semantic_unavailable"); }
       } catch {
         reasons.push(sessionBudget.signal.aborted ? "sessions_deadline_or_cancelled" : "sessions_failed");
         if (sessions.length > 0 && sessionCoverage === "unavailable") sessionCoverage = "partial";

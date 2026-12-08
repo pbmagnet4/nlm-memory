@@ -20,7 +20,7 @@
  * verified snapshot is copied only when the target holds nothing fresher.
  */
 
-import { chmodSync, copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync } from "node:fs";
+import { chmodSync, copyFileSync, existsSync, readdirSync, readFileSync, renameSync, rmSync, statSync, type Stats } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, resolve, sep } from "node:path";
 import { runQuickCheckOnFile, type BackupCheckResult } from "./backup-check.js";
@@ -290,12 +290,27 @@ export async function runWeeklyOffdiskCopy(opts: {
     return { copied: null, skipped: checked.reason, pruned: [], refused: checked.reason };
   }
   const targetDir = checked.dir;
-  if (!existsSync(dirname(targetDir))) {
-    const skipped = `off-disk target volume not mounted (parent missing): ${targetDir}`;
+  // The target must already exist as a directory on the mounted volume: the
+  // operator creates the path once, and this job never builds trees — that
+  // is how snapshots end up on the root volume when a mount goes stale.
+  let targetStat: Stats | null = null;
+  try {
+    targetStat = statSync(targetDir);
+  } catch {
+    targetStat = null;
+  }
+  if (targetStat === null) {
+    const skipped = existsSync(dirname(targetDir))
+      ? `off-disk target does not exist (create it on the mounted volume): ${targetDir}`
+      : `off-disk target volume not mounted (parent missing): ${targetDir}`;
     log(`[backup] WARN weekly off-disk copy skipped: ${skipped}`);
     return { copied: null, skipped, pruned: [] };
   }
-  mkdirSync(targetDir, { recursive: true });
+  if (!targetStat.isDirectory()) {
+    const skipped = `off-disk target is not a directory: ${targetDir}`;
+    log(`[backup] WARN weekly off-disk copy skipped: ${skipped}`);
+    return { copied: null, skipped, pruned: [] };
+  }
   // Stale temps from an interrupted pass are never valid copies.
   for (const f of readdirSync(targetDir)) {
     if (/\.partial(-shm|-wal)?$/.test(f)) removeWithSidecars(join(targetDir, f));

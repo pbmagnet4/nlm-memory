@@ -40,6 +40,12 @@ export interface ChunkOutageBreaker {
   allow(): boolean;
   success(): void;
   failure(reason: string): void;
+  /**
+   * Release a consumed half-open probe that reported no outcome (the sweep
+   * shed or every due row was gone), so the next tick may probe again.
+   * No-op unless a probe is currently held.
+   */
+  cancelProbe(): void;
   snapshot(): ChunkOutageBreakerSnapshot;
   reset(): void;
 }
@@ -92,6 +98,9 @@ export function createChunkOutageBreaker(now: () => number = () => Date.now()): 
       } else if (openUntil === null && failures >= CHUNK_OUTAGE_THRESHOLD) {
         openUntil = now() + cooldownMs;
       }
+    },
+    cancelProbe() {
+      probing = false;
     },
     snapshot() {
       return { state: state(), retryAt: state() === "open" ? openUntil : null };

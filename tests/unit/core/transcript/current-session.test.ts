@@ -126,6 +126,27 @@ describe("findCurrentSession", () => {
     expect(discovered).toBe(0);
     expect(parsed).toBe(0);
   });
+
+  it("pinned lookup accepts the chunk parsed from the resolved ref under an alias query (T3335 review 2)", async () => {
+    const sub = chunk({ id: "muse_p1/agent-s1", runtimeSessionId: "p1/agent-s1", sourcePath: "/sub/session.jsonl" });
+    const parsed: string[] = [];
+    const base = adapter("muse", [sub]);
+    const fast = {
+      ...base,
+      resolveSession: async () => "/sub/session.jsonl",
+      discover: async () => {
+        throw new Error("must not scan");
+      },
+      parseSession: async (path: string) => {
+        parsed.push(path);
+        return path === "/sub/session.jsonl" ? sub : null;
+      },
+    };
+    const res = await findCurrentSession({ adapters: [fast as TranscriptAdapter], sessionId: "p1/s1" });
+    expect(res?.selection).toBe("exact-session-id");
+    expect(res?.session.runtimeSessionId).toBe("p1/agent-s1");
+    expect(parsed).toEqual(["/sub/session.jsonl"]);
+  });
 });
 
 describe("runtimeAdapterNames", () => {
