@@ -143,15 +143,15 @@ function provisionalLabel(turns: ReadonlyArray<Turn>): string {
 }
 
 /**
- * Narrow catch guard for discover()/parseSession(): a missing table is an
- * expected shape (older/different schema we cannot read), so those calls
- * return []/null. Everything else — programming errors, a corrupt DB, a
- * failing worker — throws so the scheduler logs
+ * Narrow catch guard for discover()/parseSession(): a missing table or column
+ * is an expected shape (older/different schema we cannot read), so those
+ * calls return []/null. Everything else — programming errors, a corrupt DB,
+ * a failing worker — throws so the scheduler logs
  * `[scheduler] scanOnce error for hermes-agent` instead of ingesting nothing
  * forever (the T3367/T3363 merge proved a catch-all hides exactly that).
  */
-function isMissingTableError(e: unknown): boolean {
-  return e instanceof Error && /no such table/i.test(e.message);
+function isIncompatibleSchemaError(e: unknown): boolean {
+  return e instanceof Error && /no such (table|column)/i.test(e.message);
 }
 
 export class HermesAgentAdapter implements TranscriptAdapter {
@@ -170,6 +170,19 @@ export class HermesAgentAdapter implements TranscriptAdapter {
   private readonly reader: PooledFileReader;
   /** Every session's change marker from one query, reused until the DB or its WAL changes (T1770). */
   private statSnapshot: { readonly signature: string; readonly stats: ReadonlyMap<string, SourceStat> } | null = null;
+  /**
+   * Whether the incompatible-schema warning fired for this DB. Adapters are
+   * process singletons per DB path in the daemon, so one flag is one log line
+   * per path however often a drifted DB is scanned.
+   */
+  private schemaDriftWarned = false;
+
+  /** Log an incompatible schema once per DB path; the per-tick skip itself is silent. */
+  private warnSchemaDriftOnce(detail: string): void {
+    if (this.schemaDriftWarned) return;
+    this.schemaDriftWarned = true;
+    console.error(`[hermes-agent] incompatible schema in ${this.dbPath} (${detail}); skipping until the DB changes`);
+  }
 
   constructor(opts: HermesAgentAdapterOptions = {}) {
     this.dbPath = opts.dbPath ?? defaultDbPath();
@@ -226,7 +239,10 @@ export class HermesAgentAdapter implements TranscriptAdapter {
       );
       return rows.map((r) => this.sourceKey(r.id));
     } catch (e) {
-      if (isMissingTableError(e)) return [];
+      if (isIncompatibleSchemaError(e)) {
+        this.warnSchemaDriftOnce(e instanceof Error ? e.message : String(e));
+        return [];
+      }
       throw e;
     }
   }
@@ -349,7 +365,10 @@ export class HermesAgentAdapter implements TranscriptAdapter {
         label,
       };
     } catch (e) {
-      if (isMissingTableError(e)) return null;
+      if (isIncompatibleSchemaError(e)) {
+        this.warnSchemaDriftOnce(e instanceof Error ? e.message : String(e));
+        return null;
+      }
       throw e;
     }
   }

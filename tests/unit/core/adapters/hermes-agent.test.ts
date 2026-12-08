@@ -508,4 +508,60 @@ describe("HermesAgentAdapter off-loop reads (T3367)", () => {
       await adapter.close();
     }
   });
+
+  it("discover on a state.db missing started_at returns [] and warns once", async () => {
+    const dbPath = join(tmp, "nosuchcol.db");
+    const drifted = new Database(dbPath);
+    drifted.exec("CREATE TABLE sessions (id TEXT PRIMARY KEY, source TEXT, title TEXT, ended_at REAL)");
+    drifted.prepare("INSERT INTO sessions (id, source, title) VALUES ('s1', 'cli', 't')").run();
+    drifted.close();
+
+    const lines: string[] = [];
+    const origError = console.error;
+    console.error = (msg?: unknown) => {
+      lines.push(String(msg));
+    };
+    try {
+      const adapter = new HermesAgentAdapter({ dbPath });
+      try {
+        expect(await adapter.discover()).toEqual([]);
+        expect(await adapter.discover()).toEqual([]);
+      } finally {
+        await adapter.close();
+      }
+    } finally {
+      console.error = origError;
+    }
+    expect(lines).toHaveLength(1);
+    expect(lines[0]).toContain("nosuchcol.db");
+  });
+
+  it("parseSession on a state.db missing started_at returns null and warns once", async () => {
+    const dbPath = join(tmp, "nosuchcol-parse.db");
+    const drifted = new Database(dbPath);
+    drifted.exec(
+      "CREATE TABLE sessions (id TEXT PRIMARY KEY, source TEXT, title TEXT, ended_at REAL); CREATE TABLE messages (id TEXT PRIMARY KEY, session_id TEXT, role TEXT, content TEXT, tool_calls TEXT, tool_name TEXT, timestamp REAL)",
+    );
+    drifted.prepare("INSERT INTO sessions (id) VALUES ('sx')").run();
+    drifted.close();
+
+    const lines: string[] = [];
+    const origError = console.error;
+    console.error = (msg?: unknown) => {
+      lines.push(String(msg));
+    };
+    try {
+      const adapter = new HermesAgentAdapter({ dbPath });
+      try {
+        expect(await adapter.parseSession("sx")).toBeNull();
+        expect(await adapter.parseSession("sx")).toBeNull();
+      } finally {
+        await adapter.close();
+      }
+    } finally {
+      console.error = origError;
+    }
+    expect(lines).toHaveLength(1);
+    expect(lines[0]).toContain("nosuchcol-parse.db");
+  });
 });

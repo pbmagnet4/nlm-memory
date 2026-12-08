@@ -112,7 +112,13 @@ export class SqliteReadPool {
 
   private spawn(): Slot {
     const url = oneShotWorkerUrl(import.meta.url, "./sqlite-read-pool-worker.js");
-    const slot: Slot = { worker: new Worker(url, { workerData: { dbPath: this.dbPath } }) };
+    const worker = new Worker(url, { workerData: { dbPath: this.dbPath } });
+    // Pool workers are a read cache: an idle worker must never pin the
+    // process open on its own (one-shot CLIs, tests). Active queries still
+    // complete while anything else keeps the loop alive; close() terminates
+    // eagerly regardless.
+    worker.unref();
+    const slot: Slot = { worker };
     this.slots.add(slot);
     slot.worker.on("message", (reply: PoolReply) => {
       const pending = slot.pending;

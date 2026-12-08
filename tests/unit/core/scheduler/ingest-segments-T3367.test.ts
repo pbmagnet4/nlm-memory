@@ -53,7 +53,7 @@ describe("T3367 ingest write segments over 100ms are named", () => {
     rmSync(tmp, { recursive: true, force: true });
   });
 
-  it("names each insert phase of a session with facts", async () => {
+  it("names the whole atomic insert with one sync slice", async () => {
     const { lines, timing } = capture();
     await storage.sessions.insertSession(
       "team_local",
@@ -64,16 +64,35 @@ describe("T3367 ingest write segments over 100ms are named", () => {
       timing,
     );
     expect(lines).toEqual([
-      expect.stringMatching(/^\[loop\] sync ingest:insert-session-row \d/),
-      expect.stringMatching(/^\[loop\] sync ingest:insert-facts \d/),
-      expect.stringMatching(/^\[loop\] sync ingest:insert-markers \d/),
-      expect.stringMatching(/^\[loop\] sync ingest:insert-entities \d/),
-      expect.stringMatching(/^\[loop\] sync ingest:insert-edges \d/),
-      expect.stringMatching(/^\[loop\] sync ingest:insert-properties \d/),
+      expect.stringMatching(/^\[loop\] sync ingest:insert-session \d/),
     ]);
     const [got] = await storage.sessions.getByIds("team_local", ["seg_1"]);
     expect(got?.label).toBe("label seg_1");
     expect(got?.entities).toContain("acme");
+  });
+
+  it("a failed insert leaves nothing behind, so a retry repairs it fully", async () => {
+    const rec = makeRecord("seg_retry");
+    const dup = makeFact({ id: "seg_retry_f1", sourceSessionId: "seg_retry" });
+    await expect(
+      storage.sessions.insertSession("team_local", rec, null, null, {
+        factStore: storage.facts,
+        facts: [dup, dup],
+      }),
+    ).rejects.toThrow();
+    // Atomic rollback: no partial row, no partial facts.
+    expect(await storage.sessions.getByIds("team_local", ["seg_retry"])).toEqual([]);
+    expect(await storage.facts.getById("team_local", "seg_retry_f1")).toBeNull();
+    // Retry with clean facts fully repairs: row, entities, markers, facts.
+    await storage.sessions.insertSession("team_local", rec, null, null, {
+      factStore: storage.facts,
+      facts: [dup],
+    });
+    const [got] = await storage.sessions.getByIds("team_local", ["seg_retry"]);
+    expect(got?.label).toBe("label seg_retry");
+    expect(got?.entities).toContain("acme");
+    expect(got?.decisions).toContain("ship it");
+    expect(await storage.facts.getById("team_local", "seg_retry_f1")).not.toBeNull();
   });
 
   it("names the classify-persistence writes", () => {
