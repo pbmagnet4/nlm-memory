@@ -154,6 +154,24 @@ describe("computeIngestLag", () => {
     expect(report.summary).toBe("1 pending, oldest 1h, 0 ok/1h, 1 unreadable");
   });
 
+  it("isolates an adapter whose discover throws without failing the pass", async () => {
+    const a = file("a", 1, 2 * HOUR);
+    const broken = {
+      name: "opencode",
+      discover: async () => {
+        throw new Error("opencode.db at /x/opencode.db has neither session_v2 nor session tables");
+      },
+    } as unknown as TranscriptAdapter;
+    const lines: string[] = [];
+    const report = await computeIngestLag(
+      { ...deps([broken, adapter("pi", [a])]), logger: (m: string) => lines.push(m) },
+      NOW,
+    );
+    expect(report.adapters["pi"]?.pending).toBe(1);
+    expect(report.adapters["opencode"]).toMatchObject({ pending: 0, parked: 0, unreadable: 1 });
+    expect(lines.join("\n")).toContain("opencode");
+  });
+
   it("is caught up with no pending files", async () => {
     const report = await computeIngestLag(deps([adapter("pi", [])]), NOW);
     expect(report).toMatchObject({ lagging: false, last_success_at: null, summary: "0 pending, 0 ok/1h" });

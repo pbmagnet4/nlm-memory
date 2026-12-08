@@ -87,6 +87,8 @@ export interface IngestLagDeps {
   /** Loop-monitor sink/threshold for the synchronous segments (T1757). */
   readonly loopLogger?: (msg: string) => void;
   readonly loopThresholdMs?: number;
+  /** Where per-adapter failures (e.g. a throwing discover) are reported; defaults to console.error. */
+  readonly logger?: (msg: string) => void;
 }
 
 /** NLM_INGEST_LAG_ALERT_HOURS, default 6; read once at boot. */
@@ -171,7 +173,18 @@ async function adapterLag(
   let parked = 0;
   let unreadable = 0;
   let oldestMs: number | null = null;
-  const paths = await adapter.discover({ since: new Date(now - LOOKBACK_MS) });
+  // A throwing discover (corrupt DB, unknown schema, SQLITE_BUSY) must not
+  // fail the whole lag pass: the scheduler isolates per-adapter scanOnce
+  // errors, and so do we — the adapter reports one unreadable source and
+  // the log names it.
+  let paths: ReadonlyArray<string>;
+  try {
+    paths = await adapter.discover({ since: new Date(now - LOOKBACK_MS) });
+  } catch (e) {
+    const log = deps.logger ?? console.error;
+    log(`[ingest-lag] ${adapter.name} discover failed, skipped this pass: ${e instanceof Error ? e.message : String(e)}`);
+    return { pending, parked, unreadable: 1, oldestMs };
+  }
   // Batched rather than one pass over the whole list: the body is synchronous
   // (`statSync`), so a 14-day backlog of transcripts used to freeze every
   // in-flight hook for its duration. Same paths, same order, same counters.
