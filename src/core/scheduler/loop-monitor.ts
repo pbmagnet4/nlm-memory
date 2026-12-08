@@ -60,6 +60,10 @@ export const TRACKED_INTERVAL_RETAIN_MS = 5 * 60_000;
  *  with a 4s budget still gets its answer; above it prompt-recall starts
  *  racing the deadline. */
 export const DEFAULT_SYNC_SLICE_THRESHOLD_MS = 250;
+/** Finer naming threshold for the ingest write path (T3367): segments over
+ *  100ms get a `[loop] sync ingest:<phase>` line so tick stalls well under
+ *  the 250ms SLO still name the exact phase. */
+export const INGEST_SEGMENT_THRESHOLD_MS = 100;
 /** How often the lag summary is emitted (5 minutes, per T679). */
 export const DEFAULT_LAG_REPORT_INTERVAL_MS = 5 * 60_000;
 /** Sampling period for both the overrun sampler and the lag histogram. Must

@@ -307,3 +307,30 @@ describe("computeCorpusStats with fake deps", () => {
     });
   });
 });
+
+describe("T3367 corpus segment naming", () => {
+  it("names each synchronous count segment when it crosses the instrumented threshold", async () => {
+    const db = makeDb();
+    try {
+      const lines: string[] = [];
+      const deps = sqliteCorpusStatsDeps(db, ":memory:", {
+        logger: (m) => lines.push(m),
+        thresholdMs: 0,
+      });
+      expect(deps.getSessions()).toBe(0);
+      expect(deps.getEntityStats()).toEqual({ entities: 0, hapaxEntities: 0 });
+      expect(deps.getFactStats()).toEqual({ factsActive: 0, factsSuperseded: 0, factsRetired: 0 });
+      expect(deps.getMarkers()).toBe(0);
+      expect(deps.getExemplars()).toBe(0);
+      expect(lines).toEqual([
+        expect.stringMatching(/^\[loop\] sync corpus-monitor:sessions-count \d/),
+        expect.stringMatching(/^\[loop\] sync corpus-monitor:entities-count \d/),
+        expect.stringMatching(/^\[loop\] sync corpus-monitor:facts-count \d/),
+        expect.stringMatching(/^\[loop\] sync corpus-monitor:markers-count \d/),
+        expect.stringMatching(/^\[loop\] sync corpus-monitor:exemplars-count \d/),
+      ]);
+    } finally {
+      db.close();
+    }
+  });
+});

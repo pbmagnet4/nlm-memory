@@ -6,7 +6,7 @@
  * temp file, then runs the adapter against it — same pattern as opencode.test.ts.
  */
 
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import Database from "better-sqlite3";
@@ -411,5 +411,101 @@ describe("HermesAgentAdapter.stat", () => {
     addMessage(db, { sessionId: "sess_wal", role: "assistant", content: "second", timestamp: 2000 });
     expect(adapter.stat(source)).toEqual({ mtimeMs: 2_000_000, size: 2 });
     expect(adapter.stat(`${dbPath}::missing`)).toBeNull();
+  });
+});
+
+describe("HermesAgentAdapter off-loop reads (T3367)", () => {
+  it("discover honors excludeSources through the worker", async () => {
+    const now = Date.now() / 1000;
+    db.prepare(
+      "INSERT INTO sessions (id, source, title, started_at, ended_at) VALUES (?, ?, ?, ?, ?)",
+    ).run("s_keep", "cli", "keep", now - 3600, now);
+    db.prepare(
+      "INSERT INTO sessions (id, source, title, started_at, ended_at) VALUES (?, ?, ?, ?, ?)",
+    ).run("s_skip", "noisy", "skip", now - 3600, now);
+    db.close();
+
+    const adapter = new HermesAgentAdapter({ dbPath, excludeSources: ["noisy"] });
+    try {
+      expect(await adapter.discover()).toEqual([`${dbPath}::s_keep`]);
+    } finally {
+      await adapter.close();
+    }
+  });
+
+  it("parseSession reads a many-message session through the worker", async () => {
+    const now = Date.now() / 1000;
+    addSession(db, { id: "sess_bulk", startedAt: now - 300, endedAt: now });
+    for (let i = 0; i < 50; i++) {
+      addMessage(db, {
+        sessionId: "sess_bulk",
+        role: i % 2 === 0 ? "user" : "assistant",
+        content: `message ${i}`,
+        timestamp: now - 300 + i,
+      });
+    }
+    db.close();
+
+    const adapter = new HermesAgentAdapter({ dbPath });
+    try {
+      const chunk = await adapter.parseSession("sess_bulk");
+      expect(chunk?.turnCount).toBe(50);
+      expect(chunk?.text).toContain("message 0");
+      expect(chunk?.text).toContain("message 49");
+    } finally {
+      await adapter.close();
+    }
+  });
+
+  it("discover throws on a corrupt DB instead of silently returning []", async () => {
+    // Regression guard: a programming error (or corrupt file) must surface so
+    // the scheduler logs `[scheduler] scanOnce error for hermes-agent` instead
+    // of ingesting nothing forever, the way the T3367/T3363 merge did.
+    writeFileSync(join(tmp, "junk.db"), "this is not a database");
+    const adapter = new HermesAgentAdapter({ dbPath: join(tmp, "junk.db") });
+    try {
+      await expect(adapter.discover()).rejects.toThrow();
+    } finally {
+      await adapter.close();
+    }
+  });
+
+  it("discover returns [] when the DB has no sessions table", async () => {
+    const empty = new Database(join(tmp, "empty.db"));
+    empty.exec("CREATE TABLE other (id TEXT)");
+    empty.close();
+
+    const adapter = new HermesAgentAdapter({ dbPath: join(tmp, "empty.db") });
+    try {
+      expect(await adapter.discover()).toEqual([]);
+    } finally {
+      await adapter.close();
+    }
+  });
+
+  it("parseSession throws on a corrupt DB instead of silently returning null", async () => {
+    writeFileSync(join(tmp, "junk2.db"), "this is not a database either");
+    const adapter = new HermesAgentAdapter({ dbPath: join(tmp, "junk2.db") });
+    try {
+      await expect(adapter.parseSession("whatever")).rejects.toThrow();
+    } finally {
+      await adapter.close();
+    }
+  });
+
+  it("parseSession returns null when the messages table is missing", async () => {
+    const partial = new Database(join(tmp, "partial.db"));
+    partial.exec(
+      "CREATE TABLE sessions (id TEXT PRIMARY KEY, source TEXT, title TEXT, started_at REAL, ended_at REAL)",
+    );
+    partial.prepare("INSERT INTO sessions (id) VALUES ('s1')").run();
+    partial.close();
+
+    const adapter = new HermesAgentAdapter({ dbPath: join(tmp, "partial.db") });
+    try {
+      expect(await adapter.parseSession("s1")).toBeNull();
+    } finally {
+      await adapter.close();
+    }
   });
 });
