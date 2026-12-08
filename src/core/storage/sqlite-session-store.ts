@@ -50,6 +50,7 @@ import type { ActionOverlay } from "@core/actions/overlay.js";
 import type { Fact } from "@shared/types.js";
 import { runMigrations } from "./migrate.js";
 import { SqliteFactStore } from "./sqlite-fact-store.js";
+import type { SqliteWriteWorker } from "./sqlite-write-worker.js";
 import { tokenize } from "@core/recall/tokenize.js";
 import { chunkSessionText } from "@core/embedding/chunk-body.js";
 import { MAX_CHUNK_EMBED_ATTEMPTS, type ChunkRef, type StuckChunk } from "@core/embedding/chunk-retry.js";
@@ -282,6 +283,11 @@ export class SqliteSessionStore implements SessionStore {
    *  SqliteStorage.create for file-backed handles; unset keeps the one-shot
    *  worker (`:memory:`/anonymous keep the inline read). */
   readPool?: SqliteReadPool | undefined;
+
+  /** T3401 single writer worker owning the insertSession write txn. Wired by
+   *  SqliteStorage.create for file-backed handles; unset keeps the inline
+   *  txn. The loop must never block on disk, so production always wires it. */
+  writeWorker?: SqliteWriteWorker | undefined;
   // Keyed by tenantId — a single-tenant Map entry today (DEFAULT_TEAM_ID),
   // but the overlay's content is tenant-scoped (program spec §4.6 hardening
   // 1) and must never bleed across tenants once M3 adds real multi-tenant
@@ -456,190 +462,52 @@ export class SqliteSessionStore implements SessionStore {
     record = { ...record, body: record.body === null ? null : persistedText(record.body) };
     const db = this.db;
     const localLesson = record.runtime === NXTLOGS_LESSON_RUNTIME;
-    // T3367: the ingest write path runs as phased transactions with a loop
-    // turn between phases, so no single synchronous slice exceeds 250ms on a
-    // large corpus. The phase runner takes the pre-resolved origin as a
-    // parameter so the disabled/no-directory lane commits synchronously with
-    // zero awaits before it — exactly the old ordering. The enabled lane
-    // serializes preflight+commit per session below. The session row and its
-    // facts commit atomically (the source-anchor contract: row+facts roll
-    // back together); markers/entities/edges/properties are idempotent
-    // replaces, so a mid-sequence throw is recorded as a storage failure and
-    // retried next tick with re-ingest repairing partial state.
+    // Single atomic transaction for the whole insert (T3367 review: row+facts
+    // stay atomic — a later-phase failure must never leave a committed partial
+    // session). The txn runs inline on this connection, or on the T3401 writer
+    // worker's connection when one is wired (production): the worker executes
+    // the same runInsertTxn below, so the loop never blocks on disk no matter
+    // what the txn costs (cold cache, checkpoint, merge, contention).
     const seg = <R>(label: string, fn: () => R): R =>
       timeSyncSlice("ingest", label, fn, {
         ...timing,
         thresholdMs: timing?.thresholdMs ?? INGEST_SEGMENT_THRESHOLD_MS,
       });
-    // Single atomic transaction for the whole insert: session row (+FTS
-    // trigger), markers, entities, edges, properties and facts commit or roll
-    // back together (source-anchor contract). One sync-slice line names the
-    // txn when it crosses 100ms; phased commits left partial sessions that
-    // no retry would repair.
-    const runTxn = (propertyOrigin: ResolvedRepositoryOrigin) =>
-      seg("insert-session", () =>
-        db.transaction((): void => {
-          const result = db.prepare(`
-            INSERT INTO sessions (
-              id, runtime, runtime_session_id, started_at, ended_at, duration_min,
-              label, summary, body, body_version, status,
-              transcript_kind, transcript_path, transcript_offset, transcript_length,
-              classifier_provider, classifier_model, classifier_confidence,
-              scope, agent_persona, parent_session_id,
-              primary_model, total_tokens, skill, tenant_id
-            ) VALUES (@id, @runtime, @runtimeSessionId, @startedAt, @endedAt, @durationMin,
-              @label, @summary, @body, @bodyVersion, @status,
-              @transcriptKind, @transcriptPath, @transcriptOffset, @transcriptLength,
-              @classifierProvider, @classifierModel, @classifierConfidence,
-              @scope, @agentPersona, @parentSessionId,
-              @primaryModel, @totalTokens, @skill, @tenantId)
-            ON CONFLICT(id) ${localLesson ? "DO NOTHING" : `DO UPDATE SET
-              ended_at = excluded.ended_at,
-              duration_min = excluded.duration_min,
-              label = excluded.label,
-              summary = excluded.summary,
-              body = excluded.body,
-              body_version = excluded.body_version,
-              status = excluded.status,
-              classifier_provider = excluded.classifier_provider,
-              classifier_model = excluded.classifier_model,
-              classifier_confidence = excluded.classifier_confidence,
-              scope = COALESCE(excluded.scope, scope),
-              agent_persona = COALESCE(excluded.agent_persona, agent_persona),
-              parent_session_id = COALESCE(excluded.parent_session_id, parent_session_id),
-              primary_model = COALESCE(excluded.primary_model, primary_model),
-              total_tokens = COALESCE(excluded.total_tokens, total_tokens),
-              skill = COALESCE(excluded.skill, skill),
-              updated_at = datetime('now')`}
-          `).run({
-            id: record.id,
-            runtime: record.runtime,
-            runtimeSessionId: record.runtimeSessionId,
-            startedAt: record.startedAt,
-            endedAt: record.endedAt,
-            durationMin: record.durationMin,
-            label: record.label,
-            summary: record.summary,
-            body: record.body,
-            bodyVersion: record.body === null ? null : bodyVersion(record.body),
-            status: record.status === "idle" ? "active" : record.status,
-            transcriptKind: record.transcriptKind,
-            transcriptPath: record.transcriptPath,
-            transcriptOffset: record.transcriptOffset,
-            transcriptLength: record.transcriptLength,
-            classifierProvider: record.classifier?.provider ?? null,
-            classifierModel: record.classifier?.model ?? null,
-            classifierConfidence: record.classifier?.confidence ?? null,
-            scope: record.scope,
-            agentPersona: record.agentPersona ?? null,
-            parentSessionId: record.parentSessionId ?? null,
-            primaryModel: record.primaryModel ?? null,
-            totalTokens: record.totalTokens ?? null,
-            skill: record.skill ?? null,
-            tenantId,
-          });
-          if (result.changes === 0) return;
-          if (factSink !== null) {
-            factSink.factStore.ingestSessionFactsInTxn(tenantId, record.id, factSink.facts, record.scope);
-          }
-          db.prepare("DELETE FROM markers WHERE session_id = ?").run(record.id);
-          const markerStmt = db.prepare(
-            "INSERT INTO markers (session_id, kind, text, position) VALUES (?, ?, ?, ?)",
-          );
-          record.decisions.forEach((d, i) => markerStmt.run(record.id, "decision", d.trim(), i));
-          record.openQuestions.forEach((q, i) => markerStmt.run(record.id, "open", q.trim(), i));
-          // Replace entity-link semantics: delete the session's existing links, then
-          // re-insert for the new entity list. Without this, nlm reprocess amplifies
-          // stale links (INSERT OR IGNORE keeps dropped entities forever) and
-          // double-counts session_count on every re-ingest pass.
-          const rawNewEntities = [...new Set(record.entities.map((e) => e.trim()).filter(Boolean))];
-          // Resolve each extracted entity through entity_variants so merged surface
-          // forms bind to the canonical instead of resurrecting the retired source.
-          const variantTc = tenantClause(tenantId);
-          const resolveVariant = db.prepare<unknown[], { canonical: string }>(
-            `SELECT canonical FROM entity_variants WHERE ${variantTc.sql} AND variant = ?`,
-          );
-          const newEntities = rawNewEntities.map((name) => resolveVariant.get(variantTc.param, name)?.canonical ?? name);
-          const oldEntityTc = tenantClause(tenantId);
-          const oldEntityRows = db
-            .prepare<unknown[], { entity_canonical: string }>(
-              `SELECT entity_canonical FROM session_entities WHERE ${oldEntityTc.sql} AND session_id = ?`,
-            )
-            .all(oldEntityTc.param, record.id);
-          const oldEntities = new Set(oldEntityRows.map((r) => r.entity_canonical));
-
-          const deleteEntTc = tenantClause(tenantId);
-          db.prepare(`DELETE FROM session_entities WHERE ${deleteEntTc.sql} AND session_id = ?`).run(deleteEntTc.param, record.id);
-
-          const insertEnt = db.prepare(`
-            INSERT OR IGNORE INTO entities
-              (tenant_id, canonical, type, status, source, first_seen_session, last_seen_session, session_count)
-            VALUES (?, ?, 'candidate', 'candidate', 'auto-detected', ?, ?, 0)
-          `);
-          const touchLastSeenTc = tenantClause(tenantId);
-          const touchLastSeen = db.prepare(
-            `UPDATE entities SET last_seen_session = ?, updated_at = datetime('now') WHERE ${touchLastSeenTc.sql} AND canonical = ?`,
-          );
-          const linkEnt = db.prepare(
-            "INSERT INTO session_entities (tenant_id, session_id, entity_canonical) VALUES (?, ?, ?)",
-          );
-          for (const name of newEntities) {
-            insertEnt.run(tenantId, name, record.id, record.id);
-            // Update last_seen for entities newly added to this session; matches prior touch semantics.
-            if (!oldEntities.has(name)) {
-              touchLastSeen.run(record.id, tenantId, name);
-            }
-            linkEnt.run(tenantId, record.id, name);
-          }
-
-          // Recompute session_count exactly for every entity in (old union new) so
-          // counts reflect reality regardless of prior drift.
-          const recomputeInnerTc = tenantClause(tenantId);
-          const recomputeOuterTc = tenantClause(tenantId);
-          const recomputeCount = db.prepare(
-            `UPDATE entities SET session_count = (SELECT COUNT(*) FROM session_entities WHERE ${recomputeInnerTc.sql} AND entity_canonical = ?), updated_at = datetime('now') WHERE ${recomputeOuterTc.sql} AND canonical = ?`,
-          );
-          for (const name of new Set([...oldEntities, ...newEntities])) {
-            recomputeCount.run(tenantId, name, tenantId, name);
-          }
-          if (supersedes && supersedes.priorSessionId !== record.id) {
-            const predecessorStatus = supersedes.kind === "replaces" ? "replaced" : "superseded";
-            db.prepare(
-              `INSERT OR IGNORE INTO session_edges (from_session, to_session, kind)
-               VALUES (?, ?, ?)`,
-            ).run(record.id, supersedes.priorSessionId, supersedes.kind);
-            const predStatusTc = tenantClause(tenantId);
-            db.prepare(
-              `UPDATE sessions SET status = ?, updated_at = datetime('now') WHERE id = ? AND ${predStatusTc.sql}`,
-            ).run(predecessorStatus, supersedes.priorSessionId, predStatusTc.param);
-          } else {
-            const priorId = findContinuesPredecessor(db, tenantId, record.id, record.entities);
-            if (priorId !== null) {
-              db.prepare(
-                `INSERT OR IGNORE INTO session_edges (from_session, to_session, kind)
-                 VALUES (?, ?, 'continues')`,
-              ).run(record.id, priorId);
-            }
-          }
-          new SqlitePropertyStore(this.db).attributeSession(tenantId, record, propertyOrigin);
-        })());
+    // Route the atomic write txn: writer worker when wired, inline otherwise.
+    // The disabled/no-directory lane commits with zero awaits before it —
+    // exactly the old ordering; the enabled lane serializes per session below.
+    const runInsert = async (propertyOrigin: ResolvedRepositoryOrigin): Promise<void> => {
+      if (this.writeWorker) {
+        await this.writeWorker.insertSession({
+          tenantId,
+          record,
+          facts: factSink?.facts ?? null,
+          supersedes,
+          propertyOrigin,
+          durable: localLesson,
+        });
+        return;
+      }
+      this.runInsertTxn(
+        tenantId,
+        record,
+        factSink?.factStore ?? null,
+        factSink?.facts ?? null,
+        supersedes,
+        propertyOrigin,
+        timing,
+        localLesson,
+      );
+    };
     const needsAsync = propertyAssociationsEnabled() && !!record.projectDir && isAbsolute(record.projectDir);
     const key = JSON.stringify([tenantId, record.id]);
     const pending = this.insertChains.get(key);
     if (localLesson) {
-      // The inbox acknowledgement may survive a power loss, so sync its commit
-      // even on installs where SQLite defaults to WAL synchronous=NORMAL.
-      const previousSync = db.pragma("synchronous", { simple: true }) as number;
-      db.pragma("synchronous = FULL");
-      try {
-        runTxn({ origin: null, catalog: null });
-      } finally {
-        db.pragma(`synchronous = ${previousSync}`);
-      }
+      await runInsert({ origin: null, catalog: null });
       return;
     }
     if (!needsAsync && !pending) {
-      runTxn({ origin: null, catalog: null });
+      await runInsert({ origin: null, catalog: null });
     } else {
       const prev = pending ?? Promise.resolve();
       let release!: () => void;
@@ -647,7 +515,7 @@ export class SqliteSessionStore implements SessionStore {
       this.insertChains.set(key, turn);
       try {
         await prev;
-        runTxn(needsAsync
+        await runInsert(needsAsync
           ? await new SqlitePropertyStore(this.db).resolveRepositoryOrigin(tenantId, record.projectDir)
           : { origin: null, catalog: null });
       } finally {
@@ -931,6 +799,196 @@ export class SqliteSessionStore implements SessionStore {
       : this.db.prepare<[string, string], { id: string; started_at: string; body: string | null }>(sql)
           .all(tc.param, filter.cutoff);
     return rows.map((r) => ({ id: r.id, startedAt: r.started_at, body: r.body }));
+  }
+
+  /**
+   * The atomic insert txn: session row (+FTS trigger), markers, entities,
+   * edges, properties and facts commit or roll back together (source-anchor
+   * contract). Runs inline on this connection via insertSession, or on the
+   * T3401 writer worker's connection when one is wired — the worker entry
+   * constructs its own store and calls this same method, so the loop never
+   * blocks on disk no matter what the txn costs. One sync-slice line names
+   * the txn when it crosses the ingest threshold.
+   */
+  runInsertTxn(
+    tenantId: string,
+    record: IngestRecord,
+    factStore: SqliteFactStore | null,
+    facts: readonly Fact[] | null,
+    supersedes: Supersedes | null,
+    propertyOrigin: ResolvedRepositoryOrigin,
+    timing?: SyncSliceTimingOptions,
+    durable = false,
+  ): void {
+    const db = this.db;
+    const localLesson = record.runtime === NXTLOGS_LESSON_RUNTIME;
+    const segTxn = <R>(label: string, fn: () => R): R =>
+      timeSyncSlice("ingest", label, fn, {
+        ...timing,
+        thresholdMs: timing?.thresholdMs ?? INGEST_SEGMENT_THRESHOLD_MS,
+      });
+    const exec = (): void => {
+      segTxn("insert-session", () =>
+        db.transaction((): void => {
+          const result = db.prepare(`
+            INSERT INTO sessions (
+              id, runtime, runtime_session_id, started_at, ended_at, duration_min,
+              label, summary, body, body_version, status,
+              transcript_kind, transcript_path, transcript_offset, transcript_length,
+              classifier_provider, classifier_model, classifier_confidence,
+              scope, agent_persona, parent_session_id,
+              primary_model, total_tokens, skill, tenant_id
+            ) VALUES (@id, @runtime, @runtimeSessionId, @startedAt, @endedAt, @durationMin,
+              @label, @summary, @body, @bodyVersion, @status,
+              @transcriptKind, @transcriptPath, @transcriptOffset, @transcriptLength,
+              @classifierProvider, @classifierModel, @classifierConfidence,
+              @scope, @agentPersona, @parentSessionId,
+              @primaryModel, @totalTokens, @skill, @tenantId)
+            ON CONFLICT(id) ${localLesson ? "DO NOTHING" : `DO UPDATE SET
+              ended_at = excluded.ended_at,
+              duration_min = excluded.duration_min,
+              label = excluded.label,
+              summary = excluded.summary,
+              body = excluded.body,
+              body_version = excluded.body_version,
+              status = excluded.status,
+              classifier_provider = excluded.classifier_provider,
+              classifier_model = excluded.classifier_model,
+              classifier_confidence = excluded.classifier_confidence,
+              scope = COALESCE(excluded.scope, scope),
+              agent_persona = COALESCE(excluded.agent_persona, agent_persona),
+              parent_session_id = COALESCE(excluded.parent_session_id, parent_session_id),
+              primary_model = COALESCE(excluded.primary_model, primary_model),
+              total_tokens = COALESCE(excluded.total_tokens, total_tokens),
+              skill = COALESCE(excluded.skill, skill),
+              updated_at = datetime('now')`}
+          `).run({
+            id: record.id,
+            runtime: record.runtime,
+            runtimeSessionId: record.runtimeSessionId,
+            startedAt: record.startedAt,
+            endedAt: record.endedAt,
+            durationMin: record.durationMin,
+            label: record.label,
+            summary: record.summary,
+            body: record.body,
+            bodyVersion: record.body === null ? null : bodyVersion(record.body),
+            status: record.status === "idle" ? "active" : record.status,
+            transcriptKind: record.transcriptKind,
+            transcriptPath: record.transcriptPath,
+            transcriptOffset: record.transcriptOffset,
+            transcriptLength: record.transcriptLength,
+            classifierProvider: record.classifier?.provider ?? null,
+            classifierModel: record.classifier?.model ?? null,
+            classifierConfidence: record.classifier?.confidence ?? null,
+            scope: record.scope,
+            agentPersona: record.agentPersona ?? null,
+            parentSessionId: record.parentSessionId ?? null,
+            primaryModel: record.primaryModel ?? null,
+            totalTokens: record.totalTokens ?? null,
+            skill: record.skill ?? null,
+            tenantId,
+          });
+          if (result.changes === 0) return;
+          if (factStore !== null && facts !== null) {
+            factStore.ingestSessionFactsInTxn(tenantId, record.id, facts, record.scope);
+          }
+          db.prepare("DELETE FROM markers WHERE session_id = ?").run(record.id);
+          const markerStmt = db.prepare(
+            "INSERT INTO markers (session_id, kind, text, position) VALUES (?, ?, ?, ?)",
+          );
+          record.decisions.forEach((d, i) => markerStmt.run(record.id, "decision", d.trim(), i));
+          record.openQuestions.forEach((q, i) => markerStmt.run(record.id, "open", q.trim(), i));
+          // Replace entity-link semantics: delete the session's existing links, then
+          // re-insert for the new entity list. Without this, nlm reprocess amplifies
+          // stale links (INSERT OR IGNORE keeps dropped entities forever) and
+          // double-counts session_count on every re-ingest pass.
+          const rawNewEntities = [...new Set(record.entities.map((e) => e.trim()).filter(Boolean))];
+          // Resolve each extracted entity through entity_variants so merged surface
+          // forms bind to the canonical instead of resurrecting the retired source.
+          const variantTc = tenantClause(tenantId);
+          const resolveVariant = db.prepare<unknown[], { canonical: string }>(
+            `SELECT canonical FROM entity_variants WHERE ${variantTc.sql} AND variant = ?`,
+          );
+          const newEntities = rawNewEntities.map((name) => resolveVariant.get(variantTc.param, name)?.canonical ?? name);
+          const oldEntityTc = tenantClause(tenantId);
+          const oldEntityRows = db
+            .prepare<unknown[], { entity_canonical: string }>(
+              `SELECT entity_canonical FROM session_entities WHERE ${oldEntityTc.sql} AND session_id = ?`,
+            )
+            .all(oldEntityTc.param, record.id);
+          const oldEntities = new Set(oldEntityRows.map((r) => r.entity_canonical));
+
+          const deleteEntTc = tenantClause(tenantId);
+          db.prepare(`DELETE FROM session_entities WHERE ${deleteEntTc.sql} AND session_id = ?`).run(deleteEntTc.param, record.id);
+
+          const insertEnt = db.prepare(`
+            INSERT OR IGNORE INTO entities
+              (tenant_id, canonical, type, status, source, first_seen_session, last_seen_session, session_count)
+            VALUES (?, ?, 'candidate', 'candidate', 'auto-detected', ?, ?, 0)
+          `);
+          const touchLastSeenTc = tenantClause(tenantId);
+          const touchLastSeen = db.prepare(
+            `UPDATE entities SET last_seen_session = ?, updated_at = datetime('now') WHERE ${touchLastSeenTc.sql} AND canonical = ?`,
+          );
+          const linkEnt = db.prepare(
+            "INSERT INTO session_entities (tenant_id, session_id, entity_canonical) VALUES (?, ?, ?)",
+          );
+          for (const name of newEntities) {
+            insertEnt.run(tenantId, name, record.id, record.id);
+            // Update last_seen for entities newly added to this session; matches prior touch semantics.
+            if (!oldEntities.has(name)) {
+              touchLastSeen.run(record.id, tenantId, name);
+            }
+            linkEnt.run(tenantId, record.id, name);
+          }
+
+          // Recompute session_count exactly for every entity in (old union new) so
+          // counts reflect reality regardless of prior drift.
+          const recomputeInnerTc = tenantClause(tenantId);
+          const recomputeOuterTc = tenantClause(tenantId);
+          const recomputeCount = db.prepare(
+            `UPDATE entities SET session_count = (SELECT COUNT(*) FROM session_entities WHERE ${recomputeInnerTc.sql} AND entity_canonical = ?), updated_at = datetime('now') WHERE ${recomputeOuterTc.sql} AND canonical = ?`,
+          );
+          for (const name of new Set([...oldEntities, ...newEntities])) {
+            recomputeCount.run(tenantId, name, tenantId, name);
+          }
+          if (supersedes && supersedes.priorSessionId !== record.id) {
+            const predecessorStatus = supersedes.kind === "replaces" ? "replaced" : "superseded";
+            db.prepare(
+              `INSERT OR IGNORE INTO session_edges (from_session, to_session, kind)
+               VALUES (?, ?, ?)`,
+            ).run(record.id, supersedes.priorSessionId, supersedes.kind);
+            const predStatusTc = tenantClause(tenantId);
+            db.prepare(
+              `UPDATE sessions SET status = ?, updated_at = datetime('now') WHERE id = ? AND ${predStatusTc.sql}`,
+            ).run(predecessorStatus, supersedes.priorSessionId, predStatusTc.param);
+          } else {
+            const priorId = findContinuesPredecessor(db, tenantId, record.id, record.entities);
+            if (priorId !== null) {
+              db.prepare(
+                `INSERT OR IGNORE INTO session_edges (from_session, to_session, kind)
+                 VALUES (?, ?, 'continues')`,
+              ).run(record.id, priorId);
+            }
+          }
+          new SqlitePropertyStore(this.db).attributeSession(tenantId, record, propertyOrigin);
+        })(),
+      );
+    };
+    if (!durable) {
+      exec();
+      return;
+    }
+    // The inbox acknowledgement may survive a power loss, so sync its commit
+    // even on installs where SQLite defaults to WAL synchronous=NORMAL.
+    const previousSync = db.pragma("synchronous", { simple: true }) as number;
+    db.pragma("synchronous = FULL");
+    try {
+      exec();
+    } finally {
+      db.pragma(`synchronous = ${previousSync}`);
+    }
   }
 
   /**

@@ -1,6 +1,7 @@
 import { SqlitePropertyStore } from "./sqlite-property-store.js";
 import { SqliteNxtosSessionStartStore } from "./sqlite-nxtos-session-start-store.js";
 import { SqliteReadPool } from "./sqlite-read-pool.js";
+import { SqliteWriteWorker } from "./sqlite-write-worker.js";
 import { SqliteSemanticReader } from "./sqlite-semantic-reader.js";
 import { fileBackedDbPath } from "./one-shot-worker.js";
 /**
@@ -111,6 +112,11 @@ export class SqliteStorage implements Storage {
     const dbPath = fileBackedDbPath(db);
     const readPool = dbPath === null ? undefined : new SqliteReadPool(dbPath);
     sessions.readPool = readPool;
+    // T3401: the insertSession txn runs on a single writer worker thread so
+    // the loop never blocks on disk. Lazy boot on the first write; closed
+    // with the storage. Only file-backed handles get one.
+    const writeWorker = dbPath === null ? undefined : new SqliteWriteWorker(dbPath, opts.migrationsDir);
+    sessions.writeWorker = writeWorker;
     const facts = new SqliteFactStore(db, reader);
     facts.readPool = readPool;
     const signals = new SqliteSignalStore(db);
@@ -140,11 +146,19 @@ export class SqliteStorage implements Storage {
     } catch (e) {
       console.warn(`[nlm] read pool warmup failed, continuing with lazy workers: ${e instanceof Error ? e.message : String(e)}`);
     }
+    // Boot the writer worker now so the first insert never pays thread
+    // startup inside its 250ms slice. Best-effort like the read pool.
+    try {
+      await this.sessions.writeWorker?.warmup();
+    } catch (e) {
+      console.warn(`[nlm] write worker warmup failed, continuing with lazy boot: ${e instanceof Error ? e.message : String(e)}`);
+    }
   }
 
   async close(): Promise<void> {
     await this.sessions.semanticReader?.close();
     await this.sessions.readPool?.close();
+    await this.sessions.writeWorker?.close();
     this.sessions.close();
   }
 
