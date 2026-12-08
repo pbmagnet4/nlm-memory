@@ -253,8 +253,19 @@ export function createActiveJobSet(): ActiveJobSet {
       return readActive();
     },
     activeDuring(blockStartMs: number, blockEndMs: number): readonly string[] {
-      const names = [...readActive()];
-      const seen = new Set<string>(counts.keys());
+      // A live run counts only when it started at/before the window end —
+      // periodic names get reused, so seeding every open name would blame a
+      // run that began after the block. Closed runs are tested independently:
+      // a name can have both an overlapping past run and a live run that
+      // started too late, and the past run still counts.
+      const names: string[] = [];
+      const seen = new Set<string>();
+      for (const [name, n] of counts) {
+        if ((openEnteredAt.get(name) ?? Number.NEGATIVE_INFINITY) <= blockEndMs) {
+          seen.add(name);
+          names.push(n > 1 ? `${name} x${n}` : name);
+        }
+      }
       for (const iv of intervals) {
         if (seen.has(iv.name)) continue;
         if (iv.enterMs <= blockEndMs && iv.releaseMs >= blockStartMs) {
