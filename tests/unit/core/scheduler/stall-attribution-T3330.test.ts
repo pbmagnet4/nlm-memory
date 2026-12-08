@@ -2,7 +2,13 @@ import { describe, expect, it, beforeEach, afterEach } from "vitest";
 import { mkdtempSync, rmSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { startLoopLagMonitor } from "../../../../src/core/scheduler/loop-monitor.js";
+import {
+  MAX_TRACKED_INTERVALS,
+  createActiveJobSet,
+  defaultActiveJobSet,
+  startLoopLagMonitor,
+  withActiveJob,
+} from "../../../../src/core/scheduler/loop-monitor.js";
 import { createSloMetricsStore } from "../../../../src/core/health/slo-metrics.js";
 import { sqliteCacheSizeKb } from "../../../../src/core/storage/sqlite-cache.js";
 
@@ -15,22 +21,77 @@ const blockMs = (ms: number) => {
 };
 
 describe("T3330 stall attribution reaches the observer", () => {
-  it("onStallObserved receives the active-job snapshot", async () => {
-    const seen: Array<readonly string[]> = [];
+  it("attributes a real synchronous block via the real active-job set (no stubs)", async () => {
+    // Regression shape for the review finding: a job that blocks and settles
+    // synchronously releases its name in an `await` microtask, before the
+    // sampler's setInterval callback reads the set. Reading the set after the
+    // block yields [] and the stall persists unattributed.
+    expect(defaultActiveJobSet.active()).toEqual([]);
+    const seen: Array<{ ms: number; jobs: readonly string[] }> = [];
+    const lines: string[] = [];
     const monitor = startLoopLagMonitor({
-      logger: () => {},
+      logger: (msg) => lines.push(msg),
       autoStart: false,
       resolutionMs: 5,
       stallThresholdMs: 40,
       stallObserveMs: 30,
-      activeJobs: () => ["wal-checkpoint"],
-      onStallObserved: (_ms, jobs) => seen.push([...jobs]),
+      onStallObserved: (ms, jobs) => seen.push({ ms, jobs: [...jobs] }),
     });
-    blockMs(80);
+    await withActiveJob("wal-checkpoint", () => {
+      blockMs(80);
+    });
     await sleep(40);
     monitor.stop();
+    expect(defaultActiveJobSet.active()).toEqual([]);
     expect(seen.length).toBeGreaterThanOrEqual(1);
-    expect(seen[0]).toEqual(["wal-checkpoint"]);
+    expect(seen[0]!.jobs).toContain("wal-checkpoint");
+    // The stall line and the persisted record are built from one snapshot, so
+    // the two paths cannot disagree.
+    const stallLine = lines.find((l) => l.includes("[loop] stall"));
+    expect(stallLine).toBeDefined();
+    expect(stallLine!.split("during: ")[1]!.split(", ")).toEqual([...seen[0]!.jobs]);
+  });
+});
+
+describe("T3330 round 2: bounded intervals, overlap window, one lookup path", () => {
+  it("bounds the interval history no matter how many distinct names release", () => {
+    const set = createActiveJobSet();
+    const total = MAX_TRACKED_INTERVALS + 100;
+    for (let i = 0; i < total; i++) {
+      const leave = set.enter(`http GET /api/session/ses_${i}`);
+      leave();
+    }
+    const names = set.activeDuring(0, performance.now());
+    expect(names.length).toBeLessThanOrEqual(MAX_TRACKED_INTERVALS);
+    expect(names).toContain(`http GET /api/session/ses_${total - 1}`);
+    expect(names).not.toContain("http GET /api/session/ses_0");
+  });
+
+  it("excludes a job whose interval ended before the block window", async () => {
+    const set = createActiveJobSet();
+    const leaveBlocker = set.enter("scheduler-tick");
+    const leaveQuick = set.enter("quick-job");
+    await sleep(10);
+    leaveQuick();
+    // A block window starting strictly after quick-job's release: it never
+    // overlapped the block even though a post-block live-set read would miss
+    // nothing either way — the interval, not the read timing, decides.
+    const blockStart = performance.now() + 50;
+    const names = set.activeDuring(blockStart, blockStart + 80);
+    leaveBlocker();
+    expect(names).toContain("scheduler-tick");
+    expect(names).not.toContain("quick-job");
+  });
+
+  it("keeps a job whose interval overlaps the block even after it settles", () => {
+    const set = createActiveJobSet();
+    const now = performance.now();
+    const leave = set.enter("wal-checkpoint");
+    leave();
+    // Released "now": overlapping any window that covers the release instant.
+    expect(set.activeDuring(now - 1_000, now + 1_000)).toContain("wal-checkpoint");
+    // ...but not a window strictly after it.
+    expect(set.activeDuring(now + 60_000, now + 60_080)).not.toContain("wal-checkpoint");
   });
 });
 

@@ -48,6 +48,14 @@
 
 import { monitorEventLoopDelay, performance } from "node:perf_hooks";
 
+/** Cap on retained [enter, release] job intervals. Oldest-first eviction keeps
+ *  the intervals nearest any stall; memory stays O(cap) no matter how many
+ *  distinct job names (e.g. concrete HTTP paths) ever release. */
+export const MAX_TRACKED_INTERVALS = 256;
+/** Intervals released longer ago are pruned on insert — far older than any
+ *  block the sampler can ask about (single blocks top out at tens of seconds). */
+export const TRACKED_INTERVAL_RETAIN_MS = 5 * 60_000;
+
 /** A single synchronous slice this long is worth a log line. Below it a hook
  *  with a 4s budget still gets its answer; above it prompt-recall starts
  *  racing the deadline. */
@@ -96,7 +104,13 @@ export type SyncSliceProbeFactory = () => SyncSliceProbe;
  *  than whatever is running five minutes later. */
 function createOverrunSampler(
   resolutionMs: number,
-  opts: { readonly blockThresholdMs?: number; readonly onBlock?: (blockMs: number) => void } = {},
+  opts: {
+    readonly blockThresholdMs?: number;
+    /** `blockStartMs` is the sampler-clock estimate of when the block began
+     *  (the missed tick's nominal time), so the caller can ask who was on the
+     *  loop *during* the block rather than after it settled. */
+    readonly onBlock?: (blockMs: number, blockStartMs: number) => void;
+  } = {},
 ) {
   let prev = performance.now();
   let maxOverrun = 0;
@@ -107,9 +121,10 @@ function createOverrunSampler(
     const now = performance.now();
     const overrun = now - prev - resolutionMs;
     if (overrun > maxOverrun) maxOverrun = overrun;
+    const blockStartMs = prev + resolutionMs;
     prev = now;
     const threshold = opts.blockThresholdMs;
-    if (opts.onBlock && threshold !== undefined && overrun > threshold) opts.onBlock(overrun);
+    if (opts.onBlock && threshold !== undefined && overrun > threshold) opts.onBlock(overrun, blockStartMs);
   }, resolutionMs);
   timer.unref?.();
   return {
@@ -175,16 +190,46 @@ export interface ActiveJobSet {
   enter(name: string): () => void;
   /** Active names in first-entered order, e.g. `["scheduler-tick", "alert-health x2"]`. */
   active(): readonly string[];
+  /** Names whose [enter, release] interval overlaps the window (sampler clock),
+   *  oldest-first; still-open jobs count as released at +Infinity. A job that
+   *  blocks and settles synchronously releases in an `await` microtask before
+   *  the sampler's next macrotask, so a post-block `active()` read misses it —
+   *  the interval keeps it attributable. A job that finished entirely before
+   *  the window is excluded, so idle-gap completions are never named. */
+  activeDuring(blockStartMs: number, blockEndMs: number): readonly string[];
   /** Number of active entries (names × counts) — for tests. */
   get size(): number;
+}
+
+interface TrackedInterval {
+  readonly name: string;
+  readonly enterMs: number;
+  readonly releaseMs: number;
 }
 
 export function createActiveJobSet(): ActiveJobSet {
   // Map preserves insertion order, so `active()` reads oldest-first: the job
   // that has been running longest is the more likely author of a long block.
   const counts = new Map<string, number>();
+  // Open-run enter times, sampler clock; release closes the run into the
+  // bounded ring below (earliest opener wins on overlap).
+  const openEnteredAt = new Map<string, number>();
+  // Closed [enter, release] intervals in release order. Pruned by age on
+  // insert and hard-capped with oldest-first eviction, so a flood of distinct
+  // names (concrete HTTP paths) cannot grow memory or evict recent history.
+  let intervals: TrackedInterval[] = [];
+  const readActive = (): readonly string[] =>
+    [...counts].map(([name, n]) => (n > 1 ? `${name} x${n}` : name));
+  const prune = (nowMs: number): void => {
+    const cutoff = nowMs - TRACKED_INTERVAL_RETAIN_MS;
+    let drop = 0;
+    while (drop < intervals.length && intervals[drop]!.releaseMs < cutoff) drop += 1;
+    if (drop > 0) intervals = intervals.slice(drop);
+    if (intervals.length > MAX_TRACKED_INTERVALS) intervals = intervals.slice(intervals.length - MAX_TRACKED_INTERVALS);
+  };
   return {
     enter(name: string): () => void {
+      if (!counts.has(name)) openEnteredAt.set(name, performance.now());
       counts.set(name, (counts.get(name) ?? 0) + 1);
       let released = false;
       return () => {
@@ -193,12 +238,31 @@ export function createActiveJobSet(): ActiveJobSet {
         if (released) return;
         released = true;
         const left = (counts.get(name) ?? 0) - 1;
-        if (left > 0) counts.set(name, left);
-        else counts.delete(name);
+        if (left > 0) {
+          counts.set(name, left);
+          return;
+        }
+        counts.delete(name);
+        const releaseMs = performance.now();
+        intervals.push({ name, enterMs: openEnteredAt.get(name) ?? releaseMs, releaseMs });
+        openEnteredAt.delete(name);
+        prune(releaseMs);
       };
     },
     active(): readonly string[] {
-      return [...counts].map(([name, n]) => (n > 1 ? `${name} x${n}` : name));
+      return readActive();
+    },
+    activeDuring(blockStartMs: number, blockEndMs: number): readonly string[] {
+      const names = [...readActive()];
+      const seen = new Set<string>(counts.keys());
+      for (const iv of intervals) {
+        if (seen.has(iv.name)) continue;
+        if (iv.enterMs <= blockEndMs && iv.releaseMs >= blockStartMs) {
+          seen.add(iv.name);
+          names.push(iv.name);
+        }
+      }
+      return names;
     },
     get size(): number {
       let total = 0;
@@ -237,8 +301,11 @@ export type JobLabel = string;
 
 /** One stall attribution. The line names the worst block per window. */
 export interface StallAttributor {
-  /** Feed one observed synchronous block. True when it produced a log line. */
-  observe(blockMs: number): boolean;
+  /** Feed one observed synchronous block with the names that were on the loop
+   *  *during* it (a synchronously-settled job is already released when the
+   *  sampler callback runs, so the caller snapshots the window — see
+   *  `ActiveJobSet.activeDuring`). True when it produced a log line. */
+  observe(blockMs: number, jobs: readonly string[]): boolean;
   /** Longest block attributed since the last `reset` (0 when none). */
   readonly attributedMs: number;
   /** Start a new window (keeps the threshold and logger). */
@@ -249,8 +316,6 @@ export interface StallAttributorOptions {
   readonly logger: (msg: string) => void;
   /** Blocks under this length are not attributed. */
   readonly thresholdMs?: number;
-  /** Jobs to name. Defaults to the process-wide set. */
-  readonly activeJobs?: () => readonly string[];
 }
 
 /**
@@ -263,13 +328,11 @@ export interface StallAttributorOptions {
  */
 export function createStallAttributor(opts: StallAttributorOptions): StallAttributor {
   const thresholdMs = opts.thresholdMs ?? DEFAULT_STALL_MS;
-  const getJobs = opts.activeJobs ?? (() => defaultActiveJobSet.active());
   let attributedMs = 0;
   return {
-    observe(blockMs: number): boolean {
+    observe(blockMs: number, jobs: readonly string[]): boolean {
       if (blockMs < thresholdMs || blockMs <= attributedMs) return false;
       attributedMs = blockMs;
-      const jobs = getJobs();
       opts.logger(
         `[loop] stall ${roundMs(blockMs)}ms during: ${jobs.length > 0 ? jobs.join(", ") : UNTRACKED_JOBS_LABEL}`,
       );
@@ -475,7 +538,6 @@ export function startLoopLagMonitor(opts: LoopLagMonitorOptions = {}): LoopLagMo
       : createStallAttributor({
           logger,
           thresholdMs: opts.stallThresholdMs ?? DEFAULT_STALL_MS,
-          ...(opts.activeJobs ? { activeJobs: opts.activeJobs } : {}),
         });
   const maxSampler = createOverrunSampler(resolutionMs, (() => {
     const stallThreshold = opts.stallThresholdMs ?? DEFAULT_STALL_MS;
@@ -490,12 +552,17 @@ export function startLoopLagMonitor(opts: LoopLagMonitorOptions = {}): LoopLagMo
     );
     return {
       blockThresholdMs: fireMs,
-      onBlock: (blockMs: number) => {
-        attributor?.observe(blockMs);
-        if (onStallObserved && blockMs >= observeMs) {
-          const jobs = opts.activeJobs ? opts.activeJobs() : defaultActiveJobSet.active();
-          onStallObserved(blockMs, jobs);
-        }
+      onBlock: (blockMs: number, blockStartMs: number) => {
+        // One snapshot for the stall line and the persisted record, so the
+        // two paths cannot disagree. Stubs read live; the process-wide set
+        // reads the [enter, release] intervals overlapping the block, which
+        // keeps synchronously-settled jobs and drops idle-gap completions.
+        const blockEndMs = performance.now();
+        const jobs = opts.activeJobs
+          ? opts.activeJobs()
+          : defaultActiveJobSet.activeDuring(blockStartMs, blockEndMs);
+        attributor?.observe(blockMs, jobs);
+        if (onStallObserved && blockMs >= observeMs) onStallObserved(blockMs, jobs);
       },
     };
   })());
