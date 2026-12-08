@@ -185,23 +185,17 @@ export class HermesAgentAdapter implements TranscriptAdapter {
   async discover(options?: DiscoverOptions): Promise<ReadonlyArray<string>> {
     if (!existsSync(this.dbPath)) return [];
     try {
-      // Schema probe stays inline (one fast open); the full id scan runs on
-      // a one-shot read-only worker (T3367) so a large remote DB never blocks
-      // the loop inside scheduler-tick or the slo-metrics refresh.
-      let hasSource = false;
-      {
-        let probe: Database.Database | undefined;
-        try {
-          probe = new Database(this.dbPath, { readonly: true });
-          // Older state.db schemas have no `source` column; nothing to filter there.
-          hasSource = probe
-            .prepare<[], { name: string }>("SELECT name FROM pragma_table_info('sessions')")
-            .all()
-            .some((c) => c.name === "source");
-        } finally {
-          probe?.close();
-        }
-      }
+      // Schema probe and id scan both run on the adapter's persistent
+      // read-only worker (T3363 PooledFileReader seam): a large remote DB
+      // never blocks the loop inside scheduler-tick or the slo-metrics
+      // refresh, with no per-call open or spawn cost.
+      const schema = await this.reader.query<{ name: string }>(
+        "SELECT name FROM pragma_table_info('sessions')",
+        [],
+        { label: "hermes-agent discover schema worker" },
+      );
+      // Older state.db schemas have no `source` column; nothing to filter there.
+      const hasSource = schema.some((c) => c.name === "source");
       const clauses: string[] = [];
       const params: (string | number)[] = [];
       if (options?.since) {
@@ -213,8 +207,7 @@ export class HermesAgentAdapter implements TranscriptAdapter {
         params.push(...this.excludeSources);
       }
       const where = clauses.length > 0 ? `WHERE ${clauses.join(" AND ")}` : "";
-      const rows = await queryReadonly<{ id: string }>(
-        this.dbPath,
+      const rows = await this.reader.query<{ id: string }>(
         `SELECT id FROM sessions ${where} ORDER BY started_at ASC`,
         params,
         { label: "hermes-agent discover worker" },
@@ -296,17 +289,16 @@ export class HermesAgentAdapter implements TranscriptAdapter {
     const sessionId = this.sessionIdOf(source);
     if (!existsSync(this.dbPath)) return null;
     try {
-      // Both reads run on one-shot read-only workers (T3367); only the
-      // turn assembly below touches the main thread.
+      // Both reads run on the adapter's persistent read-only worker
+      // (T3363 PooledFileReader seam); only the turn assembly below touches
+      // the main thread.
       const [sessions, messages] = await Promise.all([
-        queryReadonly<SessionRow>(
-          this.dbPath,
+        this.reader.query<SessionRow>(
           `SELECT id, title, started_at, ended_at FROM sessions WHERE id = ?`,
           [sessionId],
           { label: "hermes-agent session worker" },
         ),
-        queryReadonly<MessageRow>(
-          this.dbPath,
+        this.reader.query<MessageRow>(
           `SELECT id, role, content, tool_calls, tool_name, timestamp
            FROM messages WHERE session_id = ? ORDER BY timestamp ASC`,
           [sessionId],

@@ -426,7 +426,11 @@ describe("HermesAgentAdapter off-loop reads (T3367)", () => {
     db.close();
 
     const adapter = new HermesAgentAdapter({ dbPath, excludeSources: ["noisy"] });
-    expect(await adapter.discover()).toEqual([`${dbPath}::s_keep`]);
+    try {
+      expect(await adapter.discover()).toEqual([`${dbPath}::s_keep`]);
+    } finally {
+      await adapter.close();
+    }
   });
 
   it("parseSession reads a many-message session through the worker", async () => {
@@ -443,9 +447,13 @@ describe("HermesAgentAdapter off-loop reads (T3367)", () => {
     db.close();
 
     const adapter = new HermesAgentAdapter({ dbPath });
-    const chunk = await adapter.parseSession("sess_bulk");
-    expect(chunk?.turnCount).toBe(50);
-    expect(chunk?.text).toContain("message 0");
-    expect(chunk?.text).toContain("message 49");
+    try {
+      const chunk = await adapter.parseSession("sess_bulk");
+      expect(chunk?.turnCount).toBe(50);
+      expect(chunk?.text).toContain("message 0");
+      expect(chunk?.text).toContain("message 49");
+    } finally {
+      await adapter.close();
+    }
   });
 });
