@@ -3,6 +3,7 @@ import {
   recallSessionsHandler,
   recallFactsHandler,
   recallContextHandler,
+  recallVoiceHandler,
 } from "../../../src/mcp/server.js";
 
 function sink() {
@@ -92,5 +93,48 @@ describe("T3332 MCP recall_* SLO recording", () => {
     const search = vi.fn().mockResolvedValue({ total: 0, results: [] });
     const res = await recallSessionsHandler({ recall: { search } } as never, "team_local", { query: "x" });
     expect(res.isError).not.toBe(true);
+  });
+
+  it("validation errors are rejected without SLO recording (review 3)", async () => {
+    // A bad query type fails the parse; a bogus cursor fails cursor validation.
+    // Neither executes a search, so neither may be logged as a recall outcome.
+    const badQuery = sink();
+    const search = vi.fn().mockResolvedValue({ total: 0, results: [] });
+    const badRes = await recallSessionsHandler({ recall: { search }, slo: badQuery.slo } as never, "team_local", { query: 12345 as unknown as string });
+    expect(badRes.isError).toBe(true);
+    expect(search).not.toHaveBeenCalled();
+    expect(badQuery.slo.recordRecall).not.toHaveBeenCalled();
+
+    const badCursor = sink();
+    const search2 = vi.fn().mockResolvedValue({ total: 0, results: [] });
+    const cursorRes = await recallSessionsHandler({ recall: { search: search2 }, slo: badCursor.slo } as never, "team_local", { query: "x", cursor: "bogus" });
+    expect(cursorRes.isError).toBe(true);
+    expect(search2).not.toHaveBeenCalled();
+    expect(badCursor.slo.recordRecall).not.toHaveBeenCalled();
+  });
+
+  it("context validation errors are rejected without SLO recording (review 4)", async () => {
+    const { slo } = sink();
+    const store = {
+      getByIds: vi.fn(async () => []),
+      getById: vi.fn(async () => null),
+      resolveSuccessors: vi.fn(async () => new Map()),
+    };
+    const deps = {
+      recall: { search: vi.fn(async () => ({ query: "x", mode: "keyword", results: [], total: 0 })) },
+      factRecall: { search: vi.fn(async () => ({ query: "x", mode: "hybrid", results: [], total: 0 })) },
+      store, slo,
+    };
+    const res = await recallContextHandler(deps as never, "team_local", { query: "x", timeoutMs: 99 });
+    expect(res.isError).toBe(true);
+    expect(deps.recall.search).not.toHaveBeenCalled();
+    expect(slo.recordRecall).not.toHaveBeenCalled();
+  });
+
+  it("voice validation errors are rejected without SLO recording (review 5)", async () => {
+    const { slo } = sink();
+    const res = await recallVoiceHandler({ writingSamples: {}, slo } as never, "team_local", { voice: "", channel: "c", request: "r" });
+    expect(res.isError).toBe(true);
+    expect(slo.recordRecall).not.toHaveBeenCalled();
   });
 });

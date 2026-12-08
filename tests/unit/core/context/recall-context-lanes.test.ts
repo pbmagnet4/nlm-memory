@@ -86,4 +86,84 @@ describe("T3332 lane timeouts", () => {
     expect(result.coverage).toMatchObject({ facts: "unavailable", sessions: "complete" });
     expect(result.sessions.map((s) => s.id)).toEqual(["s1"]);
   });
+
+  it("caps lane budgets at the outer remaining budget after a slow scope phase (review 1)", async () => {
+    // Workstream resolution burns 100 of the 150ms budget. The sessions lane
+    // needs 100ms more: total wall must stay within timeoutMs, so the lane
+    // aborts instead of running to scopeElapsed + laneTimeout.
+    const ws = { id: "ws", label: "Ws", mergedInto: null, status: "active" };
+    const store = {
+      getByIds: vi.fn(async () => [sessionRow()]),
+      getById: vi.fn(async () => ({ ...sessionRow(), body: BODY })),
+      resolveSuccessors: vi.fn(async () => new Map<string, string>()),
+    };
+    const deps = {
+      recall: { search: vi.fn(() => delay({ query: "alpha", mode: "keyword", results: [sessionHit()], total: 1 }, 100)) },
+      factRecall: { search: vi.fn(() => delay({ query: "alpha", mode: "keyword", results: [], total: 0 }, 10)) },
+      workstreams: { store: { listAll: vi.fn(() => delay([ws], 100)) } },
+      store,
+      now: () => Date.now(),
+    };
+    const pending = recallContext("tenant-a",
+      { query: "alpha", mode: "keyword", workstream: "ws", timeoutMs: 150 }, deps as unknown as ContextDeps);
+    await vi.advanceTimersByTimeAsync(160);
+    const result = await pending;
+    expect(result.coverage).toMatchObject({ facts: "complete", sessions: "unavailable" });
+    expect(result.coverage.reasons).toContain("sessions_deadline_or_cancelled");
+    // Flush the orphaned sessions search (it hangs past the lane abort, which
+    // is exactly the shape the lane timeout exists for).
+    await vi.advanceTimersByTimeAsync(100);
+  });
+
+  it("a failed shared embedding is retried by the sibling lane (review 2)", async () => {
+    // Both lanes share one client and one query embedding. The first attempt
+    // fails (facts lane touches the getter first); the memo must not doom the
+    // sessions lane — it retries with its own budget and completes.
+    const vector = new Float32Array(8);
+    const llm = {
+      embed: vi.fn()
+        .mockRejectedValueOnce(new Error("boom"))
+        .mockResolvedValue({ vector, model: "stub" }),
+    };
+    const store = {
+      getByIds: vi.fn(async () => [sessionRow()]),
+      getById: vi.fn(async () => ({ ...sessionRow(), body: BODY })),
+      resolveSuccessors: vi.fn(async () => new Map<string, string>()),
+    };
+    const factHitResult = { query: "alpha", mode: "hybrid", results: [factHit()], total: 1 };
+    const deps = {
+      recall: {
+        embeddingClient: llm,
+        embeddingTimeoutMs: 2000,
+        search: vi.fn(async (_t: string, _q: unknown, o: { queryEmbedding?: Promise<unknown> }) => {
+          await delay(null, 50);
+          try {
+            await o.queryEmbedding;
+          } catch {
+            return { query: "alpha", mode: "hybrid", results: [], total: 0, modeUnavailable: "semantic_unavailable" };
+          }
+          return { query: "alpha", mode: "hybrid", results: [sessionHit()], total: 1 };
+        }),
+      },
+      factRecall: {
+        embeddingClient: llm,
+        search: vi.fn(async (_t: string, _q: unknown, o: { queryEmbedding?: Promise<unknown> }) => {
+          try {
+            await o.queryEmbedding;
+          } catch {
+            return { query: "alpha", mode: "hybrid", results: [], total: 0, modeUnavailable: "semantic_unavailable" };
+          }
+          return factHitResult;
+        }),
+      },
+      store,
+      now: () => Date.now(),
+    };
+    const pending = recallContext("tenant-a",
+      { query: "alpha", mode: "hybrid", timeoutMs: 1500 }, deps as unknown as ContextDeps);
+    await vi.advanceTimersByTimeAsync(100);
+    const result = await pending;
+    expect(llm.embed).toHaveBeenCalledTimes(2);
+    expect(result.coverage).toMatchObject({ facts: "partial", sessions: "complete" });
+  });
 });

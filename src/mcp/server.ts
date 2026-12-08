@@ -236,11 +236,19 @@ export async function recallSessionsHandler(
   input: Partial<RecallToolInput>,
   runtime: string | null = null,
 ): Promise<ToolResult> {
+  // Validation runs before timing starts (T3332 review): a ZodError or a bad
+  // cursor executes no search, so it must not be recorded as a recall outcome.
+  let args: z.output<typeof sessionRecallInput>;
+  let cursor: ReturnType<typeof readRecallCursor>;
+  try {
+    args = sessionRecallInput.parse(input);
+    args.rewrite ??= mcpRewriteDefault();
+    cursor = readRecallCursor(args, tenantId);
+  } catch (e) {
+    return err(e);
+  }
   const startMs = Date.now();
   try {
-    const args = sessionRecallInput.parse(input);
-    args.rewrite ??= mcpRewriteDefault();
-    const cursor = readRecallCursor(args, tenantId);
     const rewrite = args.rewrite;
     const query: RecallQuery = {
       query: args.query,
@@ -481,9 +489,16 @@ const contextInput = z.object({
 export async function recallContextHandler(
   deps: McpDeps, tenantId: string, input: z.input<typeof contextInput>, runtime: string | null = null,
 ): Promise<ToolResult> {
+  // Validation runs before timing starts (T3332 review): malformed input
+  // executes no search, so it must not be recorded as a recall outcome.
+  let args: z.output<typeof contextInput>;
+  try {
+    args = contextInput.parse(input);
+  } catch (e) {
+    return err(e);
+  }
   const startMs = Date.now();
   try {
-    const args = contextInput.parse(input);
     const context = await recallContext(tenantId, { ...args,
       ...(deps.requestContext?.tenantId === tenantId && deps.requestContext.signal ? { signal: deps.requestContext.signal } : {}),
     }, deps);
@@ -794,9 +809,16 @@ export async function recallVoiceHandler(
   if (!deps.writingSamples) {
     return err(new Error("voice recall not wired in this deployment"));
   }
+  // Validation runs before timing starts (T3332 review): malformed input
+  // executes no search, so it must not be recorded as a recall outcome.
+  let args: z.output<typeof recallVoiceInput>;
+  try {
+    args = recallVoiceInput.parse(input);
+  } catch (e) {
+    return err(e);
+  }
   const startMs = Date.now();
   try {
-    const args = recallVoiceInput.parse(input);
     const result = await recallVoice(
       {
         writingSamples: deps.writingSamples,

@@ -165,42 +165,67 @@ export async function recallContext(tenantId: string, input: ContextRequest, dep
     }
     const unique = lookup?.complete === true && lookup.distinctValueCount === 1;
     const client = deps.recall.embeddingClient;
-    // Each lane runs under its own budget with the full timeout: a slow facts
-    // lane (stalled loop, dead embedder) aborts only itself, so the sessions
-    // lane still returns its evidence instead of the whole call degrading.
-    // The overall budget above still bounds the scope/lookup phase and carries
-    // the caller's signal and outer deadline into both lanes.
+    // Each lane runs under its own budget so a slow facts lane (stalled loop,
+    // dead embedder) aborts only itself — but both lanes stay inside the
+    // call's timeoutMs: each lane is capped at what the outer budget still has
+    // left after the scope/lookup phase, and each lane listens to the outer
+    // budget (which already merged the caller's signal and outer deadline).
+    // ScopeElapsed + laneTimeout can therefore never reach ~2x timeoutMs.
     const laneBase = {
       ...(deps.workTracker ? { workTracker: deps.workTracker } : {}),
       ...(scope.status === "all" ? {} : { workstreamIds: scope.workstreamIds }),
     } as const;
-    const laneTimeoutMs = input.timeoutMs ?? 1_500;
-    const factBudget = new RequestBudget(laneTimeoutMs, { ...laneBase,
-      ...(input.signal !== undefined ? { signal: input.signal } : {}),
-      ...(input.deadlineAt !== undefined ? { deadlineAt: input.deadlineAt } : {}),
-      ...(deps.now ? { now: deps.now } : {}) });
-    const sessionBudget = new RequestBudget(laneTimeoutMs, { ...laneBase,
-      ...(input.signal !== undefined ? { signal: input.signal } : {}),
-      ...(input.deadlineAt !== undefined ? { deadlineAt: input.deadlineAt } : {}),
-      ...(deps.now ? { now: deps.now } : {}) });
+    const laneTimeoutMs = Math.max(0, Math.min(input.timeoutMs ?? 1_500, budget.remaining()));
+    const laneParent = {
+      signal: budget.signal, deadlineAt: budget.deadlineAt, now: budget.now,
+    } as const;
+    const factBudget = new RequestBudget(laneTimeoutMs, { ...laneBase, ...laneParent });
+    const sessionBudget = new RequestBudget(laneTimeoutMs, { ...laneBase, ...laneParent });
     // One query embedding per request, shared by both lanes (T1774 pattern).
     // Defined as a per-lane getter over one memo so nothing embeds until the
     // first lane that actually needs it asks, and a unique exact lookup still
-    // embeds zero times.
+    // embeds zero times. The attempt is derived from the requesting lane's
+    // signal/deadline so an outer timer cannot abort an in-budget lane's
+    // embed, and a failed attempt drops the memo so the sibling lane retries
+    // with its own budget (cheap under the breaker) instead of inheriting a
+    // cached rejection.
     const useSharedEmbedding = !exact && (input.mode === "hybrid" || input.mode === "semantic")
       && input.query === input.query.trim() && client !== undefined && client === deps.factRecall?.embeddingClient;
     let sharedEmbedding: ReturnType<typeof embedForRecall> | undefined;
-    const sharedEmbeddingFor = (): ReturnType<typeof embedForRecall> => sharedEmbedding ??= embedForRecall(client!,
-      input.query, { signal: budget.signal, deadlineAt: budget.deadlineAt, now: budget.now,
-        ...(deps.workTracker ? { workTracker: deps.workTracker } : {}) },
-      Math.min(deps.recall.embeddingTimeoutMs, 2_000));
-    const laneOptions = (lane: RequestBudget, partial: Partial<RecallExecutionOptions>): RecallExecutionOptions => ({
-      signal: lane.signal, deadlineAt: lane.deadlineAt, now: lane.now, ...laneBase, ...partial,
-      ...(useSharedEmbedding ? {
-        queryEmbeddingIdentity: { client: client!, text: input.query, kind: "query" as const },
-        get queryEmbedding() { return sharedEmbeddingFor(); },
-      } : {}),
-    });
+    const sharedEmbeddingFor = (lane: RequestBudget): ReturnType<typeof embedForRecall> => {
+      if (!sharedEmbedding) {
+        const started = embedForRecall(client!,
+          input.query, { signal: lane.signal, deadlineAt: lane.deadlineAt, now: lane.now,
+            ...(deps.workTracker ? { workTracker: deps.workTracker } : {}) },
+          Math.min(deps.recall.embeddingTimeoutMs, 2_000));
+        const guarded = started.catch((error: unknown) => {
+          if (sharedEmbedding === guarded) sharedEmbedding = undefined;
+          throw error;
+        });
+        sharedEmbedding = guarded;
+      }
+      return sharedEmbedding;
+    };
+    // NOTE: the shared embedding stays a real getter (defineProperty, not a
+    // spread): spreading would evaluate it once at construction, starting the
+    // embed eagerly and freezing a rejected promise where the sibling lane
+    // must be able to retry.
+    const laneOptions = (lane: RequestBudget, partial: Partial<RecallExecutionOptions>): RecallExecutionOptions => {
+      const opts: RecallExecutionOptions = {
+        signal: lane.signal, deadlineAt: lane.deadlineAt, now: lane.now, ...laneBase, ...partial,
+        ...(useSharedEmbedding ? {
+          queryEmbeddingIdentity: { client: client!, text: input.query, kind: "query" as const },
+        } : {}),
+      };
+      if (useSharedEmbedding) {
+        Object.defineProperty(opts, "queryEmbedding", {
+          enumerable: true,
+          configurable: true,
+          get: () => sharedEmbeddingFor(lane),
+        });
+      }
+      return opts;
+    };
     const factOptions = laneOptions(factBudget, { onPartialFacts: (r) => publishFacts(factBudget, r) });
     const sessionOptions = laneOptions(sessionBudget, { onPartialSessions: (r) => publishSessions(sessionBudget, r) });
     const factLane = async () => {
