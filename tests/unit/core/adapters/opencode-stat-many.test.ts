@@ -68,7 +68,10 @@ describe("OpenCodeAdapter.statMany hardening", () => {
     state.calls = 0;
   });
 
-  afterEach(() => {
+  afterEach(async () => {
+    // The pooled read worker from statMany would otherwise live for the
+    // process (T3363 follow-up).
+    await adapter.close();
     rmSync(dir, { recursive: true, force: true });
   });
 

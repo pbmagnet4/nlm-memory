@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { spawn } from "node:child_process";
@@ -61,6 +61,101 @@ describe("daemon shutdown", () => {
       rmSync(home, { recursive: true, force: true });
     }
   }, 40_000);
+
+  it("exits 0 after a tick that used statMany (adapter reader closed on shutdown)", async () => {
+    const home = mkdtempSync(join(tmpdir(), "nlm-daemon-statmany-"));
+    const database = join(home, "canonical.sqlite");
+    const hermesHome = join(home, "hermes");
+    mkdirSync(hermesHome, { recursive: true });
+    const hourAgo = Date.now() / 1000 - 3600;
+    const hdb = new Database(join(hermesHome, "state.db"));
+    try {
+      hdb.exec(`CREATE TABLE sessions (id TEXT PRIMARY KEY, title TEXT, started_at REAL NOT NULL, ended_at REAL);
+        CREATE TABLE messages (id INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT NOT NULL, role TEXT NOT NULL, content TEXT, tool_calls TEXT, tool_name TEXT, timestamp REAL NOT NULL);`);
+      hdb.prepare("INSERT INTO sessions (id, title, started_at) VALUES ('sess_tick', 't', ?)").run(hourAgo - 60);
+      hdb.prepare("INSERT INTO messages (session_id, role, content, timestamp) VALUES ('sess_tick', 'user', 'sync the profile databases', ?)").run(hourAgo - 30);
+    } finally { hdb.close(); }
+    // Low-confidence payload: the tick takes the recordSkipped path, so no
+    // insert or embeddings are needed — the adapter_state row alone proves a
+    // tick ran statMany (booting the adapter's pooled worker).
+    const classifier = createHttpServer((request, response) => {
+      request.resume();
+      if (request.url?.includes("chat/completions")) {
+        response.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({
+          choices: [{ message: { content: JSON.stringify({
+            label: "synthetic", summary: "synthetic", entities: [], decisions: [], open: [], facts: [], confidence: 0.1,
+          }) } }],
+        }));
+      } else {
+        response.writeHead(404).end();
+      }
+    });
+    await new Promise<void>((resolve) => classifier.listen(0, "127.0.0.1", resolve));
+    const classifierAddress = classifier.address();
+    if (!classifierAddress || typeof classifierAddress === "string") throw new Error("no classifier port");
+    const port = await new Promise<number>((resolve, reject) => {
+      const probe = createTcpServer();
+      probe.once("error", reject);
+      probe.listen(0, "127.0.0.1", () => {
+        const address = probe.address();
+        if (!address || typeof address === "string") return reject(new Error("no daemon port"));
+        probe.close(() => resolve(address.port));
+      });
+    });
+    const child = spawn(process.execPath, ["--import", "tsx", "src/cli/nlm.ts", "start"], {
+      cwd: process.cwd(),
+      env: {
+        PATH: process.env["PATH"], HOME: home, NLM_DB_PATH: database,
+        NLM_PORT: String(port), NLM_MCP_TOKEN: "synthetic-test-token",
+        NLM_CLASSIFIER: "openai", NLM_CLASSIFIER_MODEL: "synthetic",
+        NLM_CLASSIFIER_BASE_URL: `http://127.0.0.1:${classifierAddress.port}/v1`,
+        NLM_OLLAMA_URL: "http://127.0.0.1:9", NLM_LOOP_LOG: "0",
+        NLM_ADAPTERS: "hermes-agent", HERMES_HOME: hermesHome,
+      },
+      stdio: ["ignore", "ignore", "pipe"],
+    });
+    let stderr = "";
+    child.stderr.on("data", (chunk: Buffer) => { stderr += chunk.toString(); });
+    const exited = new Promise<{ code: number | null; signal: NodeJS.Signals | null }>((resolve) => {
+      child.once("exit", (code, signal) => resolve({ code, signal }));
+    });
+    try {
+      const deadline = Date.now() + 20_000;
+      while (!stderr.includes("http listening") && child.exitCode === null && Date.now() < deadline) {
+        await new Promise((resolve) => setTimeout(resolve, 25));
+      }
+      expect(stderr).toContain("http listening");
+      const pollDeadline = Date.now() + 45_000;
+      let sawRow = false;
+      while (!sawRow && Date.now() < pollDeadline) {
+        const probe = new Database(database, { readonly: true });
+        try {
+          sawRow = (probe.prepare(
+            "SELECT COUNT(*) AS n FROM adapter_state WHERE adapter_name = 'hermes-agent'",
+          ).get() as { n: number }).n > 0;
+        } finally { probe.close(); }
+        if (!sawRow) await new Promise((resolve) => setTimeout(resolve, 250));
+      }
+      expect(sawRow).toBe(true);
+      child.kill("SIGTERM");
+      let timeout: ReturnType<typeof setTimeout> | undefined;
+      const result = await Promise.race([
+        exited,
+        new Promise<never>((_, reject) => { timeout = setTimeout(() => reject(new Error("daemon did not exit")), 10_000); }),
+      ]).finally(() => { if (timeout) clearTimeout(timeout); });
+      expect(result).toEqual({ code: 0, signal: null });
+      const db = new Database(database, { readonly: true });
+      try { expect(db.pragma("quick_check", { simple: true })).toBe("ok"); }
+      finally { db.close(); }
+    } finally {
+      if (child.exitCode === null && child.signalCode === null) {
+        child.kill("SIGKILL");
+        await exited;
+      }
+      await new Promise<void>((resolve) => classifier.close(() => resolve()));
+      rmSync(home, { recursive: true, force: true });
+    }
+  }, 120_000);
 
   it("waits for an accepted background ingest before exiting", async () => {
     const home = mkdtempSync(join(tmpdir(), "nlm-daemon-ingest-"));

@@ -333,6 +333,10 @@ describe("HermesAgentAdapter metadata", () => {
 });
 
 describe("HermesAgentAdapter through scanOnce", () => {
+  let adapter: HermesAgentAdapter | undefined;
+  // statMany boots the adapter's pooled read worker; close it so it does
+  // not live for the process (T3363 follow-up).
+  afterEach(async () => { await adapter?.close(); adapter = undefined; });
   it("yields an idle session once, skips it unchanged, and picks it up again when it grows", async () => {
     const hourAgo = Date.now() / 1000 - 3600;
     addSession(db, { id: "sess_scan", startedAt: hourAgo - 60 });
@@ -343,7 +347,7 @@ describe("HermesAgentAdapter through scanOnce", () => {
     const storage = SqliteStorage.create({ dbPath: join(store, "nlm.sqlite"), migrationsDir: MIGRATIONS_DIR });
     await storage.init();
     try {
-      const adapter = new HermesAgentAdapter({ dbPath });
+      adapter = new HermesAgentAdapter({ dbPath });
       const first = await scanOnce(adapter, 15, storage.rawDb(), Date.now(), console.error, undefined, undefined, storage.sessions.readPool);
       expect(first).toHaveLength(1);
       const { chunk, fileSize } = first[0]!;

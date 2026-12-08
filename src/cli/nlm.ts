@@ -1172,6 +1172,7 @@ program
     console.error("  memo sweep: dormant cleanup every 5m (threshold 24h)");
 
     let scheduler: ScanScheduler | undefined;
+    let scheduledAdapters: TranscriptAdapter[] = [];
     let interruptedChild = false;
     let finishStartup!: () => void;
     const startupFinished = new Promise<void>((resolve) => { finishStartup = resolve; });
@@ -1203,7 +1204,18 @@ program
         ]);
         if (interruptedChild) throw new Error("child job interrupted; reconcile state before handoff");
       },
-      closeStorage: () => storage.close(),
+      // T3363 follow-up: adapter pooled readers hold worker threads open, which
+      // kept the event loop alive (and SIGABRTed a teardown) when never
+      // closed. Close them here — the scheduler is already stopped and
+      // drained by this point, and the DB closes right after.
+      // T3363 follow-up: adapter pooled readers hold worker threads open, which
+      // kept the event loop alive (and SIGABRTed a teardown) when never
+      // closed. Close them here — the scheduler is already stopped and
+      // drained by this point, and the DB closes right after.
+      closeStorage: async () => {
+        await Promise.all(scheduledAdapters.map((a) => a.close?.()));
+        await storage.close();
+      },
     }, 30_000);
     const onShutdown = () => {
       void shutdown().then(() => process.exit(0), (error: unknown) => {
@@ -1238,6 +1250,7 @@ program
         }
 
         const adapters = await buildAdapters(sources, DEFAULT_TEAM_ID);
+        scheduledAdapters = adapters;
         if (!workTracker.isAccepting()) {
           // A shutdown requested while adapter discovery was in progress.
         } else if (adapters.length === 0) {
