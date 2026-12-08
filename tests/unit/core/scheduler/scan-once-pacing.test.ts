@@ -178,6 +178,23 @@ describe("scanOnce pacing", () => {
     expect(lines.filter((l) => l.startsWith("[loop] sync scan:adapter_state:"))).toHaveLength(0);
   });
 
+  it("logs a failed statMany batch instead of skipping silently", async () => {
+    const paths = corpus(3);
+    const failing = {
+      ...(listAdapter(paths) as unknown as Record<string, unknown>),
+      name: "busy-adapter",
+      statMany: async (): Promise<never> => {
+        throw new Error("SQLITE_BUSY");
+      },
+    } as unknown as TranscriptAdapter;
+    const logs: string[] = [];
+    const results = await scanOnce(failing, IDLE_MINUTES, db, Date.now(), (m) => logs.push(m));
+    // Every candidate skips this tick (retried next tick), and the tick says so.
+    expect(results).toEqual([]);
+    expect(logs).toHaveLength(1);
+    expect(logs[0]).toBe("[scan] busy-adapter could not stat 3 source(s), skipped this tick: SQLITE_BUSY");
+  });
+
   it("stays silent when loop measurement is off", async () => {
     const lines: string[] = [];
     await scanOnce(listAdapter(corpus(2)), IDLE_MINUTES, db, Date.now(), () => {}, {

@@ -106,6 +106,17 @@ class StatFailures {
     }
   }
 
+  /**
+   * Records a whole-batch stat failure (the T3358 statMany path): every
+   * skipped source counts, and the first error is kept for the end-of-tick
+   * report — a busy-DB or pool hiccup must not skip silently.
+   */
+  recordBatchFailure(skipped: number, error: unknown): void {
+    if (skipped <= 0) return;
+    if (this.count === 0) this.first = error instanceof Error ? error.message : String(error);
+    this.count += skipped;
+  }
+
   report(adapter: TranscriptAdapter, log: (msg: string) => void): void {
     if (this.count > 0) {
       log(`[scan] ${adapter.name} could not stat ${this.count} source(s), skipped this tick: ${this.first}`);
@@ -150,7 +161,8 @@ async function statCandidates(
     let stats: ReadonlyMap<string, SourceStat | null>;
     try {
       stats = await adapter.statMany(candidates);
-    } catch {
+    } catch (e) {
+      failures.recordBatchFailure(candidates.length, e);
       return new Map();
     }
     const out = new Map<string, SourceStat>();

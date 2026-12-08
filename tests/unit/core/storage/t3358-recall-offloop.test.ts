@@ -12,7 +12,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import Database from "better-sqlite3";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { SqliteStorage } from "../../../../src/core/storage/sqlite-storage.js";
 import { keywordSearchOffLoop } from "../../../../src/core/storage/sqlite-fts-offloop.js";
 import { queryDbReadonly } from "../../../../src/core/storage/sqlite-read-offloop.js";
@@ -45,6 +45,23 @@ describe("T3358 recall reads run through the worker path", () => {
   afterEach(async () => {
     await storage.close();
     rmSync(dir, { recursive: true, force: true });
+  });
+
+  it("init succeeds even when pool warmup fails (warmup is best-effort)", async () => {
+    // A worker hiccup at boot (spawn error, DB-open failure, timeout on a
+    // loaded host) must degrade to lazy workers, never fail storage open.
+    const pool = storage.sessions.readPool!;
+    const warmup = vi.spyOn(pool, "warmup").mockRejectedValueOnce(new Error("synthetic spawn failure"));
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      await expect(storage.init()).resolves.toBeUndefined();
+      expect(warmup).toHaveBeenCalledOnce();
+      // The pool still serves afterwards: first recall boots workers lazily.
+      const hits = await storage.sessions.keywordSearch(DEFAULT_TEAM_ID, "pgvector", 10);
+      expect(hits[0]?.sessionId).toBe("s_pg");
+    } finally {
+      warn.mockRestore();
+    }
   });
 
   it("keywordSearch returns the same ranking through the worker", async () => {

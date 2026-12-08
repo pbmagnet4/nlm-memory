@@ -44,6 +44,9 @@ import { durationMinutes, normalizeTimestamp } from "./common.js";
 
 const TOOL_OUTPUT_PREVIEW_CHARS = 240;
 
+/** statMany IN-list ceiling: comfortably under SQLite's host-parameter limit. */
+const OPENCODE_STAT_MANY_CHUNK = 500;
+
 export interface OpenCodeAdapterOptions {
   readonly dbPath?: string;
 }
@@ -428,12 +431,17 @@ export class OpenCodeAdapter implements TranscriptAdapter {
   }
 
   /**
-   * T3358: one off-loop round-trip for the whole pass instead of one
-   * synchronous open per source. Same rows as `stat` (time_updated doubles
-   * as mtime and change marker). Throws when neither table generation
-   * exists, like `stat`.
+   * T3358: batched off-loop round-trips instead of one synchronous open per
+   * source. Same rows as `stat` (time_updated doubles as mtime and change
+   * marker). Throws when neither table generation exists, like `stat`.
+   *
+   * Review hardening: the IN list is chunked (SQLite host-parameter ceiling),
+   * empty input short-circuits with no round-trip, and a failed chunk falls
+   * back to per-source stat for exactly that chunk — one transient worker
+   * hiccup (busy/timeout/queue-full) no longer poisons every source.
    */
   async statMany(sources: ReadonlyArray<string>): Promise<ReadonlyMap<string, SourceStat | null>> {
+    if (sources.length === 0) return new Map();
     if (!existsSync(this.dbPath)) return new Map(sources.map((s) => [s, null]));
     const tables = await queryReadonly<{ name: string }>(
       this.dbPath,
@@ -446,15 +454,37 @@ export class OpenCodeAdapter implements TranscriptAdapter {
     if (table === null) {
       throw new Error(`opencode.db at ${this.dbPath} has neither session_v2 nor session tables`);
     }
-    const ids = sources.map((s) => this.sessionIdOf(s));
-    const rows = await queryReadonly<{ id: string; time_updated: number }>(
-      this.dbPath,
-      `SELECT id, time_updated FROM ${table} WHERE id IN (${ids.map(() => "?").join(",")})`,
-      ids,
-      { label: "opencode statMany worker" },
-    );
-    const byId = new Map(rows.map((r) => [r.id, { mtimeMs: r.time_updated, size: r.time_updated } satisfies SourceStat]));
-    return new Map(sources.map((s) => [s, byId.get(this.sessionIdOf(s)) ?? null]));
+    const out = new Map<string, SourceStat | null>();
+    for (let i = 0; i < sources.length; i += OPENCODE_STAT_MANY_CHUNK) {
+      const chunk = sources.slice(i, i + OPENCODE_STAT_MANY_CHUNK);
+      const ids = chunk.map((s) => this.sessionIdOf(s));
+      let rows: ReadonlyArray<{ id: string; time_updated: number }>;
+      try {
+        rows = await queryReadonly<{ id: string; time_updated: number }>(
+          this.dbPath,
+          `SELECT id, time_updated FROM ${table} WHERE id IN (${ids.map(() => "?").join(",")})`,
+          ids,
+          { label: "opencode statMany worker" },
+        );
+      } catch {
+        // One bad chunk must not poison the pass: stat its sources the old
+        // per-source way. A source that still throws reads as gone (null)
+        // and is retried next tick, like scanOnce's busy-DB skip.
+        for (const s of chunk) {
+          try {
+            out.set(s, this.stat(s));
+          } catch {
+            out.set(s, null);
+          }
+        }
+        continue;
+      }
+      const byId = new Map(
+        rows.map((r) => [r.id, { mtimeMs: r.time_updated, size: r.time_updated } satisfies SourceStat]),
+      );
+      for (const s of chunk) out.set(s, byId.get(this.sessionIdOf(s)) ?? null);
+    }
+    return out;
   }
 
   async parseSession(source: string): Promise<SessionChunk | null> {
