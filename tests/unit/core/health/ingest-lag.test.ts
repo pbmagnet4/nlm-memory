@@ -28,6 +28,7 @@ import {
   createSloMetricsStore,
 } from "../../../../src/core/health/slo-metrics.js";
 import { MAX_CLASSIFY_FAILURES, recordClassified } from "../../../../src/core/scheduler/scan-once.js";
+import { SqliteReadPool } from "../../../../src/core/storage/sqlite-read-pool.js";
 import { SqliteSessionStore } from "../../../../src/core/storage/sqlite-session-store.js";
 
 const HOUR = 3_600_000;
@@ -465,5 +466,22 @@ describe("adapterStateReader", () => {
     expect([...rows.keys()].sort()).toEqual(["/transcripts/a.jsonl", "/transcripts/b.jsonl"]);
     expect(rows.get("/transcripts/a.jsonl")).toEqual({ fileSize: 11, failureCount: 0 });
     expect(lines.filter((l) => l.startsWith("[loop] sync ingest-lag:adapter_state:"))).toHaveLength(0);
+  });
+
+  it("uses the store pool when present with identical rows (T3363)", async () => {
+    const db = sessions.rawDb();
+    recordClassified(db, "claude-code", "/transcripts/a.jsonl", "sess_a", 11);
+    const labels: string[] = [];
+    const pool = new SqliteReadPool(join(storeDir, "t.sqlite"), 1, (label) => labels.push(label));
+    sessions.readPool = pool;
+    try {
+      const rows = await adapterStateReader(sessions, { thresholdMs: 0, logger: () => {} })("claude-code");
+      expect([...rows.keys()]).toEqual(["/transcripts/a.jsonl"]);
+      expect(rows.get("/transcripts/a.jsonl")).toEqual({ fileSize: 11, failureCount: 0 });
+      expect(labels).toEqual(["ingest-lag adapter_state:claude-code worker"]);
+    } finally {
+      await pool.close();
+      sessions.readPool = undefined;
+    }
   });
 });

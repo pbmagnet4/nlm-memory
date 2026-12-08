@@ -32,7 +32,7 @@ import { existsSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import Database from "better-sqlite3";
-import { queryReadonly } from "@core/storage/sqlite-read-offloop.js";
+import { PooledFileReader } from "./pooled-file-reader.js";
 import { StatManyPartialFailure } from "@ports/transcript-adapter.js";
 import type {
   DetectionResult,
@@ -326,9 +326,19 @@ export class OpenCodeAdapter implements TranscriptAdapter {
   readonly transcriptKind = "opencode-sqlite";
 
   private readonly dbPath: string;
+  /**
+   * T3363: one persistent read-only worker for this opencode.db instead of a
+   * one-shot spawn per statMany call (~180ms a spawn; a tick does two). One
+   * slot is enough — statMany runs sequentially per tick. The worker boots
+   * lazily on first query, so adapters whose DB is absent never spawn.
+   * Lifetime is the adapter's (a process singleton in the daemon), same as
+   * the warmed storage pools.
+   */
+  private readonly reader: PooledFileReader;
 
   constructor(opts: OpenCodeAdapterOptions = {}) {
     this.dbPath = opts.dbPath ?? defaultDbPath();
+    this.reader = new PooledFileReader(this.dbPath);
   }
 
   detect(): DetectionResult {
@@ -446,8 +456,7 @@ export class OpenCodeAdapter implements TranscriptAdapter {
   async statMany(sources: ReadonlyArray<string>): Promise<ReadonlyMap<string, SourceStat | null>> {
     if (sources.length === 0) return new Map();
     if (!existsSync(this.dbPath)) return new Map(sources.map((s) => [s, null]));
-    const tables = await queryReadonly<{ name: string }>(
-      this.dbPath,
+    const tables = await this.reader.query<{ name: string }>(
       "SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ('session_v2', 'session')",
       [],
       { label: "opencode statMany tables worker" },
@@ -469,8 +478,7 @@ export class OpenCodeAdapter implements TranscriptAdapter {
       const ids = chunk.map((s) => this.sessionIdOf(s));
       let rows: ReadonlyArray<{ id: string; time_updated: number }>;
       try {
-        rows = await queryReadonly<{ id: string; time_updated: number }>(
-          this.dbPath,
+        rows = await this.reader.query<{ id: string; time_updated: number }>(
           `SELECT id, time_updated FROM ${table} WHERE id IN (${ids.map(() => "?").join(",")})`,
           ids,
           { label: "opencode statMany worker" },

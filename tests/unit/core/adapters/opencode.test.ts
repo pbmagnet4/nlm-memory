@@ -401,13 +401,13 @@ describe("OpenCodeAdapter through scanOnce", () => {
     await storage.init();
     try {
       const adapter = new OpenCodeAdapter({ dbPath });
-      const first = await scanOnce(adapter, 15, storage.rawDb());
+      const first = await scanOnce(adapter, 15, storage.rawDb(), Date.now(), console.error, undefined, undefined, storage.sessions.readPool);
       expect(first).toHaveLength(1);
       const { chunk, fileSize } = first[0]!;
       expect(chunk.sourcePath).toBe(`${dbPath}::sess_scan`);
 
       recordClassified(storage.rawDb(), adapter.name, chunk.sourcePath, chunk.id, fileSize);
-      expect(await scanOnce(adapter, 15, storage.rawDb())).toHaveLength(0);
+      expect(await scanOnce(adapter, 15, storage.rawDb(), Date.now(), console.error, undefined, undefined, storage.sessions.readPool)).toHaveLength(0);
     } finally {
       await storage.close();
       rmSync(store, { recursive: true, force: true });

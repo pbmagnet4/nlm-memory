@@ -11,21 +11,32 @@ import Database from "better-sqlite3";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { StatManyPartialFailure } from "../../../../src/ports/transcript-adapter.js";
 import { OpenCodeAdapter } from "../../../../src/core/adapters/opencode.js";
+import type { ReadOnlyParams } from "../../../../src/core/storage/sqlite-read-offloop.js";
 
 const state = vi.hoisted(() => ({ failInCalls: [] as number[], inCalls: 0, maxInParams: 0, calls: 0 }));
 
-vi.mock("../../../../src/core/storage/sqlite-read-offloop.js", async (importOriginal) => {
-  const mod = await importOriginal<typeof import("../../../../src/core/storage/sqlite-read-offloop.js")>();
+// T3363 moved the transport one layer down (statMany now goes through the
+// adapter's PooledFileReader instead of queryReadonly directly). Observe and
+// fault-inject at the new seam; the chunking and partial-failure contracts
+// under test are unchanged.
+vi.mock("../../../../src/core/adapters/pooled-file-reader.js", async (importOriginal) => {
+  const mod = await importOriginal<typeof import("../../../../src/core/adapters/pooled-file-reader.js")>();
   return {
     ...mod,
-    queryReadonly: async (dbPath: string, sql: string, params: unknown[], opts: unknown) => {
-      state.calls += 1;
-      if (typeof sql === "string" && sql.includes("WHERE id IN")) {
-        state.inCalls += 1;
-        state.maxInParams = Math.max(state.maxInParams, params.length);
-        if (state.failInCalls.includes(state.inCalls)) throw new Error("synthetic worker hiccup");
+    PooledFileReader: class extends mod.PooledFileReader {
+      override async query<T>(
+        sql: string,
+        params: ReadOnlyParams,
+        opts: { label: string; timeoutMs?: number },
+      ): Promise<ReadonlyArray<T>> {
+        state.calls += 1;
+        if (sql.includes("WHERE id IN")) {
+          state.inCalls += 1;
+          state.maxInParams = Math.max(state.maxInParams, params.length);
+          if (state.failInCalls.includes(state.inCalls)) throw new Error("synthetic worker hiccup");
+        }
+        return super.query<T>(sql, params, opts);
       }
-      return mod.queryReadonly(dbPath, sql, params as never, opts as never);
     },
   };
 });
