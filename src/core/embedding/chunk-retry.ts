@@ -106,59 +106,62 @@ export async function sweepChunkEmbeddings(opts: ChunkSweepOptions): Promise<Chu
   let deferred = 0;
   let shed = false;
   let outageStreak = 0;
-  for (const { sessionId, chunkIdx } of due) {
-    const text = await opts.store.chunkText(sessionId, chunkIdx);
-    if (text === null) {
-      // The session was rewritten shorter; there is no such chunk to embed.
-      await opts.store.clearChunkEmbedPending(sessionId, chunkIdx);
-      continue;
-    }
-    if (!tryAcquire()) {
-      shed = true;
-      break;
-    }
-    attempted += 1;
-    try {
-      const { vector } = await opts.embedder.embed(text, "document");
-      // A dropped write means a re-ingest replaced the chunk meanwhile: not a repair, not a failure.
-      if (await opts.store.insertChunkEmbedding(sessionId, chunkIdx, vector, text)) repaired += 1;
-      outageStreak = 0;
-      breaker.success();
-    } catch (err) {
-      const msg = String(err);
-      const at = now();
-      if (isOutageEmbedError(err)) {
-        // Outage: the provider never answered, so the chunk is not at fault.
-        // Defer without spending an attempt; the breaker counts the storm.
-        breaker.failure(msg);
-        failed += 1;
-        deferred += 1;
-        if (opts.store.deferChunkEmbedPending) {
-          await opts.store.deferChunkEmbedPending(sessionId, chunkIdx, msg, at);
-        }
-        outageStreak += 1;
-        if (outageStreak >= outageStopAfter) {
-          // Storm confirmed: leave the rest of this batch untouched for the
-          // next tick's probe instead of burning their budgets now.
-          deferred += due.length - attempted;
-          break;
-        }
-      } else {
-        // The provider answered (400/401/empty reply): chunk-specific, spend.
-        failed += 1;
+  try {
+    for (const { sessionId, chunkIdx } of due) {
+      const text = await opts.store.chunkText(sessionId, chunkIdx);
+      if (text === null) {
+        // The session was rewritten shorter; there is no such chunk to embed.
+        await opts.store.clearChunkEmbedPending(sessionId, chunkIdx);
+        continue;
+      }
+      if (!tryAcquire()) {
+        shed = true;
+        break;
+      }
+      attempted += 1;
+      try {
+        const { vector } = await opts.embedder.embed(text, "document");
+        // A dropped write means a re-ingest replaced the chunk meanwhile: not a repair, not a failure.
+        if (await opts.store.insertChunkEmbedding(sessionId, chunkIdx, vector, text)) repaired += 1;
         outageStreak = 0;
         breaker.success();
-        await opts.store.markChunkEmbedPending(sessionId, chunkIdx, msg, at);
+      } catch (err) {
+        const msg = String(err);
+        const at = now();
+        if (isOutageEmbedError(err)) {
+          // Outage: the provider never answered, so the chunk is not at fault.
+          // Defer without spending an attempt; the breaker counts the storm.
+          breaker.failure(msg);
+          failed += 1;
+          deferred += 1;
+          if (opts.store.deferChunkEmbedPending) {
+            await opts.store.deferChunkEmbedPending(sessionId, chunkIdx, msg, at);
+          }
+          outageStreak += 1;
+          if (outageStreak >= outageStopAfter) {
+            // Storm confirmed: leave the rest of this batch untouched for the
+            // next tick's probe instead of burning their budgets now.
+            deferred += due.length - attempted;
+            break;
+          }
+        } else {
+          // The provider answered (400/401/empty reply): chunk-specific, spend.
+          failed += 1;
+          outageStreak = 0;
+          breaker.success();
+          await opts.store.markChunkEmbedPending(sessionId, chunkIdx, msg, at);
+        }
+      } finally {
+        release();
       }
-    } finally {
-      release();
     }
+  } finally {
+    // Release a consumed half-open probe on every exit path — shed, an
+    // empty/gone batch, or a store throw before any outcome was reported.
+    // cancelProbe is a no-op once success()/failure() resolved the probe,
+    // so paths that reported an outcome are unaffected.
+    breaker.cancelProbe();
   }
-  // A consumed half-open probe with no reported outcome (shed, or every due
-  // row gone) must be released, or the breaker holds probing forever and the
-  // sweep stalls on outageOpen until restart. Attempts always report an
-  // outcome, so attempted === 0 means no outcome was reported.
-  if (attempted === 0) breaker.cancelProbe();
   return { attempted, repaired, failed, shed, deferred, outageOpen: deferred > 0 && repaired === 0 ? breaker.snapshot().state !== "closed" : undefined };
 }
 
