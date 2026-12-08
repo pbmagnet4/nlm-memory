@@ -6,7 +6,48 @@
  * Pure functions (tested); the `nlm stalls` subcommand wires file IO.
  */
 
+import { join } from "node:path";
+
 export const STALL_TARGET_MS = 250;
+
+/** Largest magnitude a valid Date millisecond value can hold. */
+export const MAX_SINCE_MS = 8.64e15;
+
+/** Parse `--since` (ISO timestamp or epoch millis); null when unparseable or
+ *  outside the valid Date range, so the caller prints the usage error instead
+ *  of `formatStallReport` throwing `RangeError: Invalid time value`. */
+export function parseSinceMs(raw: string): number | null {
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  const ms = /^\d+$/.test(trimmed) ? Number(trimmed) : Date.parse(trimmed);
+  if (!Number.isFinite(ms) || Math.abs(ms) > MAX_SINCE_MS) return null;
+  return ms;
+}
+
+/** Default daemon log candidates under a state root, install-wiring path
+ *  first: the nlm install routes stderr to `logs/daemon-err.log`, while the
+ *  MSM5 launcher writes `daemon.err`. */
+export function stallLogCandidates(stateRoot: string): readonly string[] {
+  return [join(stateRoot, "logs", "daemon-err.log"), join(stateRoot, "daemon.err")];
+}
+
+/** Resolve which log file(s) to read: an explicit `--log` wins untouched,
+ *  otherwise every default candidate that exists (the report merges them).
+ *  Errors naming both candidates when neither exists, so a missing log can
+ *  never read as a clean window. */
+export function resolveStallLogs(
+  explicit: string | undefined,
+  stateRoot: string,
+  exists: (path: string) => boolean,
+): { readonly paths: readonly string[] } | { readonly error: string } {
+  if (explicit) return { paths: [explicit] };
+  const candidates = stallLogCandidates(stateRoot);
+  const paths = candidates.filter(exists);
+  if (paths.length === 0) {
+    return { error: `no daemon log found (looked for ${candidates.join(" and ")})` };
+  }
+  return { paths };
+}
 
 export interface StallLine {
   readonly ts: number;
@@ -27,13 +68,16 @@ export function parseStallLine(line: string): StallLine | null {
   return { ts, ms, jobs: m[3]!.split(",").map((j) => j.trim()).filter((j) => j.length > 0) };
 }
 
-/** Stall records in `text` at/after `sinceMs`, in log order. */
+/** Stall records in `text` at/after `sinceMs`, chronological. Sorting keeps
+ *  merged multi-file input (install path plus legacy path) in one timeline;
+ *  it is a no-op for a single already-ordered log. */
 export function stallsSince(text: string, sinceMs: number): StallLine[] {
   const out: StallLine[] = [];
   for (const line of text.split("\n")) {
     const s = parseStallLine(line);
     if (s && s.ts >= sinceMs) out.push(s);
   }
+  out.sort((a, b) => a.ts - b.ts);
   return out;
 }
 

@@ -109,7 +109,6 @@ import {
 import { runSupersedeCommand } from "./supersede.js";
 import { runInitCommand } from "./init.js";
 import { DEFAULT_TEAM_ID } from "../core/tenancy/default-team.js";
-import { tenantStatePath } from "../core/tenancy/tenant-state-path.js";
 import { hashTeamToken } from "../core/tenancy/team-auth.js";
 import { formatDecision, guardSweep } from "../core/util/sweep-guard.js";
 import { runScopeBackfill, formatBackfillResult } from "./scope-backfill.js";
@@ -1751,25 +1750,34 @@ program
   .command("stalls")
   .description("Print event-loop stalls since a timestamp with attribution (checks the 250ms target from logs)")
   .requiredOption("--since <ts>", "only stalls at/after this ISO timestamp or epoch ms")
-  .option("--log <path>", "daemon log to scan (default: <state root>/daemon.err)")
+  .option("--log <path>", "daemon log(s) to scan (default: every one that exists of <state root>/logs/daemon-err.log and <state root>/daemon.err)")
   .action(async (opts) => {
-    const { formatStallReport, stallsSince } = await import("./stalls.js");
-    const sinceMs = /^\d+$/.test(opts.since) ? Number(opts.since) : Date.parse(opts.since);
-    if (!Number.isFinite(sinceMs)) {
+    const { formatStallReport, parseSinceMs, resolveStallLogs, stallsSince } = await import("./stalls.js");
+    const sinceMs = parseSinceMs(opts.since);
+    if (sinceMs === null) {
       console.error(`nlm stalls: cannot parse --since '${opts.since}' (ISO timestamp or epoch ms)`);
       process.exitCode = 1;
       return;
     }
-    const logPath = opts.log ?? tenantStatePath(DEFAULT_TEAM_ID, "daemon.err");
-    let text: string;
-    try {
-      text = readFileSync(logPath, "utf8");
-    } catch {
-      console.error(`nlm stalls: cannot read log '${logPath}'`);
+    const stateRoot = process.env["NLM_STATE_ROOT"] ?? join(homedir(), ".nlm");
+    const resolved = resolveStallLogs(opts.log, stateRoot, existsSync);
+    if ("error" in resolved) {
+      console.error(`nlm stalls: ${resolved.error}`);
       process.exitCode = 1;
       return;
     }
-    console.log(formatStallReport(stallsSince(text, sinceMs), sinceMs));
+    const parts: string[] = [];
+    for (const logPath of resolved.paths) {
+      try {
+        parts.push(readFileSync(logPath, "utf8"));
+      } catch {
+        console.error(`nlm stalls: cannot read log '${logPath}'`);
+        process.exitCode = 1;
+        return;
+      }
+    }
+    console.log(`logs: ${resolved.paths.join(", ")}`);
+    console.log(formatStallReport(stallsSince(parts.join("\n"), sinceMs), sinceMs));
   });
 
 program
