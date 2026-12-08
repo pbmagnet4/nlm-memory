@@ -173,7 +173,7 @@ import { installScope } from "../core/signals/install-scope.js";
 import { buildWorkDigest } from "../core/work-digest/build-work-digest.js";
 import { composeWorkDigest } from "../core/work-digest/compose-work-digest.js";
 import { defaultTopicProvider, aliasTopicProvider, type TopicProvider } from "../core/work-digest/topics.js";
-import { runChecksOnSqlite, runChecksOnPg, applyFixOnSqlite, applyFixOnPg, planConflictRepairsOnSqlite, planConflictRepairsOnPg, planDanglingRepairsOnSqlite, planDanglingRepairsOnPg, planStaleAdapterStatePrune, planStaleAdapterStatePruneOnPg } from "../core/integrity/check-invariants.js";
+import { runChecksOnSqlite, runChecksOnPg, applyFixOnSqlite, applyFixOnPg, planConflictRepairsOnSqlite, planConflictRepairsOnPg, planDanglingRepairsOnSqlite, planDanglingRepairsOnPg, planStaleAdapterStatePrune, planStaleAdapterStatePruneOnPg, stalePruneSources, type StalePruneSource } from "../core/integrity/check-invariants.js";
 import { conflictRepairLine, danglingRepairLine, fixReportLines } from "./doctor-fix-report.js";
 import { resolveRecallScope } from "../core/recall/resolve-scope.js";
 import { suggestMerges } from "../core/entities/dedup-suggest.js";
@@ -3507,13 +3507,18 @@ program
   .action(async (opts) => {
     const storage = await buildStorage(dbPath());
     // Enabled registry roots for the stale prune: a state row is only
-    // prunable when its source root exists and is readable.
-    const staleSources = (await storage.sources.list(DEFAULT_TEAM_ID))
-      .filter((s) => s.enabled && s.pathOrUrl)
-      .map((s) => ({
-        adapterName: s.kind === "jsonl-generic" ? `jsonl:${s.name}` : s.kind,
-        root: s.pathOrUrl as string,
-      }));
+    // prunable when its source root exists and is readable. The registry
+    // read stays outside the diagnostics try/finally, so fall back to an
+    // empty source list (everything root-guarded as orphan) rather than
+    // aborting the whole command when the sources table is unreadable.
+    let staleSources: StalePruneSource[] = [];
+    let staleSourcesAvailable = true;
+    try {
+      staleSources = stalePruneSources(await storage.sources.list(DEFAULT_TEAM_ID));
+    } catch (e) {
+      staleSourcesAvailable = false;
+      console.log(`WARN stale prune skipped: sources unavailable, not pruned (registry unreadable: ${e instanceof Error ? e.message : String(e)})`);
+    }
     const pruneStaleAll = Boolean(opts.pruneStaleAll);
     let violations;
     let fixReport;
@@ -3521,9 +3526,9 @@ program
     try {
       if (opts.fix) {
         if (storage instanceof PgStorage) {
-          fixReport = await applyFixOnPg(storage.pgPool(), { overrideGuard: Boolean(opts.overrideGuard), staleSources, pruneStaleAll });
+          fixReport = await applyFixOnPg(storage.pgPool(), { overrideGuard: Boolean(opts.overrideGuard), staleSources, staleSourcesAvailable, pruneStaleAll });
         } else {
-          fixReport = applyFixOnSqlite((storage as SqliteStorage).rawDb(), { overrideGuard: Boolean(opts.overrideGuard), staleSources, pruneStaleAll });
+          fixReport = applyFixOnSqlite((storage as SqliteStorage).rawDb(), { overrideGuard: Boolean(opts.overrideGuard), staleSources, staleSourcesAvailable, pruneStaleAll });
         }
         for (const line of fixReportLines(fixReport)) console.log(line);
       } else {
@@ -3532,8 +3537,8 @@ program
         const dangling = storage instanceof PgStorage ? await planDanglingRepairsOnPg(storage.pgPool()) : planDanglingRepairsOnSqlite((storage as SqliteStorage).rawDb());
         for (const r of dangling) console.log(danglingRepairLine("would fix I5b (--fix):", r));
         const stale = storage instanceof PgStorage
-          ? await planStaleAdapterStatePruneOnPg(storage.pgPool(), { sources: staleSources, pruneStaleAll })
-          : planStaleAdapterStatePrune((storage as SqliteStorage).rawDb(), { sources: staleSources, pruneStaleAll });
+          ? await planStaleAdapterStatePruneOnPg(storage.pgPool(), { sources: staleSources, sourcesAvailable: staleSourcesAvailable, pruneStaleAll })
+          : planStaleAdapterStatePrune((storage as SqliteStorage).rawDb(), { sources: staleSources, sourcesAvailable: staleSourcesAvailable, pruneStaleAll });
         if (stale.prunable.length > 0) {
           console.log(`would prune ${stale.prunable.length} stale adapter_state row(s) (--fix): source whose file and directory are both gone`);
           for (const r of stale.prunable.slice(0, 5)) console.log(`  ${r.adapterName} ${r.sourcePath}`);

@@ -14,6 +14,8 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { SqliteStorage } from "../../../../src/core/storage/sqlite-storage.js";
 import { ClaudeCodeAdapter } from "../../../../src/core/adapters/claude-code.js";
+import { CodexAdapter } from "../../../../src/core/adapters/codex.js";
+import { MuseAdapter } from "../../../../src/core/adapters/muse.js";
 import {
   recordClassified,
   recordFailed,
@@ -154,5 +156,109 @@ describe("scanOnce incremental union", () => {
     });
     const key = (r: { chunk: { id: string }; resumed: boolean }) => [r.chunk.id, r.resumed];
     expect(incr.map(key).sort()).toEqual(full.map(key).sort());
+  });
+});
+
+describe("incremental discover in nested date layouts (T3331 review)", () => {
+  let tmp: string;
+  let sessions: string;
+
+  const CODEX_FIXTURES = resolve(__dirname, "../../../fixtures/codex");
+  const CLAUDE_FIXTURES = resolve(__dirname, "../../../fixtures/claude_code");
+
+  beforeEach(() => {
+    tmp = mkdtempSync(join(tmpdir(), "nlm-incr-nested-"));
+    sessions = join(tmp, "sessions");
+  });
+
+  afterEach(() => {
+    rmSync(tmp, { recursive: true, force: true });
+  });
+
+  it("muse: finds new sessions when only the leaf day/id dirs are fresh", async () => {
+    // sessions/2026/{11/30/<oldid>, 12/07/<newid>}: year and month dirs are
+    // untouched for months (only a new month bumps them), so pruning on
+    // intermediate mtimes would hide the new session until a full scan.
+    const oldFile = join(sessions, "2026", "11", "30", "oldid", "session.jsonl");
+    const newFile = join(sessions, "2026", "12", "07", "newid", "session.jsonl");
+    mkdirSync(join(sessions, "2026", "11", "30", "oldid"), { recursive: true });
+    mkdirSync(join(sessions, "2026", "12", "07", "newid"), { recursive: true });
+    copyFileSync(join(CLAUDE_FIXTURES, "short_session.jsonl"), oldFile);
+    copyFileSync(join(CLAUDE_FIXTURES, "short_session.jsonl"), newFile);
+    age(oldFile, 2 * 3_600_000);
+    age(newFile, 2 * 3_600_000);
+    age(join(sessions, "2026"), 90 * 86_400_000);
+    age(join(sessions, "2026", "11"), 60 * 86_400_000);
+    age(join(sessions, "2026", "11", "30"), 2 * 3_600_000);
+    age(join(sessions, "2026", "11", "30", "oldid"), 2 * 3_600_000);
+    const adapter = new MuseAdapter({ sessionsPath: sessions });
+    const found = await adapter.discover({ since: SINCE(), pruneUnchangedDirs: true });
+    expect(found).toEqual([newFile]);
+  });
+
+  it("muse: finds a second subagent when only subagent/ is fresh", async () => {
+    // sessions/2026/12/07/<parent>/subagent/<subid2>/session.jsonl: a new
+    // subagent bumps subagent/ and <subid2>/ only — never <parent>/ — so
+    // gating the parent dir on its own mtime hides it until a full scan.
+    const parent = join(sessions, "2026", "12", "07", "parentid");
+    const sub1 = join(parent, "subagent", "subid1");
+    mkdirSync(sub1, { recursive: true });
+    copyFileSync(join(CLAUDE_FIXTURES, "short_session.jsonl"), join(parent, "session.jsonl"));
+    copyFileSync(join(CLAUDE_FIXTURES, "short_session.jsonl"), join(sub1, "session.jsonl"));
+    for (const p of [join(parent, "session.jsonl"), join(sub1, "session.jsonl")]) age(p, 2 * 3_600_000);
+    for (const p of [parent, join(parent, "subagent"), sub1]) age(p, 2 * 3_600_000);
+    age(join(sessions, "2026", "12", "07"), 2 * 3_600_000);
+    age(join(sessions, "2026", "12"), 2 * 3_600_000);
+    age(join(sessions, "2026"), 90 * 86_400_000);
+    const sub2 = join(parent, "subagent", "subid2");
+    mkdirSync(sub2, { recursive: true });
+    copyFileSync(join(CLAUDE_FIXTURES, "short_session.jsonl"), join(sub2, "session.jsonl"));
+    age(join(sub2, "session.jsonl"), 2 * 3_600_000);
+    const adapter = new MuseAdapter({ sessionsPath: sessions });
+    const found = await adapter.discover({ since: SINCE(), pruneUnchangedDirs: true });
+    // The new subagent session is discovered; the untouched first subagent
+    // stays pruned. (The parent session.jsonl is also listed — harmless:
+    // scan-once drops known-unchanged files by size before parsing.)
+    expect(found).toContain(join(sub2, "session.jsonl"));
+    expect(found).not.toContain(join(sub1, "session.jsonl"));
+  });
+
+  it("codex: finds new rollouts when only the leaf day dir is fresh", async () => {
+    // sessions/YYYY/MM/DD/rollout-*.jsonl: a new rollout bumps only DD/.
+    const oldFile = join(sessions, "2026", "11", "30", "rollout-old.jsonl");
+    const newFile = join(sessions, "2026", "12", "07", "rollout-new.jsonl");
+    mkdirSync(join(sessions, "2026", "11", "30"), { recursive: true });
+    mkdirSync(join(sessions, "2026", "12", "07"), { recursive: true });
+    copyFileSync(join(CODEX_FIXTURES, "short.jsonl"), oldFile);
+    copyFileSync(join(CODEX_FIXTURES, "short.jsonl"), newFile);
+    age(oldFile, 2 * 3_600_000);
+    age(newFile, 2 * 3_600_000);
+    age(join(sessions, "2026"), 90 * 86_400_000);
+    age(join(sessions, "2026", "11"), 60 * 86_400_000);
+    age(join(sessions, "2026", "11", "30"), 2 * 3_600_000);
+    const adapter = new CodexAdapter({ sessionsPath: sessions });
+    const found = await adapter.discover({ since: SINCE(), pruneUnchangedDirs: true });
+    expect(found).toEqual([newFile]);
+  });
+
+  it("claude-code: finds a new subagent file when only subagents/ is fresh", async () => {
+    // New agent file bumps subagents/ only — not the uuid dir or projDir.
+    const projDir = join(tmp, "projects", "oldproj");
+    const subDir = join(projDir, "olduuid", "subagents");
+    mkdirSync(subDir, { recursive: true });
+    const oldAgent = join(subDir, "agent-old.jsonl");
+    const newAgent = join(subDir, "agent-new.jsonl");
+    copyFileSync(join(CLAUDE_FIXTURES, "short_session.jsonl"), oldAgent);
+    age(oldAgent, 2 * 3_600_000);
+    age(join(projDir, "olduuid"), 2 * 3_600_000);
+    age(projDir, 2 * 3_600_000);
+    copyFileSync(join(CLAUDE_FIXTURES, "short_session.jsonl"), newAgent);
+    age(newAgent, 2 * 3_600_000);
+    const adapter = new ClaudeCodeAdapter({ projectsPath: join(tmp, "projects") });
+    const found = await adapter.discover({ since: SINCE(), pruneUnchangedDirs: true });
+    expect(found.map((p) => p.split("/").pop()).sort()).toEqual([
+      "agent-new.jsonl",
+      "agent-old.jsonl",
+    ]);
   });
 });

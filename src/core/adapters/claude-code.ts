@@ -71,12 +71,11 @@ export class ClaudeCodeAdapter implements TranscriptAdapter {
     const found: { mtime: number; path: string }[] = [];
     const seen = new Set<string>();
 
-    // T3331 incremental scan: with pruning, an untouched project dir cannot
-    // hide a new file, so it is skipped without listing. In prune mode the
-    // per-file `since` filter is off: files in an entered dir are returned
-    // regardless of age, and the caller unions with its known paths (content
-    // appends never bump dir mtime). Without the flag this is byte-for-byte
-    // the old behavior.
+    // T3331 incremental scan: with pruning, an untouched directory cannot
+    // hide a new file. In prune mode the per-file `since` filter is off:
+    // files in an entered dir are returned regardless of age, and the
+    // caller unions with its known paths (content appends never bump dir
+    // mtime). Without the flag this is byte-for-byte the old behavior.
     const prune = options.pruneUnchangedDirs === true && options.since !== undefined;
     const sinceMs = options.since?.getTime() ?? 0;
 
@@ -85,15 +84,22 @@ export class ClaudeCodeAdapter implements TranscriptAdapter {
     for (const proj of projects) {
       if (!proj.isDirectory()) continue;
       const projDir = join(this.projectsPath, proj.name);
-      if (prune && !dirChangedSince(projDir, sinceMs)) continue;
+      // A new top-level file bumps projDir; when it is untouched, only the
+      // uuid/subagents levels below can hide anything new.
+      const projFresh = !prune || dirChangedSince(projDir, sinceMs);
       const entries = await fs.readdir(projDir, { withFileTypes: true });
       for (const ent of entries) {
         if (ent.isFile() && extname(ent.name) === ".jsonl") {
-          await this.maybeAdd(join(projDir, ent.name), seen, found, prune ? undefined : options.since);
+          if (projFresh) {
+            await this.maybeAdd(join(projDir, ent.name), seen, found, prune ? undefined : options.since);
+          }
         } else if (ent.isDirectory()) {
           // Subagent transcripts: <project>/<uuid>/subagents/agent-<id>.jsonl
+          // A new agent file bumps subagents/; a new subagents/ bumps the
+          // uuid dir — neither bumps projDir, so both levels are gated.
           const subDir = join(projDir, ent.name, "subagents");
           if (!existsSync(subDir)) continue;
+          if (prune && !dirChangedSince(join(projDir, ent.name), sinceMs) && !dirChangedSince(subDir, sinceMs)) continue;
           const subEntries = await fs.readdir(subDir, { withFileTypes: true });
           for (const sub of subEntries) {
             if (sub.isFile() && extname(sub.name) === ".jsonl") {

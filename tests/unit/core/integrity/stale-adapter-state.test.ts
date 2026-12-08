@@ -17,6 +17,7 @@ import { recordClassified, recordFailed } from "../../../../src/core/scheduler/s
 import {
   applyFixOnSqlite,
   planStaleAdapterStatePrune,
+  stalePruneSources,
 } from "../../../../src/core/integrity/check-invariants.js";
 import { fixReportLines } from "../../../../src/cli/doctor-fix-report.js";
 
@@ -164,5 +165,80 @@ describe("stale adapter_state prune", () => {
     });
     expect(plan.prunable).toEqual([]);
     expect(plan.skipped[0]).toMatchObject({ reason: "claimed" });
+  });
+
+  it("plans nothing and reports the skip when sources are unavailable, even flagged", () => {
+    const db = storage.sessions.rawDb();
+    const gone = join(tmp, "gone-root", "s.jsonl");
+    recordFailed(db, "claude-code", gone, 10);
+    const plan = planStaleAdapterStatePrune(db, {
+      sources: [],
+      sourcesAvailable: false,
+      pruneStaleAll: true,
+    });
+    expect(plan.prunable).toEqual([]);
+    expect(plan.skipped).toHaveLength(1);
+    expect(plan.skipped[0]).toMatchObject({ reason: "sources-unavailable" });
+    expect(plan.skipped[0]?.detail).toContain("not pruned");
+  });
+
+  it("applyFix prunes nothing when sources are unavailable, even flagged", () => {
+    const db = storage.sessions.rawDb();
+    const gone = join(tmp, "gone-root", "s.jsonl");
+    recordFailed(db, "claude-code", gone, 10);
+    const report = applyFixOnSqlite(db, {
+      staleSources: [],
+      staleSourcesAvailable: false,
+      pruneStaleAll: true,
+    });
+    expect(report.prunedStaleAdapterState).toBe(0);
+    expect(report.staleSkipped).toHaveLength(1);
+    expect(report.staleSkipped[0]).toMatchObject({ reason: "sources-unavailable" });
+    expect(
+      db.prepare("SELECT COUNT(*) AS n FROM adapter_state WHERE source_path = ?").get(gone),
+    ).toMatchObject({ n: 1 });
+  });
+
+  it("splits DB-keyed rows: a live DB is not stale, a gone DB is root-guarded", () => {
+    const db = storage.sessions.rawDb();
+    const liveDb = join(tmp, "live", "m.db");
+    mkdirSync(dirname(liveDb), { recursive: true });
+    writeFileSync(liveDb, "x");
+    recordFailed(db, "opencode", `${liveDb}::sess_live`, 3);
+    const goneDb = join(tmp, "gone", "m.db");
+    recordFailed(db, "opencode", `${goneDb}::sess_gone`, 3);
+    const plan = planStaleAdapterStatePrune(db, {
+      sources: [
+        { adapterName: "opencode", root: liveDb },
+        { adapterName: "opencode", root: goneDb },
+      ],
+      pruneStaleAll: true,
+    });
+    expect(plan.prunable).toEqual([]);
+    expect(plan.skipped).toHaveLength(1);
+    expect(plan.skipped[0]).toMatchObject({ reason: "root-unavailable", root: goneDb });
+  });
+
+  it("prunes orphan DB-keyed rows whose DB is gone", () => {
+    const db = storage.sessions.rawDb();
+    const goneDb = join(tmp, "gone-mirror", "m.db");
+    recordFailed(db, "hermes-agent", `${goneDb}::sess`, 2);
+    const capped = planStaleAdapterStatePrune(db, { sources: [] });
+    expect(capped.prunable).toEqual([]);
+    expect(capped.skipped[0]).toMatchObject({ reason: "over-cap" });
+    const uncapped = planStaleAdapterStatePrune(db, { sources: [], pruneStaleAll: true });
+    expect(uncapped.prunable.map((r) => r.sourcePath)).toEqual([`${goneDb}::sess`]);
+  });
+
+  it("maps registry rows to prune sources, skipping disabled and pathless rows", () => {
+    expect(stalePruneSources([
+      { kind: "claude-code", name: "CC", pathOrUrl: "/c", enabled: true },
+      { kind: "jsonl-generic", name: "Gemini", pathOrUrl: "/g", enabled: true },
+      { kind: "codex", name: "Disabled", pathOrUrl: "/d", enabled: false },
+      { kind: "webhook", name: "Hook", pathOrUrl: null, enabled: true },
+    ])).toEqual([
+      { adapterName: "claude-code", root: "/c" },
+      { adapterName: "jsonl:Gemini", root: "/g" },
+    ]);
   });
 });
