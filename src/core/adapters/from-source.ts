@@ -78,3 +78,30 @@ export function adapterFromSource(source: SourceRow): TranscriptAdapter | null {
       return null;
   }
 }
+
+/**
+ * Close every adapter, never throwing: one bad close must not skip the
+ * remaining closes, and callers (daemon shutdown) close the DB regardless.
+ * Rejections are reported through onError so they stay visible. Each close
+ * is invoked inside its own deferred task so a synchronously-throwing close
+ * (the port permits sync closes) is captured too, and a throwing onError
+ * cannot break the sweep.
+ */
+export async function closeAdapters(
+  adapters: ReadonlyArray<TranscriptAdapter>,
+  onError?: (adapterName: string, error: unknown) => void,
+): Promise<void> {
+  const results = await Promise.allSettled(
+    adapters.map((a) => Promise.resolve().then(() => a.close?.())),
+  );
+  results.forEach((result, index) => {
+    if (result.status === "rejected") {
+      try {
+        onError?.(adapters[index]!.name, result.reason);
+      } catch {
+        // An observing hook must never break the sweep; the close failure
+        // it was reporting is already captured by the caller when needed.
+      }
+    }
+  });
+}
