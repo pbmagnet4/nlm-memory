@@ -1,3 +1,10 @@
+import { SourceRegistry } from "../sources/source-registry.js";
+import { ProviderRegistry } from "../providers/provider-registry.js";
+import { TeamTokenStore } from "../tenancy/team-token-store.js";
+import { SqlitePropertyStore } from "./sqlite-property-store.js";
+import { SqliteClassifierSettingsStore } from "./sqlite-classifier-settings.js";
+import { SqliteEmbedderSettingsStore } from "./sqlite-embedder-settings.js";
+import { SqliteDreamSettingsStore } from "./sqlite-dream-settings.js";
 import { parentPort, workerData } from "node:worker_threads";
 import { undoAction, writeAction, writeActionsBatch } from "../actions/actions-log.js";
 import { SqliteFactStore } from "./sqlite-fact-store.js";
@@ -36,7 +43,51 @@ const workstreamStore = new SqliteWorkstreamStore(db);
 const learnerStore = new SqliteLearnerStore(db);
 const nxtosStarts = new SqliteNxtosSessionStartStore(db);
 
+const sources = new SourceRegistry(db);
+
+const providers = new ProviderRegistry(db);
+
+const teamTokens = new TeamTokenStore(db);
+
+const properties = new SqlitePropertyStore(db);
+
+const classifierSettings = new SqliteClassifierSettingsStore(db);
+
+const embedderSettings = new SqliteEmbedderSettingsStore(db);
+
+const dreamSettings = new SqliteDreamSettingsStore(db);
+
 const CALL_ALLOWLIST: Readonly<Record<string, Readonly<Record<string, (...args: never[]) => unknown>>>> = {
+  sources: {
+    insert: (...args: Parameters<SourceRegistry["insert"]>) => sources.insert(...args),
+    regenerateToken: (...args: Parameters<SourceRegistry["regenerateToken"]>) => sources.regenerateToken(...args),
+    update: (...args: Parameters<SourceRegistry["update"]>) => sources.update(...args),
+    delete: (...args: Parameters<SourceRegistry["delete"]>) => sources.delete(...args),
+    seedDefaults: (...args: Parameters<SourceRegistry["seedDefaults"]>) => sources.seedDefaults(...args),
+  },
+  providers: {
+    insert: (...args: Parameters<ProviderRegistry["insert"]>) => providers.insert(...args),
+    update: (...args: Parameters<ProviderRegistry["update"]>) => providers.update(...args),
+    delete: (...args: Parameters<ProviderRegistry["delete"]>) => providers.delete(...args),
+    seedDefaults: (...args: Parameters<ProviderRegistry["seedDefaults"]>) => providers.seedDefaults(...args),
+  },
+  teamTokens: {
+    insert: (...args: Parameters<TeamTokenStore["insert"]>) => teamTokens.insert(...args),
+    revoke: (...args: Parameters<TeamTokenStore["revoke"]>) => teamTokens.revoke(...args),
+    ensureActive: (...args: Parameters<TeamTokenStore["ensureActive"]>) => teamTokens.ensureActive(...args),
+  },
+  properties: {
+    import: (...args: Parameters<SqlitePropertyStore["import"]>) => properties.import(...args),
+  },
+  classifierSettings: {
+    update: (...args: Parameters<SqliteClassifierSettingsStore["update"]>) => classifierSettings.update(...args),
+  },
+  embedderSettings: {
+    update: (...args: Parameters<SqliteEmbedderSettingsStore["update"]>) => embedderSettings.update(...args),
+  },
+  dreamSettings: {
+    save: (...args: Parameters<SqliteDreamSettingsStore["save"]>) => dreamSettings.save(...args),
+  },
   sessions: {
     markSuperseded: (tenantId: string, sessionId: string, supersededBy: string) =>
       store.markSuperseded(tenantId, sessionId, supersededBy),

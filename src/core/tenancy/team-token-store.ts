@@ -1,3 +1,4 @@
+import type { SqliteWriteWorker } from "../storage/sqlite-write-worker.js";
 /**
  * TeamTokenStore / PgTeamTokenStore — CRUD over the `team_tokens` table
  * (program spec §2 M1, §3 M3). This IS the tenancy registry, not corpus
@@ -36,6 +37,7 @@ interface TeamTokenDbRow {
 }
 
 export class TeamTokenStore implements TeamTokenStorePort {
+  writeWorker?: SqliteWriteWorker | undefined;
   constructor(private readonly db: Database.Database) {}
 
   async findActiveByHash(hash: string): Promise<ResolvedTeamToken | null> {
@@ -46,18 +48,21 @@ export class TeamTokenStore implements TeamTokenStorePort {
   }
 
   async insert(hash: string, teamId: string): Promise<void> {
+    if (this.writeWorker) return this.writeWorker.call<Awaited<ReturnType<TeamTokenStore["insert"]>>>("teamTokens", "insert", [hash, teamId]);
     this.db.prepare(
       "INSERT INTO team_tokens (token_hash, team_id) VALUES (?, ?)",
     ).run(hash, teamId);
   }
 
   async revoke(hash: string): Promise<void> {
+    if (this.writeWorker) return this.writeWorker.call<Awaited<ReturnType<TeamTokenStore["revoke"]>>>("teamTokens", "revoke", [hash]);
     this.db.prepare(
       "UPDATE team_tokens SET revoked_at = datetime('now') WHERE token_hash = ?",
     ).run(hash);
   }
 
   async ensureActive(hash: string, teamId: string): Promise<void> {
+    if (this.writeWorker) return this.writeWorker.call<Awaited<ReturnType<TeamTokenStore["ensureActive"]>>>("teamTokens", "ensureActive", [hash, teamId]);
     const existing = this.db.prepare<[string], { token_hash: string }>(
       "SELECT token_hash FROM team_tokens WHERE token_hash = ?",
     ).get(hash);

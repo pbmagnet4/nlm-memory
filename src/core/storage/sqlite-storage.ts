@@ -139,6 +139,7 @@ export class SqliteStorage implements Storage {
     const storage = new SqliteStorage(sessions, facts, signals, exemplars, writingSamples, workstreams, entities, learners, embeddingConfig, sources, providers, classifierSettings, embedderSettings, teamTokens);
     // T3401 follow-up: route the session-start write through the writer too.
     storage.nxtosSessionStarts.writeWorker = writeWorker;
+    for (const target of [storage.sources, storage.providers, storage.teamTokens, storage.properties, storage.classifierSettings, storage.embedderSettings, storage.dreamSettings]) target.writeWorker = writeWorker;
     if (writeWorker && opts.singleWriterGuard) db.pragma("query_only = ON");
     return storage;
   }

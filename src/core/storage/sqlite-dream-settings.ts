@@ -1,3 +1,4 @@
+import type { SqliteWriteWorker } from "./sqlite-write-worker.js";
 import type Database from "better-sqlite3";
 import type { DreamSettingsStore } from "@ports/dream-settings-store.js";
 
@@ -12,6 +13,7 @@ interface DreamSettingsRow {
  * back to the env seed.
  */
 export class SqliteDreamSettingsStore implements DreamSettingsStore {
+  writeWorker?: SqliteWriteWorker | undefined;
   constructor(private readonly db: Database.Database) {}
 
   async load(): Promise<unknown> {
@@ -22,6 +24,7 @@ export class SqliteDreamSettingsStore implements DreamSettingsStore {
   }
 
   async save(document: unknown): Promise<void> {
+    if (this.writeWorker) return this.writeWorker.call<Awaited<ReturnType<SqliteDreamSettingsStore["save"]>>>("dreamSettings", "save", [document]);
     this.db
       .prepare(
         `INSERT INTO dream_settings (id, settings, updated_at)

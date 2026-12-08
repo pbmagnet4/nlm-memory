@@ -1,3 +1,4 @@
+import type { SqliteWriteWorker } from "./sqlite-write-worker.js";
 import type Database from "better-sqlite3";
 import type { EmbeddingLane } from "@core/embedding/embedding-config.js";
 import {
@@ -16,6 +17,7 @@ interface SettingsRow {
 }
 
 export class SqliteEmbedderSettingsStore implements EmbedderSettingsStore {
+  writeWorker?: SqliteWriteWorker | undefined;
   constructor(private readonly db: Database.Database) {}
 
   async get(lane: EmbeddingLane): Promise<StoredEmbedderLane> {
@@ -28,6 +30,7 @@ export class SqliteEmbedderSettingsStore implements EmbedderSettingsStore {
   }
 
   async update(lane: EmbeddingLane, patch: EmbedderLaneUpdate): Promise<StoredEmbedderLane> {
+    if (this.writeWorker) return this.writeWorker.call<Awaited<ReturnType<SqliteEmbedderSettingsStore["update"]>>>("embedderSettings", "update", [lane, patch]);
     const next = applyEmbedderUpdate(await this.get(lane), patch);
     this.db
       .prepare(
