@@ -180,7 +180,9 @@ describe("buildSloResponse", () => {
       ingest: { sampledAt: NOW - 1000, lagMinutes: 40, classifyLagMinutes: 30, lagging: true, timeouts1h: 2, summary: "s" },
       relevance: null,
     };
-    const res = buildSloResponse(state, "24h", NOW);
+    // Hook-on install: the union basis judges the hook lane (explicit opt;
+    // the omitted-options default is the MCP basis).
+    const res = buildSloResponse(state, "24h", NOW, undefined, { hookPromptRecallOff: false });
     expect(res.window).toBe("24h");
     expect(res.targets).toBe(SLO_TARGETS);
     expect(res.breaches).toEqual(["timeoutRate", "recallP95Ms", "maxStallMs", "lagMinutes"]);

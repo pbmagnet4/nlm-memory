@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi, afterEach } from "vitest";
 import { createApp } from "../../../src/http/app.js";
 import { buildSloResponse, SLO_TARGETS, type SloState } from "../../../src/core/health/slo-metrics.js";
 
@@ -55,7 +55,13 @@ function appWith(slo?: { snapshot(): SloState }) {
 }
 
 describe("GET /api/health/slo", () => {
+  afterEach(() => {
+    vi.unstubAllEnvs();
+  });
+
   it("defaults to the 24h window and reports targets/actual/breaches", async () => {
+    // Hook-on install: the route judges the union basis.
+    vi.stubEnv("NLM_HOOK_PROMPT_RECALL", "on");
     // Freeze the clock the route reads by making every sample relative-safe:
     // the fixture uses absolute timestamps, so pin "now" via a fresh offset.
     const res = await appWith({ snapshot: () => shifted(STATE) }).request("/api/health/slo");
@@ -88,7 +94,23 @@ describe("GET /api/health/slo", () => {
     expect(body.breaches).toEqual(["timeoutRate", "maxStallMs"]);
   });
 
+  it("with the hook lane off the route judges the MCP basis", async () => {
+    // Production shape (NLM_HOOK_PROMPT_RECALL=off): stale hook outcomes no
+    // longer breach; the empty MCP section judges nulls.
+    vi.stubEnv("NLM_HOOK_PROMPT_RECALL", "off");
+    const res = await appWith({ snapshot: () => shifted(STATE) }).request("/api/health/slo");
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as ReturnType<typeof buildSloResponse>;
+    expect(body.actual.judgedRecall.basis).toBe("mcp");
+    expect(body.actual.judgedRecall.timeoutRate).toBeNull();
+    expect(body.actual.judgedRecall.p95Ms).toBeNull();
+    expect(body.breaches).toEqual(["maxStallMs"]);
+    // Hook numbers stay visible, separately.
+    expect(body.actual.outcomes.timeoutRate).toBe(0.4);
+  });
+
   it("a night with no judge run reports relevancePrecision: null", async () => {
+    vi.stubEnv("NLM_HOOK_PROMPT_RECALL", "on");
     const res = await appWith({ snapshot: () => shifted({ ...STATE, relevance: null }) }).request("/api/health/slo");
     const body = (await res.json()) as ReturnType<typeof buildSloResponse>;
     expect(body.actual.relevancePrecision).toBeNull();
@@ -155,7 +177,7 @@ function shifted(state: SloState): SloState {
 /** Pin the p95 expectation against the shared pure implementation. */
 describe("buildSloResponse sanity (fixture re-check)", () => {
   it("matches what the route returned for the same state", () => {
-    const res = buildSloResponse(shifted(STATE), "24h", Date.now());
+    const res = buildSloResponse(shifted(STATE), "24h", Date.now(), undefined, { hookPromptRecallOff: false });
     expect(res.breaches).toEqual(["timeoutRate", "maxStallMs"]);
   });
 });

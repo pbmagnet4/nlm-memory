@@ -186,20 +186,48 @@ describe("T3360 judged breaches (hook off -> mcpRecall, hook on -> union)", () =
     expect(res.breaches).toContain("recallP95Ms");
   });
 
-  it("omitted options keep the legacy union basis", async () => {
+  it("omitted options default to the MCP basis (default install)", async () => {
     const { buildSloResponse } = await import("../../../../src/core/health/slo-metrics.js");
     const res = buildSloResponse(state, "24h", NOW);
-    expect(res.actual.judgedRecall.basis).toBe("union");
-    expect(res.actual.judgedRecall.samples).toBe(87);
+    expect(res.actual.judgedRecall).toMatchObject({ basis: "mcp", samples: 80, timeoutRate: 0 });
+    expect(res.breaches).not.toContain("timeoutRate");
+    expect(res.breaches).not.toContain("recallP95Ms");
   });
 
-  it("flag parsing matches the digest reading (off/0/false/no)", async () => {
-    const { isHookPromptRecallOff } = await import("../../../../src/core/health/slo-metrics.js");
-    for (const [value, off] of [["off", true], ["OFF", true], ["0", true], ["false", true], ["no", true], ["  off ", true], ["on", false], ["1", false], ["", false]] as const) {
-      vi.stubEnv("NLM_HOOK_PROMPT_RECALL", value);
-      expect(isHookPromptRecallOff()).toBe(off);
+  it("hook, SLO and digest agree on every flag value (review round 3)", async () => {
+    const { promptRecallEnabled: shared } = await import("../../../../src/core/hook/prompt-recall-enabled.js");
+    const { promptRecallEnabled: fromHook } = await import("../../../../src/hook/prompt-recall-hook.js");
+    const { isAmbientRecallEnabled: digest } = await import("../../../../src/cli/digest.js");
+    const { computeSloActual } = await import("../../../../src/core/health/slo-metrics.js");
+    // Authority semantics (hook + docs/configuration.md "unset = off"): only
+    // unset/empty/"off" (any case, padded) disable; 0/false/no are ON.
+    const cases: ReadonlyArray<readonly [string | undefined, boolean]> = [
+      [undefined, false],
+      ["", false],
+      ["  ", false],
+      ["off", false],
+      ["OFF", false],
+      ["  off ", false],
+      ["0", true],
+      ["false", true],
+      ["no", true],
+      ["1", true],
+      ["on", true],
+      ["ON", true],
+      ["true", true],
+      ["live", true],
+    ];
+    for (const [value, enabled] of cases) {
+      const env = value === undefined ? {} : { NLM_HOOK_PROMPT_RECALL: value };
+      expect(shared(env), `shared ${value}`).toBe(enabled);
+      expect(fromHook(env), `hook ${value}`).toBe(enabled);
+      expect(digest(env), `digest ${value}`).toBe(enabled);
+      // The route derives the SLO basis as !promptRecallEnabled(env).
+      const res = computeSloActual(state, "24h", NOW, { hookPromptRecallOff: !shared(env) });
+      expect(res.judgedRecall.basis, `basis ${value}`).toBe(enabled ? "union" : "mcp");
     }
-    vi.unstubAllEnvs();
+    expect(shared()).toBe(false);
+    expect(digest()).toBe(false);
   });
 
   it("existing fixtures are immune to ambient NLM_HOOK_PROMPT_RECALL (review)", async () => {
@@ -220,8 +248,11 @@ describe("T3360 judged breaches (hook off -> mcpRecall, hook on -> union)", () =
       ingest: { sampledAt: NOW - 1000, lagMinutes: 40, classifyLagMinutes: 30, lagging: true, timeouts1h: 2, summary: "s" },
       relevance: null,
     };
+    // Default install: the empty MCP section judges nulls, so only the
+    // non-recall breaches fire — identical with or without the flag set.
     const before = buildSloResponse(legacy, "24h", NOW);
-    expect(before.breaches).toEqual(["timeoutRate", "recallP95Ms", "maxStallMs", "lagMinutes"]);
+    expect(before.actual.judgedRecall.basis).toBe("mcp");
+    expect(before.breaches).toEqual(["maxStallMs", "lagMinutes"]);
     vi.stubEnv("NLM_HOOK_PROMPT_RECALL", "off");
     try {
       expect(buildSloResponse(legacy, "24h", NOW)).toEqual(before);
@@ -229,5 +260,8 @@ describe("T3360 judged breaches (hook off -> mcpRecall, hook on -> union)", () =
     } finally {
       vi.unstubAllEnvs();
     }
+    // Hook-on installs opt back into the union explicitly.
+    expect(buildSloResponse(legacy, "24h", NOW, undefined, { hookPromptRecallOff: false }).breaches)
+      .toEqual(["timeoutRate", "recallP95Ms", "maxStallMs", "lagMinutes"]);
   });
 });
