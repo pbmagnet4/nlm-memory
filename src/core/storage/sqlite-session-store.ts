@@ -302,7 +302,7 @@ export class SqliteSessionStore implements SessionStore {
    * other callers should reach SessionStore via storage.sessions.
    */
   constructor(opts: SqliteSessionStoreOptions) {
-    const dbPath = resolve(opts.dbPath);
+    const dbPath = opts.dbPath === ":memory:" ? opts.dbPath : resolve(opts.dbPath);
     const parent = dirname(dbPath);
     if (!existsSync(parent)) mkdirSync(parent, { recursive: true });
 
