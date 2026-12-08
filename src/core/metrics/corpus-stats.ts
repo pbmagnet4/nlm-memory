@@ -1,5 +1,6 @@
 import { statSync } from "node:fs";
 import { yieldToEventLoop } from "@core/util/yield-loop.js";
+import { timeSyncSlice, type SyncSliceTimingOptions } from "@core/scheduler/loop-monitor.js";
 
 export interface CorpusStats {
   readonly dbBytes: number;
@@ -54,14 +55,21 @@ interface SqliteLike {
   prepare(sql: string): { get(...params: unknown[]): unknown };
 }
 
-export function sqliteCorpusStatsDeps(db: SqliteLike, dbPath: string): CorpusStatsDeps {
+export function sqliteCorpusStatsDeps(
+  db: SqliteLike,
+  dbPath: string,
+  timing?: SyncSliceTimingOptions,
+): CorpusStatsDeps {
+  const seg = <R>(label: string, fn: () => R): R => timeSyncSlice("corpus-monitor", label, fn, timing ?? {});
   return {
     getDbBytes() {
       return statSync(dbPath).size;
     },
     getSessions() {
-      const row = db.prepare("SELECT COUNT(*) AS n FROM sessions").get() as { n: number };
-      return row.n;
+      return seg("sessions-count", () => {
+        const row = db.prepare("SELECT COUNT(*) AS n FROM sessions").get() as { n: number };
+        return row.n;
+      });
     },
     async getBodyStats() {
       // better-sqlite3 is synchronous, and one SUM(LENGTH(body)) over the whole
@@ -91,39 +99,47 @@ export function sqliteCorpusStatsDeps(db: SqliteLike, dbPath: string): CorpusSta
       return { bodyBytes, cappedBodies };
     },
     getEntityStats() {
-      const row = db
-        .prepare(
-          `SELECT
-             COUNT(*) AS entities,
-             COUNT(CASE WHEN session_count = 1 THEN 1 END) AS hapaxEntities
-           FROM entities`,
-        )
-        .get() as { entities: number; hapaxEntities: number };
-      return { entities: row.entities, hapaxEntities: row.hapaxEntities };
+      return seg("entities-count", () => {
+        const row = db
+          .prepare(
+            `SELECT
+               COUNT(*) AS entities,
+               COUNT(CASE WHEN session_count = 1 THEN 1 END) AS hapaxEntities
+             FROM entities`,
+          )
+          .get() as { entities: number; hapaxEntities: number };
+        return { entities: row.entities, hapaxEntities: row.hapaxEntities };
+      });
     },
     getFactStats() {
-      const row = db
-        .prepare(
-          `SELECT
-             COUNT(CASE WHEN retired_at IS NULL AND superseded_by IS NULL THEN 1 END) AS factsActive,
-             COUNT(CASE WHEN retired_at IS NULL AND superseded_by IS NOT NULL THEN 1 END) AS factsSuperseded,
-             COUNT(CASE WHEN retired_at IS NOT NULL THEN 1 END) AS factsRetired
-           FROM facts`,
-        )
-        .get() as { factsActive: number; factsSuperseded: number; factsRetired: number };
-      return {
-        factsActive: row.factsActive,
-        factsSuperseded: row.factsSuperseded,
-        factsRetired: row.factsRetired,
-      };
+      return seg("facts-count", () => {
+        const row = db
+          .prepare(
+            `SELECT
+               COUNT(CASE WHEN retired_at IS NULL AND superseded_by IS NULL THEN 1 END) AS factsActive,
+               COUNT(CASE WHEN retired_at IS NULL AND superseded_by IS NOT NULL THEN 1 END) AS factsSuperseded,
+               COUNT(CASE WHEN retired_at IS NOT NULL THEN 1 END) AS factsRetired
+             FROM facts`,
+          )
+          .get() as { factsActive: number; factsSuperseded: number; factsRetired: number };
+        return {
+          factsActive: row.factsActive,
+          factsSuperseded: row.factsSuperseded,
+          factsRetired: row.factsRetired,
+        };
+      });
     },
     getMarkers() {
-      const row = db.prepare("SELECT COUNT(*) AS n FROM markers").get() as { n: number };
-      return row.n;
+      return seg("markers-count", () => {
+        const row = db.prepare("SELECT COUNT(*) AS n FROM markers").get() as { n: number };
+        return row.n;
+      });
     },
     getExemplars() {
-      const row = db.prepare("SELECT COUNT(*) AS n FROM code_exemplars").get() as { n: number };
-      return row.n;
+      return seg("exemplars-count", () => {
+        const row = db.prepare("SELECT COUNT(*) AS n FROM code_exemplars").get() as { n: number };
+        return row.n;
+      });
     },
   };
 }

@@ -152,6 +152,15 @@ describe("runScheduledBackup (real sqlite)", () => {
     copy.close();
   });
 
+  it("names the finalize phase when it crosses the instrumented threshold", async () => {
+    const lines: string[] = [];
+    const res = await runScheduledBackup(deps({
+      timing: { logger: (m: string) => lines.push(m), thresholdMs: 0 },
+    }));
+    expect(res.status).toBe("ok");
+    expect(lines).toEqual([expect.stringMatching(/^\[loop\] sync db-backup:finalize \d/)]);
+  });
+
   it("skips while the newest scheduled snapshot is inside the interval", async () => {
     await runScheduledBackup(deps());
     clock.current = new Date("2026-11-11T06:30:00Z"); // +1h < 24h

@@ -171,14 +171,24 @@ export class HermesAgentAdapter implements TranscriptAdapter {
 
   async discover(options?: DiscoverOptions): Promise<ReadonlyArray<string>> {
     if (!existsSync(this.dbPath)) return [];
-    let db: Database.Database | undefined;
     try {
-      db = new Database(this.dbPath, { readonly: true });
-      // Older state.db schemas have no `source` column; nothing to filter there.
-      const hasSource = db
-        .prepare<[], { name: string }>("SELECT name FROM pragma_table_info('sessions')")
-        .all()
-        .some((c) => c.name === "source");
+      // Schema probe stays inline (one fast open); the full id scan runs on
+      // a one-shot read-only worker (T3367) so a large remote DB never blocks
+      // the loop inside scheduler-tick or the slo-metrics refresh.
+      let hasSource = false;
+      {
+        let probe: Database.Database | undefined;
+        try {
+          probe = new Database(this.dbPath, { readonly: true });
+          // Older state.db schemas have no `source` column; nothing to filter there.
+          hasSource = probe
+            .prepare<[], { name: string }>("SELECT name FROM pragma_table_info('sessions')")
+            .all()
+            .some((c) => c.name === "source");
+        } finally {
+          probe?.close();
+        }
+      }
       const clauses: string[] = [];
       const params: (string | number)[] = [];
       if (options?.since) {
@@ -190,14 +200,15 @@ export class HermesAgentAdapter implements TranscriptAdapter {
         params.push(...this.excludeSources);
       }
       const where = clauses.length > 0 ? `WHERE ${clauses.join(" AND ")}` : "";
-      const rows = db
-        .prepare<(string | number)[], { id: string }>(`SELECT id FROM sessions ${where} ORDER BY started_at ASC`)
-        .all(...params);
+      const rows = await queryReadonly<{ id: string }>(
+        this.dbPath,
+        `SELECT id FROM sessions ${where} ORDER BY started_at ASC`,
+        params,
+        { label: "hermes-agent discover worker" },
+      );
       return rows.map((r) => this.sourceKey(r.id));
     } catch {
       return [];
-    } finally {
-      db?.close();
     }
   }
 
@@ -272,25 +283,28 @@ export class HermesAgentAdapter implements TranscriptAdapter {
   async parseSession(source: string): Promise<SessionChunk | null> {
     const sessionId = this.sessionIdOf(source);
     if (!existsSync(this.dbPath)) return null;
-    let db: Database.Database | undefined;
     try {
-      db = new Database(this.dbPath, { readonly: true });
-
-      const session = db
-        .prepare<[string], SessionRow>(
+      // Both reads run on one-shot read-only workers (T3367); only the
+      // turn assembly below touches the main thread.
+      const [sessions, messages] = await Promise.all([
+        queryReadonly<SessionRow>(
+          this.dbPath,
           `SELECT id, title, started_at, ended_at FROM sessions WHERE id = ?`,
-        )
-        .get(sessionId);
-      if (!session) return null;
-
-      const messages = db
-        .prepare<[string], MessageRow>(
+          [sessionId],
+          { label: "hermes-agent session worker" },
+        ),
+        queryReadonly<MessageRow>(
+          this.dbPath,
           `SELECT id, role, content, tool_calls, tool_name, timestamp
            FROM messages WHERE session_id = ? ORDER BY timestamp ASC`,
-        )
-        .all(sessionId);
+          [sessionId],
+          { label: "hermes-agent messages worker" },
+        ),
+      ]);
+      const session = sessions[0];
+      if (!session) return null;
 
-      const turns = extractTurns(messages);
+      const turns = extractTurns([...messages]);
       if (turns.length === 0) return null;
 
       const startedAt = normalizeTimestamp(session.started_at);
@@ -317,8 +331,8 @@ export class HermesAgentAdapter implements TranscriptAdapter {
         text: transcript,
         label,
       };
-    } finally {
-      db?.close();
+    } catch {
+      return null;
     }
   }
 }

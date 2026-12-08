@@ -33,6 +33,11 @@ import type {
 } from "@ports/transcript-adapter.js";
 import { queryDbReadonly } from "@core/storage/sqlite-read-offloop.js";
 import { yieldToEventLoop } from "@core/util/yield-loop.js";
+import {
+  INGEST_SEGMENT_THRESHOLD_MS,
+  timeSyncSlice,
+  type SyncSliceTimingOptions,
+} from "@core/scheduler/loop-monitor.js";
 import { recordIngestProgress } from "@core/health/classify-outcomes.js";
 
 export interface ScanResult {
@@ -337,18 +342,21 @@ export function recordClassified(
   sourcePath: string,
   sessionId: string,
   fileSize: number,
+  timing?: SyncSliceTimingOptions,
 ): void {
-  db.prepare(
-    `INSERT INTO adapter_state
-       (adapter_name, source_path, last_offset, file_size, session_id, failure_count, last_processed_at)
-     VALUES (?, ?, ?, ?, ?, 0, datetime('now'))
-     ON CONFLICT(adapter_name, source_path) DO UPDATE SET
-       last_offset = excluded.last_offset,
-       file_size = excluded.file_size,
-       session_id = excluded.session_id,
-       failure_count = 0,
-       last_processed_at = excluded.last_processed_at`,
-  ).run(adapterName, sourcePath, fileSize, fileSize, sessionId);
+  timeSyncSlice("ingest", "classify-persist", () => {
+    db.prepare(
+      `INSERT INTO adapter_state
+         (adapter_name, source_path, last_offset, file_size, session_id, failure_count, last_processed_at)
+       VALUES (?, ?, ?, ?, ?, 0, datetime('now'))
+       ON CONFLICT(adapter_name, source_path) DO UPDATE SET
+         last_offset = excluded.last_offset,
+         file_size = excluded.file_size,
+         session_id = excluded.session_id,
+         failure_count = 0,
+         last_processed_at = excluded.last_processed_at`,
+    ).run(adapterName, sourcePath, fileSize, fileSize, sessionId);
+  }, { ...timing, thresholdMs: timing?.thresholdMs ?? INGEST_SEGMENT_THRESHOLD_MS });
 }
 
 export function recordFailed(
@@ -356,16 +364,19 @@ export function recordFailed(
   adapterName: string,
   sourcePath: string,
   fileSize: number,
+  timing?: SyncSliceTimingOptions,
 ): void {
-  db.prepare(
-    `INSERT INTO adapter_state
-       (adapter_name, source_path, last_offset, file_size, session_id, failure_count, last_processed_at)
-     VALUES (?, ?, ?, ?, NULL, 1, datetime('now'))
-     ON CONFLICT(adapter_name, source_path) DO UPDATE SET
-       file_size = excluded.file_size,
-       failure_count = failure_count + 1,
-       last_processed_at = excluded.last_processed_at`,
-  ).run(adapterName, sourcePath, fileSize, fileSize);
+  timeSyncSlice("ingest", "classify-persist", () => {
+    db.prepare(
+      `INSERT INTO adapter_state
+         (adapter_name, source_path, last_offset, file_size, session_id, failure_count, last_processed_at)
+       VALUES (?, ?, ?, ?, NULL, 1, datetime('now'))
+       ON CONFLICT(adapter_name, source_path) DO UPDATE SET
+         file_size = excluded.file_size,
+         failure_count = failure_count + 1,
+         last_processed_at = excluded.last_processed_at`,
+    ).run(adapterName, sourcePath, fileSize, fileSize);
+  }, { ...timing, thresholdMs: timing?.thresholdMs ?? INGEST_SEGMENT_THRESHOLD_MS });
 }
 
 export async function scanOncePg(
@@ -477,17 +488,20 @@ export function recordSkipped(
   adapterName: string,
   sourcePath: string,
   fileSize: number,
+  timing?: SyncSliceTimingOptions,
 ): void {
-  db.prepare(
-    `INSERT INTO adapter_state
-       (adapter_name, source_path, last_offset, file_size, session_id, failure_count, last_processed_at)
-     VALUES (?, ?, ?, ?, NULL, 0, datetime('now'))
-     ON CONFLICT(adapter_name, source_path) DO UPDATE SET
-       last_offset = excluded.last_offset,
-       file_size = excluded.file_size,
-       failure_count = 0,
-       last_processed_at = excluded.last_processed_at`,
-  ).run(adapterName, sourcePath, fileSize, fileSize);
+  timeSyncSlice("ingest", "classify-persist", () => {
+    db.prepare(
+      `INSERT INTO adapter_state
+         (adapter_name, source_path, last_offset, file_size, session_id, failure_count, last_processed_at)
+       VALUES (?, ?, ?, ?, NULL, 0, datetime('now'))
+       ON CONFLICT(adapter_name, source_path) DO UPDATE SET
+         last_offset = excluded.last_offset,
+         file_size = excluded.file_size,
+         failure_count = 0,
+         last_processed_at = excluded.last_processed_at`,
+    ).run(adapterName, sourcePath, fileSize, fileSize);
+  }, { ...timing, thresholdMs: timing?.thresholdMs ?? INGEST_SEGMENT_THRESHOLD_MS });
 }
 
 export async function recordSkippedPg(

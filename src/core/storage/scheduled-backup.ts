@@ -34,6 +34,7 @@ import Database from "better-sqlite3";
 import { statfs } from "node:fs";
 import { chmodSync, mkdirSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
+import { timeSyncSlice, type SyncSliceTimingOptions } from "@core/scheduler/loop-monitor.js";
 import { backupDir } from "./backup-rotation.js";
 import { runQuickCheckOnFile, type BackupCheckResult } from "./backup-check.js";
 import { offdiskDir, predeployKeepDays, removeWithSidecars, runPredeployRetention, runWeeklyOffdiskCopy, weeklyKeep } from "./predeploy-retention.js";
@@ -158,6 +159,8 @@ export interface BackupRunDeps {
   readonly freeBytes?: (path: string) => Promise<number>;
   /** Post-write verify of the backup *file*; injectable for tests. */
   readonly quickCheck?: (file: string) => Promise<BackupCheckResult>;
+  /** Loop-monitor sink/threshold for the `[loop] sync db-backup:finalize` line. */
+  readonly timing?: SyncSliceTimingOptions;
 }
 
 function defaultFreeBytes(path: string): Promise<number> {
@@ -270,34 +273,39 @@ export async function runScheduledBackup(deps: BackupRunDeps): Promise<BackupRun
     log(`[backup] ${name} ${mib(bytes)} in ${ms}ms check=FAILED pruned=0 (snapshot discarded, everything kept)`);
     return { status: "failed", bytes, ms, integrityOk: false, reason: check.error ?? "quick_check failed" };
   }
-  renameSync(partial, dest);
-  // The check may have left sidecars next to the temp name; the promoted
-  // final must stand alone.
-  removeWithSidecars(partial);
-  // Rotation runs only once the replacement is verified and promoted: a
-  // failed pass (above) keeps every existing snapshot rather than trading
-  // known-good copies for nothing.
-  // T3201: one retention window for both nightly generations — the day the
-  // operator runs `nlm backup` by hand must not escape the keep count.
-  const pruned = nightlySnapshotsToPrune(present(), backupKeep(env));
-  for (const victim of pruned) {
-    if (victim === name) continue;
-    // Sidecars (`-shm`/`-wal` left next to a snapshot) die with their base.
-    for (const f of [victim, `${victim}-shm`, `${victim}-wal`]) {
-      rmSync(join(dir, f), { force: true });
+  // Promotion + rotation + pre-deploy retention are synchronous fs work on
+  // the db-backup job; instrumented so a future stall here names the phase.
+  const pruned = timeSyncSlice("db-backup", "finalize", (): ReadonlyArray<string> => {
+    renameSync(partial, dest);
+    // The check may have left sidecars next to the temp name; the promoted
+    // final must stand alone.
+    removeWithSidecars(partial);
+    // Rotation runs only once the replacement is verified and promoted: a
+    // failed pass (above) keeps every existing snapshot rather than trading
+    // known-good copies for nothing.
+    // T3201: one retention window for both nightly generations — the day the
+    // operator runs `nlm backup` by hand must not escape the keep count.
+    const pruned: string[] = [...nightlySnapshotsToPrune(present(), backupKeep(env))];
+    for (const victim of pruned) {
+      if (victim === name) continue;
+      // Sidecars (`-shm`/`-wal` left next to a snapshot) die with their base.
+      for (const f of [victim, `${victim}-shm`, `${victim}-wal`]) {
+        rmSync(join(dir, f), { force: true });
+      }
     }
-  }
-  // T3201: the backup job enforces the rest of the policy itself —
-  // pre-deploy bak-* cleanup (newest always kept, refused when the last
-  // verification failed) plus the weekly off-disk copy when a target is
-  // configured. Best-effort: a retention failure must not fail a verified
-  // backup.
-  try {
-    const pre = runPredeployRetention(dataDir, { keepDays: predeployKeepDays(env), logger: log });
-    if (pre.refused) log(`[backup] WARN ${pre.refused}`);
-  } catch (e) {
-    log(`[backup] WARN pre-deploy retention skipped: ${e instanceof Error ? e.message : String(e)}`);
-  }
+    // T3201: the backup job enforces the rest of the policy itself —
+    // pre-deploy bak-* cleanup (newest always kept, refused when the last
+    // verification failed) plus the weekly off-disk copy when a target is
+    // configured. Best-effort: a retention failure must not fail a verified
+    // backup.
+    try {
+      const pre = runPredeployRetention(dataDir, { keepDays: predeployKeepDays(env), logger: log });
+      if (pre.refused) log(`[backup] WARN ${pre.refused}`);
+    } catch (e) {
+      log(`[backup] WARN pre-deploy retention skipped: ${e instanceof Error ? e.message : String(e)}`);
+    }
+    return pruned;
+  }, deps.timing ?? {});
   const weeklyDir = offdiskDir(env);
   if (weeklyDir !== null) {
     try {

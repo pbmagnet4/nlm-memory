@@ -409,3 +409,39 @@ describe("HermesAgentAdapter.stat", () => {
     expect(adapter.stat(`${dbPath}::missing`)).toBeNull();
   });
 });
+
+describe("HermesAgentAdapter off-loop reads (T3367)", () => {
+  it("discover honors excludeSources through the worker", async () => {
+    const now = Date.now() / 1000;
+    db.prepare(
+      "INSERT INTO sessions (id, source, title, started_at, ended_at) VALUES (?, ?, ?, ?, ?)",
+    ).run("s_keep", "cli", "keep", now - 3600, now);
+    db.prepare(
+      "INSERT INTO sessions (id, source, title, started_at, ended_at) VALUES (?, ?, ?, ?, ?)",
+    ).run("s_skip", "noisy", "skip", now - 3600, now);
+    db.close();
+
+    const adapter = new HermesAgentAdapter({ dbPath, excludeSources: ["noisy"] });
+    expect(await adapter.discover()).toEqual([`${dbPath}::s_keep`]);
+  });
+
+  it("parseSession reads a many-message session through the worker", async () => {
+    const now = Date.now() / 1000;
+    addSession(db, { id: "sess_bulk", startedAt: now - 300, endedAt: now });
+    for (let i = 0; i < 50; i++) {
+      addMessage(db, {
+        sessionId: "sess_bulk",
+        role: i % 2 === 0 ? "user" : "assistant",
+        content: `message ${i}`,
+        timestamp: now - 300 + i,
+      });
+    }
+    db.close();
+
+    const adapter = new HermesAgentAdapter({ dbPath });
+    const chunk = await adapter.parseSession("sess_bulk");
+    expect(chunk?.turnCount).toBe(50);
+    expect(chunk?.text).toContain("message 0");
+    expect(chunk?.text).toContain("message 49");
+  });
+});
