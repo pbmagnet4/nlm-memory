@@ -18,12 +18,25 @@
  * (Promise RAID / NAS mount); no target is configured in the repo — when it
  * is unset no copy is attempted. At most one copy per 7 days: the newest
  * verified snapshot is copied only when the target holds nothing fresher.
+ *
+ * T3400: every filesystem touch of the off-disk target (existence/mount
+ * checks, listing, copy, chmod, verify, prune) runs in a child process
+ * with a hard timeout — never on the daemon main thread, where a
+ * TCC-blocked open() on a stale mount parked the loop for ~24 min (RC15).
+ * Unlike worker.terminate(), which hangs when the thread is parked in a
+ * blocking open(), SIGKILL always reaps the child. See docs/backups.md
+ * for the macOS permission the launchd job needs for external volumes.
  */
 
+import Database from "better-sqlite3";
+import { spawn } from "node:child_process";
 import { chmodSync, copyFileSync, existsSync, readdirSync, readFileSync, renameSync, rmSync, statSync, type Stats } from "node:fs";
+import { rm } from "node:fs/promises";
+import { createRequire } from "node:module";
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, resolve, sep } from "node:path";
-import { runQuickCheckOnFile, type BackupCheckResult } from "./backup-check.js";
+import { fileURLToPath } from "node:url";
+import { type BackupCheckResult } from "./backup-check.js";
 import { pickNewestBackup } from "./restore-drill.js";
 
 export const PREDEPLOY_KEEP_DAYS_DEFAULT = 7;
@@ -132,14 +145,29 @@ export interface PredeployRetentionResult {
   readonly refused?: string;
 }
 
+const yieldToLoop = (): Promise<void> => new Promise((resolve) => setImmediate(resolve));
+
 /**
- * Delete expired pre-deploy groups in `dataDir` (the dir holding
- * canonical.sqlite), logging every deletion. Fail-closed: a missing,
- * unreadable, or failed integrity record deletes nothing.
+ * T3400 follow-up: delete files one at a time with an event-loop turn
+ * between files. Each unlink runs on the libuv threadpool, so a victim
+ * burst (one unlink per expired ~2 GB copy) never stalls the main thread
+ * the way the synchronous rmSync burst did (579ms on the RC15 shape).
  */
-export function runPredeployRetention(
+export async function removeFilesYielding(paths: ReadonlyArray<string>): Promise<void> {
+  for (const p of paths) {
+    await rm(p, { force: true });
+    await yieldToLoop();
+  }
+}
+
+/**
+ * Synchronous selection half of pre-deploy retention: integrity gate,
+ * directory read, victim computation. Fast local fs only; the deletions
+ * themselves run async via runPredeployRetention/deletePredeployVictims.
+ */
+export function planPredeployRetention(
   dataDir: string,
-  opts: { nowMs?: number; keepDays?: number; logger?: (msg: string) => void } = {},
+  opts: { nowMs?: number; keepDays?: number | undefined; logger?: ((msg: string) => void) | undefined } = {},
 ): PredeployRetentionResult {
   const log = opts.logger ?? ((m: string) => console.error(m));
   const nowMs = opts.nowMs ?? Date.now();
@@ -168,11 +196,37 @@ export function runPredeployRetention(
     keepDays: opts.keepDays,
     integrity,
   });
-  for (const victim of pruned) {
-    rmSync(join(dataDir, victim), { force: true });
-    log(`[backup] pruned pre-deploy copy ${victim}`);
-  }
   return { pruned, keptNewest: groups.length > 0 ? groups[groups.length - 1]!.base : null };
+}
+
+/** Delete planned victims with per-file logging, yielding between files. */
+export async function deletePredeployVictims(
+  dataDir: string,
+  pruned: ReadonlyArray<string>,
+  logger: (msg: string) => void,
+): Promise<void> {
+  for (const victim of pruned) {
+    await removeFilesYielding([join(dataDir, victim)]);
+    logger(`[backup] pruned pre-deploy copy ${victim}`);
+  }
+}
+
+/**
+ * Delete expired pre-deploy groups in `dataDir` (the dir holding
+ * canonical.sqlite), logging every deletion. Fail-closed: a missing,
+ * unreadable, or failed integrity record deletes nothing. Deletions run
+ * one at a time with a loop turn between files (see removeFilesYielding).
+ */
+export async function runPredeployRetention(
+  dataDir: string,
+  opts: { nowMs?: number; keepDays?: number | undefined; logger?: ((msg: string) => void) | undefined } = {},
+): Promise<PredeployRetentionResult> {
+  const log = opts.logger ?? ((m: string) => console.error(m));
+  const planned = planPredeployRetention(dataDir, { ...opts, logger: log });
+  if (!planned.refused) {
+    await deletePredeployVictims(dataDir, planned.pruned, log);
+  }
+  return planned;
 }
 
 /** Off-disk weekly target dir, or null when none is configured. */
@@ -199,6 +253,30 @@ export interface WeeklyCopyResult {
 
 function errText(e: unknown): string {
   return e instanceof Error ? e.message : String(e);
+}
+
+/**
+ * T3400: inline quick_check for the off-disk child. Spawning the check
+ * worker from inside the child would nest workers for no gain — the
+ * off-disk child is already off the main thread, which is the whole
+ * point. Same verdict shape as backup-check-worker (first bad lines).
+ */
+export async function quickCheckInlineFile(file: string): Promise<BackupCheckResult> {
+  try {
+    const db = new Database(file, { readonly: true, fileMustExist: true });
+    try {
+      const rows = db.pragma("quick_check") as Array<Record<string, string>>;
+      const bad = rows
+        .map((r) => String(Object.values(r)[0]))
+        .filter((v) => v !== "ok");
+      if (bad.length === 0) return { ok: true };
+      return { ok: false, error: bad.slice(0, 3).join("; ") };
+    } finally {
+      db.close();
+    }
+  } catch (e) {
+    return { ok: false, error: errText(e) };
+  }
 }
 
 /**
@@ -265,24 +343,30 @@ export function resolveWeeklyDir(raw: string, roots: WeeklyDirRoots): WeeklyDirC
  * failed verification discards the temp, keeps every existing copy, and
  * prunes nothing; pruning without a fresh verified copy first re-verifies
  * the newest target copy and refuses when that check fails. Only exact
- * weekly-pattern names are ever counted or pruned. Never throws: callers
- * treat this as best-effort next to the local backup.
+ * weekly-pattern names are ever counted or pruned.
+ *
+ * T3400: this function is fully synchronous and touches only the off-disk
+ * target plus the local backups dir — call it ONLY inside the off-disk
+ * child process (or unit tests). The daemon-facing entry is runWeeklyOffdiskCopy,
+ * which runs this body in a child process with a hard timeout. Never throws for
+ * expected states (it returns soft-fail results); an unexpected throw
+ * propagates to the child boundary, which converts it to a soft fail.
  */
-export async function runWeeklyOffdiskCopy(opts: {
+export async function runWeeklyOffdiskSync(opts: {
   readonly backupsDir: string;
   readonly targetDir: string;
   /** Guard root: the NLM data dir. The target must resolve outside it. */
   readonly dataDir: string;
-  readonly keep?: number;
-  readonly nowMs?: number;
-  readonly logger?: (msg: string) => void;
-  readonly quickCheck?: (file: string) => Promise<BackupCheckResult>;
-  readonly copyFile?: (src: string, dst: string) => void;
+  readonly keep?: number | undefined;
+  readonly nowMs?: number | undefined;
+  readonly logger?: ((msg: string) => void) | undefined;
+  readonly quickCheck?: ((file: string) => Promise<BackupCheckResult>) | undefined;
+  readonly copyFile?: ((src: string, dst: string) => void) | undefined;
 }): Promise<WeeklyCopyResult> {
   const log = opts.logger ?? ((m: string) => console.error(m));
   const nowMs = opts.nowMs ?? Date.now();
   const keep = opts.keep ?? WEEKLY_KEEP_DEFAULT;
-  const quickCheck = opts.quickCheck ?? runQuickCheckOnFile;
+  const quickCheck = opts.quickCheck ?? quickCheckInlineFile;
   const copyFile = opts.copyFile ?? copyFileSync;
   const checked = resolveWeeklyDir(opts.targetDir, { dataDir: opts.dataDir, backupsDir: opts.backupsDir });
   if (!checked.ok) {
@@ -312,8 +396,13 @@ export async function runWeeklyOffdiskCopy(opts: {
     return { copied: null, skipped, pruned: [] };
   }
   // Stale temps from an interrupted pass are never valid copies.
-  for (const f of readdirSync(targetDir)) {
-    if (/\.partial(-shm|-wal)?$/.test(f)) removeWithSidecars(join(targetDir, f));
+  try {
+    for (const f of readdirSync(targetDir)) {
+      if (/\.partial(-shm|-wal)?$/.test(f)) removeWithSidecars(join(targetDir, f));
+    }
+  } catch {
+    // Target became unreadable between stat and sweep; the snapshots()
+    // read below treats it as empty and the pass proceeds safely.
   }
   const snapshots = (): { name: string; mtimeMs: number }[] => {
     let names: string[];
@@ -402,6 +491,299 @@ export async function runWeeklyOffdiskCopy(opts: {
     log(`[backup] pruned off-disk copy ${v}`);
   }
   return { copied, skipped: copied ? "" : "off-disk target already fresh (<7d)", pruned: victims };
+}
+
+/** T3400 budgets: listing probes must answer fast; the copy scales with size. */
+export const OFFDISK_INSPECT_TIMEOUT_MS = 60_000;
+export const OFFDISK_COPY_TIMEOUT_BASE_MS = 120_000;
+export const OFFDISK_COPY_TIMEOUT_MAX_MS = 900_000;
+const OFFDISK_COPY_MIN_RATE_BPS = 5 * 1024 * 1024; // 5 MiB/s sustained
+
+/** Size-proportional overall budget for the execute phase (copy + verify + prune). */
+export function weeklyCopyTimeoutMs(bytes: number): number {
+  return Math.min(
+    OFFDISK_COPY_TIMEOUT_MAX_MS,
+    OFFDISK_COPY_TIMEOUT_BASE_MS + Math.ceil((Math.max(0, bytes) / OFFDISK_COPY_MIN_RATE_BPS) * 1000),
+  );
+}
+
+export class OffdiskTimeout extends Error {
+  readonly ms: number;
+  readonly path: string;
+  constructor(ms: number, path: string) {
+    super(`timed out after ${ms}ms on ${path}`);
+    this.name = "OffdiskTimeout";
+    this.ms = ms;
+    this.path = path;
+  }
+}
+
+export interface OffdiskSnapshotRef {
+  readonly name: string;
+  readonly mtimeMs: number;
+}
+
+export interface OffdiskSourceRef {
+  readonly path: string;
+  readonly bytes: number;
+}
+
+export type OffdiskTargetStatus = { readonly ok: true } | { readonly ok: false; readonly skipped: string };
+
+export interface OffdiskInspectResult {
+  readonly existing: OffdiskSnapshotRef[];
+  readonly source: OffdiskSourceRef | null;
+  readonly target: OffdiskTargetStatus;
+}
+
+/**
+ * T3400: read-only probe of the off-disk target plus the newest local
+ * snapshot. Synchronous fs — call only inside the off-disk child (or
+ * unit tests). Posts JSON-serializable data straight back.
+ */
+export function inspectWeeklyTargetSync(opts: {
+  readonly backupsDir: string;
+  readonly targetDir: string;
+  readonly dataDir: string;
+}): OffdiskInspectResult {
+  const checked = resolveWeeklyDir(opts.targetDir, { dataDir: opts.dataDir, backupsDir: opts.backupsDir });
+  if (!checked.ok) return { existing: [], source: null, target: { ok: false, skipped: checked.reason } };
+  const targetDir = checked.dir;
+  let targetStat: Stats | null = null;
+  try {
+    targetStat = statSync(targetDir);
+  } catch {
+    targetStat = null;
+  }
+  if (targetStat === null) {
+    const skipped = existsSync(dirname(targetDir))
+      ? `off-disk target does not exist (create it on the mounted volume): ${targetDir}`
+      : `off-disk target volume not mounted (parent missing): ${targetDir}`;
+    return { existing: [], source: null, target: { ok: false, skipped } };
+  }
+  if (!targetStat.isDirectory()) {
+    return { existing: [], source: null, target: { ok: false, skipped: `off-disk target is not a directory: ${targetDir}` } };
+  }
+  const existing: OffdiskSnapshotRef[] = [];
+  try {
+    for (const n of readdirSync(targetDir).filter((f) => WEEKLY_COPY_RE.test(f))) {
+      try {
+        existing.push({ name: n, mtimeMs: statSync(join(targetDir, n)).mtimeMs });
+      } catch {
+        // A file that vanished mid-listing is not fresh evidence.
+      }
+    }
+  } catch {
+    // Unreadable between stat and list; execute rechecks before pruning.
+  }
+  existing.sort((a, b) => b.mtimeMs - a.mtimeMs || (a.name < b.name ? -1 : 1));
+  const newest = pickNewestBackup(opts.backupsDir);
+  if (!newest) return { existing, source: null, target: { ok: true } };
+  let bytes = 0;
+  try {
+    bytes = statSync(newest).size;
+  } catch {
+    bytes = 0;
+  }
+  return { existing, source: { path: newest, bytes }, target: { ok: true } };
+}
+
+export type OffdiskOp = "inspect" | "execute";
+
+export interface OffdiskInspectPayload {
+  readonly backupsDir: string;
+  readonly targetDir: string;
+  readonly dataDir: string;
+}
+
+export interface OffdiskExecutePayload {
+  readonly backupsDir: string;
+  readonly targetDir: string;
+  readonly dataDir: string;
+  readonly keep: number;
+  readonly nowMs: number;
+}
+
+export interface OffdiskExecuteReply {
+  readonly result: WeeklyCopyResult;
+  readonly logs: string[];
+}
+
+interface OffdiskChildEntry {
+  readonly file: string;
+  readonly execArgv: string[];
+}
+
+/**
+ * T3400: locate the child entry. Compiled production runs dist/*.js
+ * directly; source checkouts (dev, tests) run the .ts sibling through the
+ * tsx loader. Note: the bare `tsx` hook (not tsx/esm/api) is required —
+ * only it maps the codebase's `.js`-suffixed relative imports to `.ts`.
+ */
+function offdiskChildEntry(): OffdiskChildEntry {
+  const jsFile = fileURLToPath(new URL("./offdisk-child.js", import.meta.url));
+  if (import.meta.url.endsWith(".ts")) {
+    const loader = createRequire(import.meta.url).resolve("tsx");
+    return { file: jsFile.replace(/\.js$/, ".ts"), execArgv: ["--import", loader] };
+  }
+  return { file: jsFile, execArgv: [] };
+}
+
+/**
+ * T3400: run one off-disk op in a child process with a hard timeout.
+ * Unlike worker.terminate() — which hangs when the thread is parked in a
+ * blocking open() — SIGKILL always reaps the child, so the timeout is
+ * guaranteed and the daemon keeps serving.
+ */
+function callOffdiskChild<T>(op: OffdiskOp, payload: unknown, path: string, timeoutMs: number): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    let child: ReturnType<typeof spawn>;
+    try {
+      const { file, execArgv } = offdiskChildEntry();
+      child = spawn(process.execPath, [...execArgv, file, op, JSON.stringify(payload)], {
+        stdio: ["ignore", "pipe", "pipe"],
+      });
+    } catch (e) {
+      reject(e instanceof Error ? e : new Error(String(e)));
+      return;
+    }
+    let out = "";
+    let err = "";
+    let settled = false;
+    const stdout = child.stdout;
+    const stderr = child.stderr;
+    if (stdout === null || stderr === null) {
+      reject(new Error("off-disk child has no pipes"));
+      return;
+    }
+    const done = (fn: () => void): void => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      fn();
+    };
+    stdout.on("data", (d: Buffer) => {
+      out += d.toString("utf8");
+      if (out.length > 1_000_000) {
+        // Runaway printer: kill it; the exit handler below reports.
+        try {
+          child.kill("SIGKILL");
+        } catch {
+          // Already gone; exit handler settles.
+        }
+      }
+    });
+    stderr.on("data", (d: Buffer) => {
+      err += d.toString("utf8");
+    });
+    const timer = setTimeout(() => {
+      try {
+        child.kill("SIGKILL");
+      } catch {
+        // Raced with natural exit; the exit handler settles.
+      }
+      // NOTE: no exit-wait here — a SIGKILLed process is reaped by the
+      // runtime and the exit handler below is a no-op once settled.
+      done(() => reject(new OffdiskTimeout(timeoutMs, path)));
+    }, timeoutMs);
+    timer.unref();
+    child.once("error", (e) => done(() => reject(e)));
+    child.once("exit", (code, signal) => {
+      done(() => {
+        if (code !== 0 || signal !== null) {
+          reject(new Error(`off-disk child exited (code ${code}, signal ${signal}): ${err.slice(-500)}`));
+          return;
+        }
+        let body: unknown;
+        try {
+          body = JSON.parse(out) as unknown;
+        } catch {
+          reject(new Error(`off-disk child returned unparseable output: ${out.slice(0, 200)}`));
+          return;
+        }
+        if (typeof body === "object" && body !== null && typeof (body as { __offdiskChildError?: unknown }).__offdiskChildError === "string") {
+          reject(new Error((body as { __offdiskChildError: string }).__offdiskChildError));
+          return;
+        }
+        resolve(body as T);
+      });
+    });
+  });
+}
+
+/**
+ * T3400: daemon-facing weekly off-disk entry. No filesystem operation on
+ * the off-disk target runs on the calling thread: pure-string validation
+ * happens here, everything else (existence/mount checks, listing, copy,
+ * verify, prune) runs in a child process with a hard timeout — 60s for the
+ * inspect phase, size-proportional for copy. A hung or permission-blocked
+ * target kills the child, logs ONE error naming the path, and the
+ * daemon keeps serving. Returns a soft-fail result on every failure path.
+ */
+export async function runWeeklyOffdiskCopy(opts: {
+  readonly backupsDir: string;
+  readonly targetDir: string;
+  /** Guard root: the NLM data dir. The target must resolve outside it. */
+  readonly dataDir: string;
+  readonly keep?: number;
+  readonly nowMs?: number;
+  readonly logger?: (msg: string) => void;
+  /** Override for the execute-phase budget (tests). Inspect stays 60s. */
+  readonly timeoutMs?: number;
+}): Promise<WeeklyCopyResult> {
+  const log = opts.logger ?? ((m: string) => console.error(m));
+  const nowMs = opts.nowMs ?? Date.now();
+  const keep = opts.keep ?? WEEKLY_KEEP_DEFAULT;
+  const checked = resolveWeeklyDir(opts.targetDir, { dataDir: opts.dataDir, backupsDir: opts.backupsDir });
+  if (!checked.ok) {
+    log(`[backup] ERROR weekly off-disk copy refused: ${checked.reason} (no copy, no prune)`);
+    return { copied: null, skipped: checked.reason, pruned: [], refused: checked.reason };
+  }
+  const targetDir = checked.dir;
+  let inspected: OffdiskInspectResult;
+  try {
+    inspected = await callOffdiskChild<OffdiskInspectResult>(
+      "inspect",
+      { backupsDir: opts.backupsDir, targetDir, dataDir: opts.dataDir },
+      targetDir,
+      OFFDISK_INSPECT_TIMEOUT_MS,
+    );
+  } catch (e) {
+    const reason = e instanceof OffdiskTimeout
+      ? `weekly off-disk inspect timed out after ${e.ms}ms on ${targetDir} (child killed, existing copies kept, nothing pruned)`
+      : `weekly off-disk inspect failed on ${targetDir}: ${e instanceof Error ? e.message : String(e)} (existing copies kept, nothing pruned)`;
+    log(`[backup] ERROR ${reason}`);
+    return { copied: null, skipped: reason, pruned: [] };
+  }
+  if (!inspected.target.ok) {
+    log(`[backup] WARN weekly off-disk copy skipped: ${inspected.target.skipped}`);
+    return { copied: null, skipped: inspected.target.skipped, pruned: [] };
+  }
+  if (inspected.source === null) return { copied: null, skipped: "no snapshots to copy", pruned: [] };
+  const freshest = inspected.existing.length > 0 ? inspected.existing[0]!.mtimeMs : 0;
+  const needCopy = nowMs - freshest >= WEEKLY_COPY_INTERVAL_MS;
+  if (!needCopy && inspected.existing.length <= keep) {
+    return { copied: null, skipped: "off-disk target already fresh (<7d)", pruned: [] };
+  }
+  const execTimeout = opts.timeoutMs ?? (needCopy && inspected.source
+    ? weeklyCopyTimeoutMs(inspected.source.bytes)
+    : OFFDISK_INSPECT_TIMEOUT_MS);
+  try {
+    const reply = await callOffdiskChild<OffdiskExecuteReply>(
+      "execute",
+      { backupsDir: opts.backupsDir, targetDir, dataDir: opts.dataDir, keep, nowMs },
+      targetDir,
+      execTimeout,
+    );
+    for (const m of reply.logs) log(m);
+    return reply.result;
+  } catch (e) {
+    const reason = e instanceof OffdiskTimeout
+      ? `weekly off-disk copy timed out after ${e.ms}ms on ${targetDir} (child killed, existing copies kept, nothing pruned)`
+      : `weekly off-disk copy failed on ${targetDir}: ${e instanceof Error ? e.message : String(e)} (existing copies kept, nothing pruned)`;
+    log(`[backup] ERROR ${reason}`);
+    return { copied: null, skipped: reason, pruned: [] };
+  }
 }
 
 export { predeployKeepDays };
