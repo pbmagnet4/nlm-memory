@@ -63,6 +63,8 @@ export const SLO_WINDOW_MS: Record<SloWindow, number> = {
  * surrounding whitespace ignored) disable it; unset or any other value leaves
  * the hook lane in the judged union, so pre-existing hook samples keep their
  * old meaning until the operator explicitly turns the lane off.
+ * Entry points only (the /api/health/slo route): the pure computation takes
+ * the basis via SloComputeOptions and must never call this.
  */
 export function isHookPromptRecallOff(env: NodeJS.ProcessEnv = process.env): boolean {
   const raw = (env["NLM_HOOK_PROMPT_RECALL"] ?? "").trim().toLowerCase();
@@ -327,7 +329,21 @@ export function p50(samples: readonly number[]): number | null {
   return sorted[idx]!;
 }
 
-export function computeSloActual(state: SloState, window: SloWindow, nowMs: number): SloActual {
+/** Options for the pure SLO computation (review round: the computation itself
+ *  never reads ambient env). Omit `hookPromptRecallOff` (or leave it
+ *  undefined) for the legacy union basis; pass true for the MCP-only basis.
+ *  Only route/daemon entry points read `NLM_HOOK_PROMPT_RECALL` (via
+ *  isHookPromptRecallOff) and pass the result in here. */
+export interface SloComputeOptions {
+  readonly hookPromptRecallOff?: boolean;
+}
+
+export function computeSloActual(
+  state: SloState,
+  window: SloWindow,
+  nowMs: number,
+  opts: SloComputeOptions = {},
+): SloActual {
   const from = nowMs - SLO_WINDOW_MS[window];
   const recall = state.recall.filter((e) => e.ts >= from && e.ts <= nowMs);
   const byOutcome: Record<RecallOutcome, number> = {
@@ -373,7 +389,7 @@ export function computeSloActual(state: SloState, window: SloWindow, nowMs: numb
   // union judges when it is on. mcpEvents above is the MCP-source slice for
   // the per-path view; the judged set takes the whole recorded array.
   const judgedMcp = (state.mcpRecall ?? []).filter((e) => e.ts >= from && e.ts <= nowMs);
-  const hookOff = isHookPromptRecallOff();
+  const hookOff = opts.hookPromptRecallOff ?? false;
   const judgedLatencies = hookOff
     ? judgedMcp.map((e) => e.latencyMs)
     : [...latencies, ...judgedMcp.map((e) => e.latencyMs)];
@@ -485,8 +501,9 @@ export function buildSloResponse(
   window: SloWindow,
   nowMs: number,
   targets: typeof SLO_TARGETS = SLO_TARGETS,
+  opts: SloComputeOptions = {},
 ): SloResponse {
-  const actual = computeSloActual(state, window, nowMs);
+  const actual = computeSloActual(state, window, nowMs, opts);
   return { window, targets, actual, breaches: sloBreaches(actual, targets) };
 }
 
