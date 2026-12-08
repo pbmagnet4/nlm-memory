@@ -57,6 +57,7 @@ import type { FactJudge } from "@core/facts/write-judge.js";
 import { tenantClause } from "@core/tenancy/tenant-clause.js";
 import { applySqliteCacheSize } from "./sqlite-cache.js";
 import { timeSyncSlice } from "@core/scheduler/loop-monitor.js";
+import { keywordSearchOffLoop } from "./sqlite-fts-offloop.js";
 import { NXTLOGS_LESSON_RUNTIME } from "@core/sources/nxtlogs-inbox.js";
 import { DEFAULT_TEAM_ID } from "@core/tenancy/default-team.js";
 import { recordEmbedFailure } from "@core/health/embed-failure-state.js";
@@ -286,6 +287,41 @@ export class SqliteSessionStore implements SessionStore {
    */
   checkpoint(): void {
     timeSyncSlice("wal-checkpoint", "checkpoint", () => this.db.pragma("wal_checkpoint(TRUNCATE)"));
+  }
+
+  /**
+   * T3358: same TRUNCATE checkpoint on a one-shot worker connection, so the
+   * fsync burst after a large delete/prune no longer lands on the main loop
+   * (RC12 6.7s `wal-checkpoint` sync slice). Resolves with the checkpoint
+   * counters; a busy/uncheckpointed result (or a throw) means "retry next
+   * turn" — the 1000-page auto backstop still fires regardless. `:memory:`
+   * handles run the existing synchronous path (same pragma, same effect).
+   */
+  async checkpointOffLoop(): Promise<{ busy: number; log: number; checkpointed: number }> {
+    const { fileBackedDbPath, runOneShotWorker } = await import("./one-shot-worker.js");
+    const dbPath = fileBackedDbPath(this.db);
+    if (dbPath === null) {
+      const row = this.db.pragma("wal_checkpoint(TRUNCATE)") as unknown as {
+        busy: number;
+        log: number;
+        checkpointed: number;
+      };
+      return { busy: row.busy, log: row.log, checkpointed: row.checkpointed };
+    }
+    return runOneShotWorker<{ busy: number; log: number; checkpointed: number } | { error: string }, {
+      busy: number;
+      log: number;
+      checkpointed: number;
+    }>(import.meta.url, {
+      entryFile: "./sqlite-checkpoint-worker.js",
+      workerData: { dbPath },
+      label: "wal-checkpoint worker",
+      timeoutMs: 30_000,
+      reply: (message) => {
+        if ("error" in message) throw new Error(message.error);
+        return { busy: message.busy, log: message.log, checkpointed: message.checkpointed };
+      },
+    });
   }
 
   /** Raw db handle for ingest helpers (Scheduler, scanOnce). Avoid using
@@ -1076,6 +1112,11 @@ export class SqliteSessionStore implements SessionStore {
   ): Promise<ReadonlyArray<KeywordNeighbor>> {
     const wsIds = opts?.workstreamIds;
     if (wsIds !== undefined && wsIds.length === 0) return [];
+    // T3358: file-backed handles run the whole FTS read on a one-shot
+    // read-only worker (no `fts:keyword-search` sync slice on the loop).
+    // `:memory:`/anon handles keep the inline path below.
+    const offLoop = await keywordSearchOffLoop(this.db, tenantId, query, limit, opts);
+    if (offLoop !== null) return offLoop;
     const matchExpr = toMatchExpression(this.keywordTerms(query));
     if (!matchExpr) return [];
     const k = Math.max(1, Math.trunc(limit));

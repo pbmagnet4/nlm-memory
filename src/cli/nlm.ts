@@ -802,7 +802,9 @@ program
           const WAL_CHECKPOINT_INTERVAL_MS = 5 * 60_000;
           const sqliteStore = store as import("../core/storage/sqlite-session-store.js").SqliteSessionStore;
           try {
-            await withActiveJob("wal-checkpoint", () => sqliteStore.checkpoint());
+            // T3358: boot checkpoint off the loop (worker TRUNCATE, fail-fast
+            // on locks) so a large WAL after a prune never stalls startup.
+            await withActiveJob("wal-checkpoint", () => sqliteStore.checkpointOffLoop());
           } catch {
             // Boot checkpoint can lose a race with readers — the interval retries.
           }
@@ -823,21 +825,14 @@ program
           }, WAL_PREDRAIN_CHECK_INTERVAL_MS);
           walPredrainTimer.unref();
           const t = managedTimers.interval(() => {
-            void timedJob("wal-checkpoint", () => {
-              // Never race an in-flight off-loop drain (a check still in
-              // its stat does not suppress this turn), and never block the
-              // loop on a lingering worker's locks: fail fast, the next
-              // tick retries. busy_timeout is restored so every other
-              // caller keeps the daemon default.
+            void timedJob("wal-checkpoint", async () => {
+              // T3358: TRUNCATE runs on a one-shot worker (fail-fast on
+              // locks), never on the loop — the RC12 6.7s `wal-checkpoint`
+              // sync slice after a large prune cannot recur. Never race an
+              // in-flight off-loop drain; a busy/uncheckpointed result or a
+              // throw just means the next 5-minute turn retries.
               if (walPredrainer.workerInFlight) return;
-              const db = sqliteStore.rawDb();
-              const prevTimeout = Number(db.pragma("busy_timeout", { simple: true }));
-              db.pragma("busy_timeout = 0");
-              try {
-                sqliteStore.checkpoint();
-              } finally {
-                db.pragma(`busy_timeout = ${prevTimeout}`);
-              }
+              await sqliteStore.checkpointOffLoop();
             }).catch(() => {
               // Checkpoint contention — the next tick retries.
             });

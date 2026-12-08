@@ -27,6 +27,7 @@ import { PROPERTY_COLUMNS, propertyFromRow, type PropertyRow } from "./property-
  */
 
 
+import { queryDbReadonly } from "./sqlite-read-offloop.js";
 import { SOURCE_ANCHOR_COLUMNS, anchorColumns, anchorFromRow, type SourceAnchorRow } from "./fact-source-anchor.js";
 import { persistedText } from "@core/context/source-version.js";
 import type Database from "better-sqlite3";
@@ -183,13 +184,15 @@ export class SqliteFactStore implements FactStore {
     const ph = sessionIds.map(() => "?").join(",");
     const filter = opts?.includeSuperseded === true ? "" : " AND superseded_by IS NULL AND retired_at IS NULL";
     const tc = tenantClause(tenantId);
-    const rows = this.db
-      .prepare<unknown[], FactRow>(
-        `SELECT id, kind, subject, predicate, value, source_session_id,
-                source_quote, created_at, superseded_by, confidence, retired_at, ${SOURCE_ANCHOR_COLUMNS}, ${PROPERTY_COLUMNS}
-         FROM facts ${SOURCE_ANCHOR_JOIN} WHERE source_session_id IN (${ph}) AND ${tc.sql}${filter} ORDER BY created_at ASC`,
-      )
-      .all(...sessionIds, tc.param);
+    // T3358: recall-hydration read leaves the loop via a read-only worker.
+    const rows = await queryDbReadonly<FactRow>(
+      this.db,
+      `SELECT id, kind, subject, predicate, value, source_session_id,
+              source_quote, created_at, superseded_by, confidence, retired_at, ${SOURCE_ANCHOR_COLUMNS}, ${PROPERTY_COLUMNS}
+       FROM facts ${SOURCE_ANCHOR_JOIN} WHERE source_session_id IN (${ph}) AND ${tc.sql}${filter} ORDER BY created_at ASC`,
+      [...sessionIds, tc.param],
+      { label: "fact listBySessions worker" },
+    );
     return rows.map((r) => this.rowToFact(r));
   }
 
@@ -245,9 +248,11 @@ export class SqliteFactStore implements FactStore {
       ORDER BY ${order}
       LIMIT ?
     `;
-    const rows = this.db
-      .prepare<Array<string | number>, FactRow>(sql)
-      .all(...params);
+    // T3358: the recall pre-filter (facts_fts MATCH + filters) leaves the
+    // loop via a read-only worker; same SQL, same rows.
+    const rows = await queryDbReadonly<FactRow>(this.db, sql, params, {
+      label: "fact listForRecall worker",
+    });
     return rows.map((r) => this.rowToFact(r));
   }
 
@@ -265,9 +270,10 @@ export class SqliteFactStore implements FactStore {
       where.push(`s.workstream_id IN (${query.workstreamIds.map(() => "?").join(",")})`);
       params.push(...query.workstreamIds);
     }
-    const rows = this.db.prepare<(string | number)[], {
+    // T3358: exact-lookup aggregate leaves the loop via a read-only worker.
+    const rows = await queryDbReadonly<{
       distinct_count: number; source_count: number; value: string | null; source_session_id: string | null;
-    }>(`
+    }>(this.db, `
       WITH eligible AS MATERIALIZED (
         SELECT f.value, f.source_session_id FROM facts f JOIN sessions s ON s.id = f.source_session_id
         WHERE ${where.join(" AND ")}
@@ -278,7 +284,7 @@ export class SqliteFactStore implements FactStore {
         GROUP BY value ORDER BY value COLLATE BINARY LIMIT 2
       )
       SELECT totals.*, examples.* FROM totals LEFT JOIN examples ON TRUE ORDER BY value COLLATE BINARY
-    `).all(...params);
+    `, params, { label: "fact summarizeCurrentValues worker" });
     return { distinctValueCount: rows[0]!.distinct_count, sourceSessionCount: rows[0]!.source_count,
       examples: rows.flatMap((r) => r.value === null ? [] : [{ value: r.value, sourceSessionId: r.source_session_id! }]) };
   }
@@ -378,7 +384,10 @@ export class SqliteFactStore implements FactStore {
       property: string | null;
       session_count: number;
     };
-    const rows = this.db.prepare<unknown[], Row>(sql).all(...args, corrTc.param);
+    // T3358: corroboration aggregate leaves the loop via a read-only worker.
+    const rows = await queryDbReadonly<Row>(this.db, sql, [...args, corrTc.param], {
+      label: "fact corroborationCounts worker",
+    });
     for (const r of rows) {
       out.set(corroborationKey(r.subject, r.predicate, r.value, r.property), r.session_count);
     }

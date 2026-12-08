@@ -87,6 +87,13 @@ export interface TranscriptAdapter {
    * Null means the source is gone.
    */
   stat?(source: string): SourceStat | null;
+  /**
+   * T3358 batched async variant of `stat`: one off-loop round-trip for the
+   * whole pass instead of one synchronous open per source. ingest-lag prefers
+   * it when present; scanOnce keeps the sync per-source contract. Missing
+   * keys mean gone (null), and a throw means UNREADABLE for those sources.
+   */
+  statMany?(sources: ReadonlyArray<string>): Promise<ReadonlyMap<string, SourceStat | null>>;
 }
 
 export interface SourceStat {

@@ -30,7 +30,7 @@ import type {
   SourceStat,
   TranscriptAdapter,
 } from "@ports/transcript-adapter.js";
-import { timeSyncSlice } from "@core/scheduler/loop-monitor.js";
+import { queryDbReadonly } from "@core/storage/sqlite-read-offloop.js";
 import { yieldToEventLoop } from "@core/util/yield-loop.js";
 import { recordIngestProgress } from "@core/health/classify-outcomes.js";
 
@@ -143,6 +143,23 @@ async function statCandidates(
   failures: StatFailures,
   candidates: ReadonlyArray<string>,
 ): Promise<Map<string, SourceStat>> {
+  // T3358: adapters with a batched statMany do one off-loop round-trip for
+  // the whole candidate set; a throw skips every candidate this tick (they
+  // are retried on the next tick, like a busy-DB skip).
+  if (adapter.statMany) {
+    let stats: ReadonlyMap<string, SourceStat | null>;
+    try {
+      stats = await adapter.statMany(candidates);
+    } catch {
+      return new Map();
+    }
+    const out = new Map<string, SourceStat>();
+    for (const p of candidates) {
+      const st = stats.get(p);
+      if (st) out.set(p, st);
+    }
+    return out;
+  }
   const out = new Map<string, SourceStat>();
   for (let i = 0; i < candidates.length; i += STAT_CONCURRENCY) {
     const slice = candidates.slice(i, i + STAT_CONCURRENCY);
@@ -206,13 +223,6 @@ export interface ScanPacing {
 
 const DEFAULT_SCAN_PACING: ScanPacing = {};
 
-function scanTiming(pacing: ScanPacing) {
-  return {
-    ...(pacing.loopLogger ? { logger: pacing.loopLogger } : {}),
-    ...(pacing.loopThresholdMs !== undefined ? { thresholdMs: pacing.loopThresholdMs } : {}),
-  };
-}
-
 /** Yield position for scan iteration `i`: `false` for the first `batch` sources
  *  and after the last one is handled implicitly (the loop ends). Checked at the
  * *top* of each iteration rather than at its end so no `continue` in the body can
@@ -233,19 +243,17 @@ export async function scanOnce(
   const idleMs = idleMinutes * 60 * 1000;
   const yieldFn = pacing.yieldFn ?? yieldToEventLoop;
   const batch = Math.max(1, pacing.yieldEverySources ?? SCAN_BATCH_SOURCES);
-  const stateRows = timeSyncSlice(
-    "scan",
-    `adapter_state:${adapter.name}`,
-    // One statement for every row of this adapter (one per source path ever
-    // ingested), so it gets its own slice line: bounded by tracked files today,
-    // unbounded in general, and it runs at the top of every tick per adapter.
-    () =>
-      db
-        .prepare<[string], AdapterStateRow>(
-          "SELECT source_path, file_size, session_id, COALESCE(failure_count, 0) AS failure_count FROM adapter_state WHERE adapter_name = ?",
-        )
-        .all(adapter.name),
-    scanTiming(pacing),
+  // T3358: the adapter_state read at the top of every tick runs on a
+  // read-only worker (no `scan adapter_state:..` sync slice on the loop).
+  // Same rows; `:memory:` runs inline. loopLogger/loopThresholdMs pacing
+  // fields are accepted but no longer emit (documented in ScanPacing).
+  void pacing.loopLogger;
+  void pacing.loopThresholdMs;
+  const stateRows = await queryDbReadonly<AdapterStateRow>(
+    db,
+    "SELECT source_path, file_size, session_id, COALESCE(failure_count, 0) AS failure_count FROM adapter_state WHERE adapter_name = ?",
+    [adapter.name],
+    { label: `scan adapter_state:${adapter.name} worker` },
   );
   const byPath = new Map<string, AdapterStateRow>(stateRows.map((r) => [r.source_path, r]));
 

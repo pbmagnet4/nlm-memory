@@ -369,15 +369,14 @@ describe("computeIngestLag pacing", () => {
     expect(STAT_BATCH_PATHS).toBeLessThan(1_000);
   });
 
-  it("names the stat loop in its own [loop] sync line", async () => {
+  it("emits no [loop] sync line for the stat pass (T3358: async stat)", async () => {
     const lines: string[] = [];
-    await computeIngestLag(
+    const report = await computeIngestLag(
       { ...deps([adapter("claude-code", corpus(3))]), loopLogger: (m) => lines.push(m), loopThresholdMs: 0 },
       NOW,
     );
-    const named = lines.filter((l) => /^\[loop\] sync ingest-lag:stat:claude-code \d+(\.\d+)?ms$/.test(l));
-    expect(named).toHaveLength(1); // one batch of 3 paths (default batch is 100)
-    expect(named[0]).toContain("stat:claude-code");
+    expect(lines.filter((l) => l.startsWith("[loop] sync ingest-lag:stat:"))).toHaveLength(0);
+    expect(report.adapters["claude-code"]!.pending).toBeGreaterThan(0);
   });
 });
 
@@ -398,7 +397,7 @@ describe("adapterStateReader", () => {
     rmSync(storeDir, { recursive: true, force: true });
   });
 
-  it("reads adapter_state unchanged and reports its own sync slice", async () => {
+  it("reads adapter_state unchanged with no sync slice (T3358: worker read)", async () => {
     const db = sessions.rawDb();
     recordClassified(db, "claude-code", "/transcripts/a.jsonl", "sess_a", 11);
     recordClassified(db, "claude-code", "/transcripts/b.jsonl", "sess_b", 22);
@@ -408,7 +407,6 @@ describe("adapterStateReader", () => {
     const rows = await read("claude-code");
     expect([...rows.keys()].sort()).toEqual(["/transcripts/a.jsonl", "/transcripts/b.jsonl"]);
     expect(rows.get("/transcripts/a.jsonl")).toEqual({ fileSize: 11, failureCount: 0 });
-    expect(lines).toHaveLength(1);
-    expect(lines[0]).toMatch(/^\[loop\] sync ingest-lag:adapter_state:claude-code \d+(\.\d+)?ms$/);
+    expect(lines.filter((l) => l.startsWith("[loop] sync ingest-lag:adapter_state:"))).toHaveLength(0);
   });
 });

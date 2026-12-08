@@ -16,16 +16,13 @@
  * the idle window, and every age below derives from the latter.
  */
 
-import { statSync } from "node:fs";
+import { stat } from "node:fs/promises";
 import type Database from "better-sqlite3";
 import type { Pool } from "pg";
 import type { SourceStat, TranscriptAdapter } from "@ports/transcript-adapter.js";
 import { MAX_CLASSIFY_FAILURES } from "@core/scheduler/scan-once.js";
-import {
-  createSyncStopwatch,
-  timeSyncSlice,
-  type SyncSliceTimingOptions,
-} from "@core/scheduler/loop-monitor.js";
+import type { SyncSliceTimingOptions } from "@core/scheduler/loop-monitor.js";
+import { queryDbReadonly } from "@core/storage/sqlite-read-offloop.js";
 import { yieldToEventLoop } from "@core/util/yield-loop.js";
 import { PgSessionStore } from "@core/storage/pg-session-store.js";
 import type { SqliteSessionStore } from "@core/storage/sqlite-session-store.js";
@@ -107,23 +104,18 @@ export function adapterStateReader(
   return sqliteStateReader(store.rawDb(), timing);
 }
 
-function sqliteStateReader(db: Database.Database, timing: SyncSliceTimingOptions): AdapterStateReader {
+function sqliteStateReader(db: Database.Database, _timing: SyncSliceTimingOptions): AdapterStateReader {
   return async (adapterName) => {
-    // One statement, so it cannot be chunked — but it reads every row of this
-    // adapter's `adapter_state` (one per source path ever ingested) and builds a
-    // Map of all of them, so it is timed: the row count is the only thing
-    // standing between this and a stall line. T1757 instruments rather than
-    // bounds it; keyset pagination is the fix if it ever logs.
-    const rows = timeSyncSlice(
-      "ingest-lag",
-      `adapter_state:${adapterName}`,
-      () =>
-        db
-          .prepare<[string], { source_path: string; file_size: number | null; failure_count: number }>(
-            "SELECT source_path, file_size, COALESCE(failure_count, 0) AS failure_count FROM adapter_state WHERE adapter_name = ?",
-          )
-          .all(adapterName),
-      timing,
+    // T3358: one statement for every row of this adapter's `adapter_state`
+    // (one per source path ever ingested) — now on a read-only worker instead
+    // of a timed sync slice. Same rows, same Map; `:memory:` runs inline.
+    // `_timing` only re-routes the (now removed) `[loop] sync` line in tests.
+    void _timing;
+    const rows = await queryDbReadonly<{ source_path: string; file_size: number | null; failure_count: number }>(
+      db,
+      "SELECT source_path, file_size, COALESCE(failure_count, 0) AS failure_count FROM adapter_state WHERE adapter_name = ?",
+      [adapterName],
+      { label: `ingest-lag adapter_state:${adapterName} worker` },
     );
     return new Map(rows.map((r) => [r.source_path, { fileSize: r.file_size, failureCount: r.failure_count }]));
   };
@@ -147,13 +139,49 @@ function pgStateReader(pool: Pool): AdapterStateReader {
 
 const UNREADABLE = Symbol("unreadable");
 
-/** Null when the source is gone; UNREADABLE when stat throws (never fails the pass). */
-function statSource(adapter: TranscriptAdapter, source: string): SourceStat | null | typeof UNREADABLE {
-  try {
-    return adapter.stat ? adapter.stat(source) : statSync(source);
-  } catch {
-    return UNREADABLE;
+/**
+ * T3358: stats leave the event loop. Adapters with a batched `statMany`
+ * (hermes-agent, opencode) do one off-loop round-trip for the whole pass;
+ * file sources use async `fs.stat`. Null when the source is gone;
+ * UNREADABLE when stat throws (never fails the pass). Same counters, same
+ * order — just no `statSync` slice on the loop.
+ */
+async function statAll(
+  adapter: TranscriptAdapter,
+  paths: ReadonlyArray<string>,
+): Promise<ReadonlyMap<string, SourceStat | null | typeof UNREADABLE>> {
+  if (adapter.statMany) {
+    try {
+      return await adapter.statMany(paths);
+    } catch {
+      return new Map(paths.map((p) => [p, UNREADABLE]));
+    }
   }
+  if (adapter.stat) {
+    // A custom sync stat with no batch variant (none in-tree): keep behavior,
+    // one source at a time so a throw still maps to that source alone.
+    const out = new Map<string, SourceStat | null | typeof UNREADABLE>();
+    for (const p of paths) {
+      try {
+        out.set(p, adapter.stat(p));
+      } catch {
+        out.set(p, UNREADABLE);
+      }
+    }
+    return out;
+  }
+  const out = new Map<string, SourceStat | null | typeof UNREADABLE>();
+  await Promise.all(
+    paths.map(async (p) => {
+      try {
+        const st = await stat(p);
+        out.set(p, { mtimeMs: st.mtimeMs, size: st.size });
+      } catch {
+        out.set(p, UNREADABLE);
+      }
+    }),
+  );
+  return out;
 }
 
 async function adapterLag(
@@ -165,10 +193,8 @@ async function adapterLag(
   const idleMs = deps.idleMinutes * 60_000;
   const yieldFn = deps.yieldFn ?? yieldToEventLoop;
   const batch = Math.max(1, deps.yieldEveryPaths ?? STAT_BATCH_PATHS);
-  const watch = createSyncStopwatch("ingest-lag", {
-    ...(deps.loopLogger ? { logger: deps.loopLogger } : {}),
-    ...(deps.loopThresholdMs !== undefined ? { thresholdMs: deps.loopThresholdMs } : {}),
-  });
+  void deps.loopLogger;
+  void deps.loopThresholdMs;
   let pending = 0;
   let parked = 0;
   let unreadable = 0;
@@ -185,28 +211,27 @@ async function adapterLag(
     log(`[ingest-lag] ${adapter.name} discover failed, skipped this pass: ${e instanceof Error ? e.message : String(e)}`);
     return { pending, parked, unreadable: 1, oldestMs };
   }
-  // Batched rather than one pass over the whole list: the body is synchronous
-  // (`statSync`), so a 14-day backlog of transcripts used to freeze every
-  // in-flight hook for its duration. Same paths, same order, same counters.
+  // T3358: stats are async (one off-loop round-trip or async fs.stat per
+  // batch), so no synchronous slice ever logs here. Same paths, same order,
+  // same counters — the per-batch yield positions are unchanged.
+  const stats = await statAll(adapter, paths);
   for (let i = 0; i < paths.length; i += batch) {
     const slice = paths.slice(i, i + batch);
-    watch.time(`stat:${adapter.name}`, () => {
-      for (const path of slice) {
-        const st = statSource(adapter, path);
-        if (st === UNREADABLE) {
-          unreadable += 1;
-          continue;
-        }
-        if (!st || now - st.mtimeMs < idleMs) continue;
-        const prior = state.get(path);
-        if (prior && (prior.fileSize ?? 0) === st.size) {
-          if (prior.failureCount >= MAX_CLASSIFY_FAILURES) parked += 1;
-          continue;
-        }
-        pending += 1;
-        if (oldestMs === null || st.mtimeMs < oldestMs) oldestMs = st.mtimeMs;
+    for (const path of slice) {
+      const st = stats.get(path);
+      if (st === UNREADABLE) {
+        unreadable += 1;
+        continue;
       }
-    });
+      if (!st || now - st.mtimeMs < idleMs) continue;
+      const prior = state.get(path);
+      if (prior && (prior.fileSize ?? 0) === st.size) {
+        if (prior.failureCount >= MAX_CLASSIFY_FAILURES) parked += 1;
+        continue;
+      }
+      pending += 1;
+      if (oldestMs === null || st.mtimeMs < oldestMs) oldestMs = st.mtimeMs;
+    }
     if (i + batch < paths.length) await yieldFn();
   }
   return { pending, parked, unreadable, oldestMs };

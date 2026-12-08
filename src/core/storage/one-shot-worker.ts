@@ -41,6 +41,9 @@ export interface OneShotWorkerSpec<TReply, R> {
   readonly timeoutMs: number;
   /** Maps the reply to the resolved value; throw (an error reply) to reject. */
   readonly reply: (message: TReply) => R;
+  /** When aborted, reject promptly instead of waiting for the timeout. The
+   *  worker is still terminated, so a slow lane degrades instead of blocking. */
+  readonly signal?: AbortSignal;
 }
 
 /**
@@ -67,8 +70,12 @@ export function runOneShotWorker<TReply, R>(
     const finish = (): void => {
       settled = true;
       clearTimeout(timer);
+      spec.signal?.removeEventListener("abort", onAbort);
       worker.removeAllListeners();
       void worker.terminate().catch(() => {});
+    };
+    const onAbort = (): void => {
+      fail(spec.signal?.reason ?? new Error(`${spec.label} cancelled`));
     };
     const fail = (e: unknown): void => {
       if (settled) return;
@@ -76,6 +83,11 @@ export function runOneShotWorker<TReply, R>(
       reject(e instanceof Error ? e : new Error(String(e)));
     };
     timer = setTimeout(() => fail(new Error(`${spec.label} timed out after ${spec.timeoutMs}ms`)), spec.timeoutMs);
+    if (spec.signal?.aborted) {
+      fail(spec.signal.reason ?? new Error(`${spec.label} cancelled`));
+      return;
+    }
+    spec.signal?.addEventListener("abort", onAbort, { once: true });
     worker.once("message", (message: TReply) => {
       let value: R;
       try {

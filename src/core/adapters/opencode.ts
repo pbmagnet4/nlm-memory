@@ -32,6 +32,7 @@ import { existsSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import Database from "better-sqlite3";
+import { queryReadonly } from "@core/storage/sqlite-read-offloop.js";
 import type {
   DetectionResult,
   DiscoverOptions,
@@ -424,6 +425,36 @@ export class OpenCodeAdapter implements TranscriptAdapter {
     } finally {
       db?.close();
     }
+  }
+
+  /**
+   * T3358: one off-loop round-trip for the whole pass instead of one
+   * synchronous open per source. Same rows as `stat` (time_updated doubles
+   * as mtime and change marker). Throws when neither table generation
+   * exists, like `stat`.
+   */
+  async statMany(sources: ReadonlyArray<string>): Promise<ReadonlyMap<string, SourceStat | null>> {
+    if (!existsSync(this.dbPath)) return new Map(sources.map((s) => [s, null]));
+    const tables = await queryReadonly<{ name: string }>(
+      this.dbPath,
+      "SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ('session_v2', 'session')",
+      [],
+      { label: "opencode statMany tables worker" },
+    );
+    const names = new Set(tables.map((t) => t.name));
+    const table = names.has("session_v2") ? "session_v2" : names.has("session") ? "session" : null;
+    if (table === null) {
+      throw new Error(`opencode.db at ${this.dbPath} has neither session_v2 nor session tables`);
+    }
+    const ids = sources.map((s) => this.sessionIdOf(s));
+    const rows = await queryReadonly<{ id: string; time_updated: number }>(
+      this.dbPath,
+      `SELECT id, time_updated FROM ${table} WHERE id IN (${ids.map(() => "?").join(",")})`,
+      ids,
+      { label: "opencode statMany worker" },
+    );
+    const byId = new Map(rows.map((r) => [r.id, { mtimeMs: r.time_updated, size: r.time_updated } satisfies SourceStat]));
+    return new Map(sources.map((s) => [s, byId.get(this.sessionIdOf(s)) ?? null]));
   }
 
   async parseSession(source: string): Promise<SessionChunk | null> {
