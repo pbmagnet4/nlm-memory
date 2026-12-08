@@ -31,6 +31,7 @@
 import Database from "better-sqlite3";
 import { spawn } from "node:child_process";
 import { chmodSync, copyFileSync, existsSync, readdirSync, readFileSync, renameSync, rmSync, statSync, type Stats } from "node:fs";
+import { rm } from "node:fs/promises";
 import { createRequire } from "node:module";
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, resolve, sep } from "node:path";
@@ -144,14 +145,29 @@ export interface PredeployRetentionResult {
   readonly refused?: string;
 }
 
+const yieldToLoop = (): Promise<void> => new Promise((resolve) => setImmediate(resolve));
+
 /**
- * Delete expired pre-deploy groups in `dataDir` (the dir holding
- * canonical.sqlite), logging every deletion. Fail-closed: a missing,
- * unreadable, or failed integrity record deletes nothing.
+ * T3400 follow-up: delete files one at a time with an event-loop turn
+ * between files. Each unlink runs on the libuv threadpool, so a victim
+ * burst (one unlink per expired ~2 GB copy) never stalls the main thread
+ * the way the synchronous rmSync burst did (579ms on the RC15 shape).
  */
-export function runPredeployRetention(
+export async function removeFilesYielding(paths: ReadonlyArray<string>): Promise<void> {
+  for (const p of paths) {
+    await rm(p, { force: true });
+    await yieldToLoop();
+  }
+}
+
+/**
+ * Synchronous selection half of pre-deploy retention: integrity gate,
+ * directory read, victim computation. Fast local fs only; the deletions
+ * themselves run async via runPredeployRetention/deletePredeployVictims.
+ */
+export function planPredeployRetention(
   dataDir: string,
-  opts: { nowMs?: number; keepDays?: number; logger?: (msg: string) => void } = {},
+  opts: { nowMs?: number; keepDays?: number | undefined; logger?: ((msg: string) => void) | undefined } = {},
 ): PredeployRetentionResult {
   const log = opts.logger ?? ((m: string) => console.error(m));
   const nowMs = opts.nowMs ?? Date.now();
@@ -180,11 +196,37 @@ export function runPredeployRetention(
     keepDays: opts.keepDays,
     integrity,
   });
-  for (const victim of pruned) {
-    rmSync(join(dataDir, victim), { force: true });
-    log(`[backup] pruned pre-deploy copy ${victim}`);
-  }
   return { pruned, keptNewest: groups.length > 0 ? groups[groups.length - 1]!.base : null };
+}
+
+/** Delete planned victims with per-file logging, yielding between files. */
+export async function deletePredeployVictims(
+  dataDir: string,
+  pruned: ReadonlyArray<string>,
+  logger: (msg: string) => void,
+): Promise<void> {
+  for (const victim of pruned) {
+    await removeFilesYielding([join(dataDir, victim)]);
+    logger(`[backup] pruned pre-deploy copy ${victim}`);
+  }
+}
+
+/**
+ * Delete expired pre-deploy groups in `dataDir` (the dir holding
+ * canonical.sqlite), logging every deletion. Fail-closed: a missing,
+ * unreadable, or failed integrity record deletes nothing. Deletions run
+ * one at a time with a loop turn between files (see removeFilesYielding).
+ */
+export async function runPredeployRetention(
+  dataDir: string,
+  opts: { nowMs?: number; keepDays?: number | undefined; logger?: ((msg: string) => void) | undefined } = {},
+): Promise<PredeployRetentionResult> {
+  const log = opts.logger ?? ((m: string) => console.error(m));
+  const planned = planPredeployRetention(dataDir, { ...opts, logger: log });
+  if (!planned.refused) {
+    await deletePredeployVictims(dataDir, planned.pruned, log);
+  }
+  return planned;
 }
 
 /** Off-disk weekly target dir, or null when none is configured. */

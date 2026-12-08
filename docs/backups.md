@@ -18,11 +18,15 @@ retention window are pruned; today's is never pruned. The daemon's scheduled
 job (`NLM_BACKUP_INTERVAL_HOURS`, default 24h) keeps the newest
 `NLM_BACKUP_KEEP` snapshots (default 3, T3201).
 
-## Retention policy (T3201)
+## Retention policy (T3201, T3400 follow-up)
 
 `~/.nlm` keeps the live DB plus the last 3 nightly snapshots locally.
 `nlm backup` and the scheduled job enforce the rest of the policy
-themselves:
+themselves. All deletions run one file at a time with an event-loop turn
+between files (unlinks execute on the libuv threadpool), so a victim
+burst never stalls the main thread — victim selection stays in the
+`db-backup:finalize` / `db-backup:predeploy` timed slices, which only
+cover the fast local reads and the rename.
 
 - **Pre-deploy copies** (`canonical.sqlite.bak-<yyyymmdd>-<label>`, written
   by the deploy script): groups older than `NLM_PREDEPLOY_KEEP_DAYS`

@@ -12,6 +12,7 @@ import {
   offdiskDir,
   predeployBackupsToPrune,
   PREDEPLOY_KEEP_DAYS_DEFAULT,
+  removeFilesYielding,
   removeWithSidecars,
   resolveWeeklyDir,
   runPredeployRetention,
@@ -131,7 +132,7 @@ describe("runPredeployRetention (temp data dir)", () => {
 
   const logger = (m: string) => logs.push(m);
 
-  it("deletes exactly the expired groups and logs every deletion", () => {
+  it("deletes exactly the expired groups and logs every deletion", async () => {
     for (const f of [
       "canonical.sqlite.bak-20261123-t1770-timing",
       "canonical.sqlite.bak-20261123-t1770-timing-shm",
@@ -145,7 +146,7 @@ describe("runPredeployRetention (temp data dir)", () => {
       join(dir, "backup-integrity.json"),
       JSON.stringify({ at: new Date(NOW).toISOString(), ...OK_INTEGRITY, checkMs: 5 }),
     );
-    const res = runPredeployRetention(dir, { nowMs: NOW, logger });
+    const res = await runPredeployRetention(dir, { nowMs: NOW, logger });
     expect([...res.pruned].sort()).toEqual([
       "canonical.sqlite.bak-20261123-t1770-timing",
       "canonical.sqlite.bak-20261123-t1770-timing-shm",
@@ -162,7 +163,7 @@ describe("runPredeployRetention (temp data dir)", () => {
     }
   });
 
-  it("deletes nothing when the integrity state reports a failed check", () => {
+  it("deletes nothing when the integrity state reports a failed check", async () => {
     for (const f of [
       "canonical.sqlite.bak-20261123-t1770-timing",
       "canonical.sqlite.bak-20261201-rc12-public",
@@ -173,34 +174,84 @@ describe("runPredeployRetention (temp data dir)", () => {
       join(dir, "backup-integrity.json"),
       JSON.stringify({ at: new Date(NOW).toISOString(), ...FAILED_INTEGRITY, checkMs: 5 }),
     );
-    const res = runPredeployRetention(dir, { nowMs: NOW, logger });
+    const res = await runPredeployRetention(dir, { nowMs: NOW, logger });
     expect(res.pruned).toEqual([]);
     expect(res.refused).toMatch(/verification failed/);
     expect(readdirSync(dir)).toHaveLength(3);
   });
 
-  it("review #1 fail-closed IO: deletes nothing when the integrity state is missing", () => {
+  it("review #1 fail-closed IO: deletes nothing when the integrity state is missing", async () => {
     for (const f of [
       "canonical.sqlite.bak-20261123-t1770-timing",
       "canonical.sqlite.bak-20261201-rc12-public",
     ]) {
       writeFileSync(join(dir, f), "x");
     }
-    const res = runPredeployRetention(dir, { nowMs: NOW, logger });
+    const res = await runPredeployRetention(dir, { nowMs: NOW, logger });
     expect(res.pruned).toEqual([]);
     expect(res.refused).toMatch(/no verified/i);
     expect(readdirSync(dir)).toHaveLength(2);
     expect(logs.some((l) => /no verified/i.test(l))).toBe(true);
   });
 
-  it("review #1 fail-closed IO: corrupt integrity JSON refuses too", () => {
+  it("review #1 fail-closed IO: corrupt integrity JSON refuses too", async () => {
     writeFileSync(join(dir, "canonical.sqlite.bak-20261123-old"), "x");
     writeFileSync(join(dir, "canonical.sqlite.bak-20261201-newest"), "x");
     writeFileSync(join(dir, "backup-integrity.json"), "not json{");
-    const res = runPredeployRetention(dir, { nowMs: NOW, logger });
+    const res = await runPredeployRetention(dir, { nowMs: NOW, logger });
     expect(res.pruned).toEqual([]);
     expect(res.refused).toMatch(/no verified/i);
     expect(readdirSync(dir)).toHaveLength(3);
+  });
+
+  it("T3400 follow-up: the loop turns between deletions", async () => {
+    for (const f of [
+      "canonical.sqlite.bak-20261123-first",
+      "canonical.sqlite.bak-20261124-second",
+      "canonical.sqlite.bak-20261201-newest",
+    ]) {
+      writeFileSync(join(dir, f), "x");
+    }
+    writeFileSync(
+      join(dir, "backup-integrity.json"),
+      JSON.stringify({ at: new Date(NOW).toISOString(), ...OK_INTEGRITY, checkMs: 5 }),
+    );
+    // A tick queued before the op must fire before the op finishes: the op
+    // needs several loop iterations (one unlink + one yield per victim), so
+    // a fully synchronous burst would leave "tick" last instead.
+    const order: string[] = [];
+    setImmediate(() => {
+      order.push("tick");
+    });
+    let n = 0;
+    const res = await runPredeployRetention(dir, {
+      nowMs: NOW,
+      logger: (m) => {
+        if (m.includes("pruned pre-deploy copy")) {
+          n += 1;
+          order.push(`log${n}`);
+        }
+        logs.push(m);
+      },
+    });
+    expect(res.pruned).toHaveLength(2);
+    expect(order).toContain("tick");
+    expect(order.at(-1)).toBe("log2");
+  });
+});
+
+describe("T3400 follow-up removeFilesYielding", () => {
+  it("deletes every path (the turn-between-files proof lives in the pre-deploy log test above)", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "nlm-yield-"));
+    try {
+      const files = ["a.sqlite", "b.sqlite", "c.sqlite"].map((f) => join(dir, f));
+      for (const f of files) writeFileSync(f, "x");
+      await removeFilesYielding(files);
+      expect(readdirSync(dir)).toEqual([]);
+      await removeFilesYielding([]);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });
 
