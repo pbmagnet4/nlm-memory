@@ -5,6 +5,7 @@
  * Real SQLite + sqlite-vec; a stub LLMClient stands in for the embedder.
  */
 
+import Database from "better-sqlite3";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -132,7 +133,17 @@ describe("chunk embed atomicity, retry and I7b-1 repair", () => {
       slowIngestEmbedder as never,
       null,
     );
-    await new Promise((r) => setTimeout(r, 0));
+    // T3401: the re-ingest txn is a worker round-trip now, so a zero-timer no
+    // longer proves it committed. Poll its observable effect (pending cleared
+    // by the txn) instead: the sweep must write after the commit, when the
+    // ifTextIs guard deterministically drops its outdated vector. The
+    // straddle itself is preserved — the sweep read and embedded the old
+    // text before the re-ingest landed.
+    const deadline = Date.now() + 5000;
+    while (count("chunk_embed_pending") !== 0 && Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, 5));
+    }
+    expect(count("chunk_embed_pending")).toBe(0);
     releaseSweep();
     expect(await sweep).toMatchObject({ attempted: 1, repaired: 0, failed: 0 });
     expect(count("session_embedding_chunks_rowids")).toBe(0);
@@ -142,6 +153,35 @@ describe("chunk embed atomicity, retry and I7b-1 repair", () => {
     expect(count("session_chunk_map")).toBe(1);
     const stored = storage.rawDb().prepare("SELECT embedding FROM session_embedding_chunks").get() as { embedding: Buffer };
     expect(new Float32Array(stored.embedding.buffer, stored.embedding.byteOffset, 768)[200]).toBe(1);
+  });
+
+  it("a sweep write that collides with the insert worker defers without spending an attempt", async () => {
+    // T3401: a RESERVED lock held by a third connection reproduces exactly
+    // what a worker insert txn in flight does to the sweep's main-connection
+    // write (SQLITE_BUSY). The sweep must defer — not fail, not spend the
+    // chunk's backoff budget — and the next pass repairs it.
+    embedder.failing = true;
+    await ingest("s1");
+    embedder.failing = false;
+    const attempts = () =>
+      (storage.rawDb().prepare("SELECT attempts AS a FROM chunk_embed_pending WHERE session_id = 's1'").get() as { a: number }).a;
+    expect(attempts()).toBe(1);
+
+    const holder = new Database(join(dir, "canonical.sqlite"));
+    holder.exec("BEGIN IMMEDIATE");
+    try {
+      const report = await sweepChunkEmbeddings({ store: storage.sessions, embedder: embedder as never, now: later(1) });
+      expect(report).toMatchObject({ attempted: 1, repaired: 0, failed: 0, deferred: 1 });
+    } finally {
+      holder.exec("ROLLBACK");
+      holder.close();
+    }
+    // No attempt spent: the UPSERT never applied, the row is still due.
+    expect(attempts()).toBe(1);
+
+    const repair = await sweepChunkEmbeddings({ store: storage.sessions, embedder: embedder as never, now: later(1) });
+    expect(repair).toMatchObject({ attempted: 1, repaired: 1, failed: 0 });
+    expect(count("session_embedding_chunks_rowids")).toBe(1);
   });
 
   it("insertChunkEmbedding with ifTextIs drops the write when the chunk text changed even if pending was re-marked", async () => {

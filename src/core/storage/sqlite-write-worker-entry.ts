@@ -1,0 +1,133 @@
+import { parentPort, workerData } from "node:worker_threads";
+import { undoAction, writeAction, writeActionsBatch } from "../actions/actions-log.js";
+import { SqliteFactStore } from "./sqlite-fact-store.js";
+import { SqliteLearnerStore } from "./sqlite-learner-store.js";
+import { SqliteNxtosSessionStartStore } from "./sqlite-nxtos-session-start-store.js";
+import { SqliteSessionStore } from "./sqlite-session-store.js";
+import { SqliteSignalStore } from "./sqlite-signal-store.js";
+import { SqliteWorkstreamStore } from "./sqlite-workstream-store.js";
+
+/**
+ * T3401 writer worker entry: owns the process's second write connection and
+ * executes insertSession's atomic transaction off the loop. Runs the exact
+ * same runInsertTxn code as the inline path, on its own connection;
+ * SqliteSessionStore's constructor applies the same pragmas (WAL,
+ * foreign_keys, 64MB cache, sqlite-vec) as the main thread's store.
+ * busy_timeout is set here (and only here): this connection must wait out
+ * the main connection's brief writes instead of failing with SQLITE_BUSY,
+ * while the main connection stays fail-fast.
+ *
+ * Follow-up: the same connection also serves user-facing writes via the
+ * "call" op (one writer, no contention). Each target instantiates the real
+ * store class with NO writer wired, so the call runs the exact same method
+ * body as the inline path — whole-method routing, not read/write splitting,
+ * so check-then-act atomicity is unchanged. The per-store allowlist keeps
+ * this to the routed write methods (no reads, no close/rawDb).
+ */
+const store = new SqliteSessionStore({
+  dbPath: (workerData as { dbPath: string }).dbPath,
+  migrationsDir: (workerData as { migrationsDir: string }).migrationsDir,
+});
+store.rawDb().pragma("busy_timeout = 30000");
+const db = store.rawDb();
+const factStore = new SqliteFactStore(db);
+const signalStore = new SqliteSignalStore(db);
+const workstreamStore = new SqliteWorkstreamStore(db);
+const learnerStore = new SqliteLearnerStore(db);
+const nxtosStarts = new SqliteNxtosSessionStartStore(db);
+
+const CALL_ALLOWLIST: Readonly<Record<string, Readonly<Record<string, (...args: never[]) => unknown>>>> = {
+  sessions: {
+    markSuperseded: (tenantId: string, sessionId: string, supersededBy: string) =>
+      store.markSuperseded(tenantId, sessionId, supersededBy),
+    setWorkstreamBinding: (
+      tenantId: string,
+      sessionId: string,
+      workstreamId: string | null,
+      source: Parameters<SqliteSessionStore["setWorkstreamBinding"]>[3],
+      confidence: number | null,
+    ) => store.setWorkstreamBinding(tenantId, sessionId, workstreamId, source, confidence),
+  },
+  facts: {
+    retire: (tenantId: string, factId: string) => factStore.retire(tenantId, factId),
+  },
+  signals: {
+    insert: (tenantId: string, signal: Parameters<SqliteSignalStore["insert"]>[1]) =>
+      signalStore.insert(tenantId, signal),
+  },
+  workstreams: {
+    setLabel: (tenantId: string, id: string, label: string) => workstreamStore.setLabel(tenantId, id, label),
+    setStatus: (tenantId: string, id: string, status: Parameters<SqliteWorkstreamStore["setStatus"]>[2]) =>
+      workstreamStore.setStatus(tenantId, id, status),
+    merge: (tenantId: string, fromId: string, intoId: string) => workstreamStore.merge(tenantId, fromId, intoId),
+  },
+  learners: {
+    initLearner: (tenantId: string, input: Parameters<SqliteLearnerStore["initLearner"]>[1]) =>
+      learnerStore.initLearner(tenantId, input),
+    enroll: (tenantId: string, input: Parameters<SqliteLearnerStore["enroll"]>[1]) =>
+      learnerStore.enroll(tenantId, input),
+    recordEvent: (
+      tenantId: string,
+      learnerId: string,
+      courseId: string,
+      event: Parameters<SqliteLearnerStore["recordEvent"]>[3],
+    ) => learnerStore.recordEvent(tenantId, learnerId, courseId, event),
+    completeCourse: (tenantId: string, learnerId: string, courseId: string) =>
+      learnerStore.completeCourse(tenantId, learnerId, courseId),
+  },
+  nxtosStarts: {
+    record: (tenantId: string, sessionId: string) => nxtosStarts.record(tenantId, sessionId),
+  },
+  actions: {
+    writeAction: (tenantId: string, input: Parameters<typeof writeAction>[2]) => writeAction(db, tenantId, input),
+    writeActionsBatch: (tenantId: string, inputs: Parameters<typeof writeActionsBatch>[2]) =>
+      writeActionsBatch(db, tenantId, inputs),
+    undoAction: (tenantId: string, actionId: string) => undoAction(db, tenantId, actionId),
+  },
+};
+
+parentPort!.on("message", async (msg: { id: number; op: string; payload?: any }) => {
+  try {
+    // Apply the main thread's env snapshot first: workers inherit a copy of
+    // process.env at spawn, so without this a toggled lane would diverge.
+    // The snapshot rides inside the payload (structured clone preserves it).
+    const env = (msg.payload as { env?: Record<string, string | undefined> } | undefined)?.env;
+    if (env) {
+      for (const [key, value] of Object.entries(env)) {
+        if (value === undefined) delete process.env[key];
+        else process.env[key] = value;
+      }
+    }
+    if (msg.op === "ping") {
+      parentPort!.postMessage({ id: msg.id, ok: true });
+      return;
+    }
+    if (msg.op === "insertSession") {
+      const p = msg.payload;
+      store.runInsertTxn(
+        p.tenantId,
+        p.record,
+        factStore,
+        p.facts ?? null,
+        p.supersedes ?? null,
+        p.propertyOrigin,
+        undefined,
+        p.durable === true,
+      );
+      parentPort!.postMessage({ id: msg.id, ok: true });
+      return;
+    }
+    if (msg.op === "call") {
+      const p = msg.payload as { store: string; method: string; args: readonly unknown[] };
+      const table = CALL_ALLOWLIST[p.store];
+      const fn = table?.[p.method];
+      if (!fn) throw new Error(`unknown writer call: ${p.store}.${p.method}`);
+      const value = await fn(...(p.args as never[]));
+      parentPort!.postMessage({ id: msg.id, ok: true, value });
+      return;
+    }
+    throw new Error(`unknown write op: ${String(msg.op)}`);
+  } catch (e) {
+    parentPort!.postMessage({ id: msg.id, ok: false, error: e instanceof Error ? e.message : String(e) });
+  }
+});

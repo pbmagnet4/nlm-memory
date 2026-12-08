@@ -29,6 +29,7 @@ import { PROPERTY_COLUMNS, propertyFromRow, type PropertyRow } from "./property-
 
 import { queryDbReadonly, type ReadOnlyParams } from "./sqlite-read-offloop.js";
 import type { SqliteReadPool } from "./sqlite-read-pool.js";
+import type { SqliteWriteWorker } from "./sqlite-write-worker.js";
 import { SOURCE_ANCHOR_COLUMNS, anchorColumns, anchorFromRow, type SourceAnchorRow } from "./fact-source-anchor.js";
 import { persistedText } from "@core/context/source-version.js";
 import type Database from "better-sqlite3";
@@ -84,6 +85,11 @@ export class SqliteFactStore implements FactStore {
    *  SqliteStorage.create for file-backed handles; unset keeps the one-shot
    *  worker (`:memory:`/anonymous keep the inline read). */
   readPool?: SqliteReadPool | undefined;
+
+  /** T3401 follow-up: writer worker for user-facing writes (MCP retire_fact).
+   *  Wired by SqliteStorage.create for file-backed handles; unset keeps the
+   *  inline txn. The loop must never block on disk, so production wires it. */
+  writeWorker?: SqliteWriteWorker | undefined;
 
   private cachedInsertStmt: Database.Statement<FactRow> | undefined;
 
@@ -572,6 +578,11 @@ export class SqliteFactStore implements FactStore {
   }
 
   async retire(tenantId: string, factId: string): Promise<void> {
+    // T3401 follow-up: user-facing write (MCP retire_fact) — writer worker.
+    if (this.writeWorker) {
+      await this.writeWorker.call<void>("facts", "retire", [tenantId, factId]);
+      return;
+    }
     const txn = this.db.transaction(() => {
       const rowTc = tenantClause(tenantId);
       const row = this.db

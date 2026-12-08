@@ -1,6 +1,7 @@
 import { SqlitePropertyStore } from "./sqlite-property-store.js";
 import { SqliteNxtosSessionStartStore } from "./sqlite-nxtos-session-start-store.js";
 import { SqliteReadPool } from "./sqlite-read-pool.js";
+import { SqliteWriteWorker } from "./sqlite-write-worker.js";
 import { SqliteSemanticReader } from "./sqlite-semantic-reader.js";
 import { fileBackedDbPath } from "./one-shot-worker.js";
 /**
@@ -111,21 +112,33 @@ export class SqliteStorage implements Storage {
     const dbPath = fileBackedDbPath(db);
     const readPool = dbPath === null ? undefined : new SqliteReadPool(dbPath);
     sessions.readPool = readPool;
+    // T3401: the insertSession txn runs on a single writer worker thread so
+    // the loop never blocks on disk. Lazy boot on the first write; closed
+    // with the storage. Only file-backed handles get one.
+    const writeWorker = dbPath === null ? undefined : new SqliteWriteWorker(dbPath, opts.migrationsDir);
+    sessions.writeWorker = writeWorker;
     const facts = new SqliteFactStore(db, reader);
     facts.readPool = readPool;
+    facts.writeWorker = writeWorker;
     const signals = new SqliteSignalStore(db);
+    signals.writeWorker = writeWorker;
     const exemplars = new SqliteCodeExemplarStore(db);
     const writingSamples = new SqliteWritingSampleStore(db, reader, { installScopeProvider: opts.installScopeProvider });
     const workstreams = new SqliteWorkstreamStore(db);
+    workstreams.writeWorker = writeWorker;
     const entities = new SqliteEntityStore(db);
     const learners = new SqliteLearnerStore(db);
+    learners.writeWorker = writeWorker;
     const embeddingConfig = new SqliteEmbeddingConfigStore(db);
     const sources = new SourceRegistry(db);
     const providers = new ProviderRegistry(db);
     const classifierSettings = new SqliteClassifierSettingsStore(db);
     const embedderSettings = new SqliteEmbedderSettingsStore(db);
     const teamTokens = new TeamTokenStore(db);
-    return new SqliteStorage(sessions, facts, signals, exemplars, writingSamples, workstreams, entities, learners, embeddingConfig, sources, providers, classifierSettings, embedderSettings, teamTokens);
+    const storage = new SqliteStorage(sessions, facts, signals, exemplars, writingSamples, workstreams, entities, learners, embeddingConfig, sources, providers, classifierSettings, embedderSettings, teamTokens);
+    // T3401 follow-up: route the session-start write through the writer too.
+    storage.nxtosSessionStarts.writeWorker = writeWorker;
+    return storage;
   }
 
   async init(): Promise<void> {
@@ -140,11 +153,17 @@ export class SqliteStorage implements Storage {
     } catch (e) {
       console.warn(`[nlm] read pool warmup failed, continuing with lazy workers: ${e instanceof Error ? e.message : String(e)}`);
     }
+    // T3401 follow-up: the writer worker boots LAZILY on its first routed
+    // write (enqueue spawns on demand), so read-only handles — thousands of
+    // test setups, one-shot CLI reads — pay nothing. The serving daemon
+    // warms it explicitly in buildStack before accepting traffic, so the
+    // first production insert never pays thread startup inside its slice.
   }
 
   async close(): Promise<void> {
     await this.sessions.semanticReader?.close();
     await this.sessions.readPool?.close();
+    await this.sessions.writeWorker?.close();
     this.sessions.close();
   }
 

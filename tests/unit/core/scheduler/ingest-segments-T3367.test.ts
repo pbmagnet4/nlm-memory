@@ -3,6 +3,8 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import Database from "better-sqlite3";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { SqliteFactStore } from "../../../../src/core/storage/sqlite-fact-store.js";
+import { SqliteSessionStore } from "../../../../src/core/storage/sqlite-session-store.js";
 import { SqliteStorage } from "../../../../src/core/storage/sqlite-storage.js";
 import { recordClassified, recordFailed, recordSkipped } from "../../../../src/core/scheduler/scan-once.js";
 import { makeFact } from "../../../fixtures/facts.js";
@@ -53,7 +55,9 @@ describe("T3367 ingest write segments over 100ms are named", () => {
     rmSync(tmp, { recursive: true, force: true });
   });
 
-  it("names the whole atomic insert with one sync slice", async () => {
+  it("with a writer wired, the atomic insert leaves the loop with no sync slice", async () => {
+    // T3401: the txn runs on the writer worker thread, so the loop's own
+    // timing logger sees nothing cross the threshold — that is the point.
     const { lines, timing } = capture();
     await storage.sessions.insertSession(
       "team_local",
@@ -63,12 +67,33 @@ describe("T3367 ingest write segments over 100ms are named", () => {
       { factStore: storage.facts, facts: [makeFact({ id: "seg_f1", sourceSessionId: "seg_1" })] },
       timing,
     );
-    expect(lines).toEqual([
-      expect.stringMatching(/^\[loop\] sync ingest:insert-session \d/),
-    ]);
+    expect(lines).toEqual([]);
     const [got] = await storage.sessions.getByIds("team_local", ["seg_1"]);
     expect(got?.label).toBe("label seg_1");
     expect(got?.entities).toContain("acme");
+  });
+
+  it("inline without a writer, the whole atomic insert is one sync slice", async () => {
+    const inline = new SqliteSessionStore({ dbPath: join(tmp, "inline.sqlite"), migrationsDir: MIGRATIONS_DIR });
+    try {
+      const { lines, timing } = capture();
+      await inline.insertSession(
+        "team_local",
+        makeRecord("seg_inline"),
+        null,
+        null,
+        {
+          factStore: new SqliteFactStore(inline.rawDb()),
+          facts: [makeFact({ id: "seg_inline_f1", sourceSessionId: "seg_inline" })],
+        },
+        timing,
+      );
+      expect(lines).toEqual([
+        expect.stringMatching(/^\[loop\] sync ingest:insert-session \d/),
+      ]);
+    } finally {
+      inline.close();
+    }
   });
 
   it("a failed insert leaves nothing behind, so a retry repairs it fully", async () => {

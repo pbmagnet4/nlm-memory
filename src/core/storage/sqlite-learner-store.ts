@@ -22,6 +22,7 @@ import type {
 import type { Enrollment, EnrollmentStatus, Learner, LearningEvent } from "@core/learner/model.js";
 import { learningEventContentEqual, makeEnrollmentId } from "@core/learner/model.js";
 import { tenantClause } from "@core/tenancy/tenant-clause.js";
+import type { SqliteWriteWorker } from "./sqlite-write-worker.js";
 
 type LearnerRow = {
   id: string;
@@ -117,7 +118,17 @@ export class SqliteLearnerStore implements LearnerStore {
    */
   constructor(private readonly db: Database.Database) {}
 
+  /** T3401 follow-up: writer worker for user-facing writes (MCP learner_*).
+   *  Wired by SqliteStorage.create for file-backed handles; unset keeps the
+   *  inline write. */
+  writeWorker?: SqliteWriteWorker | undefined;
+
   async initLearner(tenantId: string, input: LearnerInit): Promise<void> {
+    // T3401 follow-up: user-facing write (enroll flow) — writer worker.
+    if (this.writeWorker) {
+      await this.writeWorker.call<void>("learners", "initLearner", [tenantId, input]);
+      return;
+    }
     this.db
       .prepare("INSERT INTO learners (id, label, profile_json, tenant_id) VALUES (?, ?, ?, ?)")
       .run(input.id, input.label, JSON.stringify(input.profile ?? {}), tenantId);
@@ -132,6 +143,11 @@ export class SqliteLearnerStore implements LearnerStore {
   }
 
   async enroll(tenantId: string, input: EnrollmentInput): Promise<Enrollment> {
+    // T3401 follow-up: user-facing write (MCP enroll_learner) — writer
+    // worker. Whole-method routing keeps the read-check + writes atomic.
+    if (this.writeWorker) {
+      return this.writeWorker.call<Enrollment>("learners", "enroll", [tenantId, input]);
+    }
     const txn = this.db.transaction((): Enrollment => {
       const existing = this.getEnrollmentRow(tenantId, input.learnerId, input.courseId);
       if (existing) {
@@ -202,6 +218,11 @@ export class SqliteLearnerStore implements LearnerStore {
     courseId: string,
     event: LearningEventInput,
   ): Promise<RecordResult> {
+    // T3401 follow-up: user-facing write (MCP record_learning_event) — writer
+    // worker. Whole-method routing keeps the read-check + writes atomic.
+    if (this.writeWorker) {
+      return this.writeWorker.call<RecordResult>("learners", "recordEvent", [tenantId, learnerId, courseId, event]);
+    }
     const txn = this.db.transaction((): RecordResult => {
       const enrollment = this.getEnrollmentRow(tenantId, learnerId, courseId);
       if (!enrollment) throw new Error(`recordEvent: no enrollment for ${learnerId}/${courseId}`);
@@ -248,6 +269,11 @@ export class SqliteLearnerStore implements LearnerStore {
   }
 
   async completeCourse(tenantId: string, learnerId: string, courseId: string): Promise<void> {
+    // T3401 follow-up: user-facing write (MCP complete_course) — writer worker.
+    if (this.writeWorker) {
+      await this.writeWorker.call<void>("learners", "completeCourse", [tenantId, learnerId, courseId]);
+      return;
+    }
     const enrollment = this.getEnrollmentRow(tenantId, learnerId, courseId);
     if (!enrollment) throw new Error(`completeCourse: no enrollment for ${learnerId}/${courseId}`);
     const tc = tenantClause(tenantId);

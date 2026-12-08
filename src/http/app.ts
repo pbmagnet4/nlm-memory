@@ -95,6 +95,8 @@ import { ingestSession, deriveSessionId, type IngestDeps } from "@core/ingest/in
 import {
   listActions,
   listActionsPg,
+  type ActionInput,
+  type UndoResult,
   undoAction,
   undoActionPg,
   writeAction,
@@ -103,7 +105,7 @@ import {
   writeActionsBatchPg,
 } from "@core/actions/actions-log.js";
 import type { SessionStore } from "@ports/session-store.js";
-import type { SqliteSessionStore } from "@core/storage/sqlite-session-store.js";
+import { SqliteSessionStore } from "@core/storage/sqlite-session-store.js";
 import { PgSessionStore } from "@core/storage/pg-session-store.js";
 import type { Pool } from "pg";
 import type { McpDeps } from "../mcp/server.js";
@@ -1636,6 +1638,36 @@ function registerDataManagementRoutes(app: Hono<AppEnv>, deps: HttpDeps): void {
 // Append-only event log: dismiss/snooze/retire/label/merge all land here.
 // Mutations are projected into the dataset at read time, never applied to
 // the underlying sessions/entities/markers tables.
+//
+// T3401 follow-up: these are user-facing writes on the main connection, so
+// with insertSession on the writer worker they route through it (one writer,
+// no SQLITE_BUSY), falling back to the inline write when no worker is wired.
+async function writeActionRouted(store: SqliteSessionStore, tenantId: string, input: ActionInput): Promise<string> {
+  const worker = store.writeWorker;
+  if (worker) return worker.call<string>("actions", "writeAction", [tenantId, input]);
+  return writeAction(store.rawDb(), tenantId, input);
+}
+
+async function writeActionsBatchRouted(
+  store: SqliteSessionStore,
+  tenantId: string,
+  inputs: ReadonlyArray<ActionInput>,
+): Promise<string[]> {
+  const worker = store.writeWorker;
+  if (worker) return worker.call<string[]>("actions", "writeActionsBatch", [tenantId, inputs]);
+  return writeActionsBatch(store.rawDb(), tenantId, inputs);
+}
+
+async function undoActionRouted(
+  store: SqliteSessionStore,
+  tenantId: string,
+  actionId: string,
+): Promise<UndoResult | null> {
+  const worker = store.writeWorker;
+  if (worker) return worker.call<UndoResult | null>("actions", "undoAction", [tenantId, actionId]);
+  return undoAction(store.rawDb(), tenantId, actionId);
+}
+
 function registerActionRoutes(app: Hono<AppEnv>, deps: HttpDeps): void {
   app.post("/api/action", async (c) => {
     if (!deps.liveStore) return c.json({ error: "actions require liveStore" }, 503);
@@ -1646,7 +1678,7 @@ function registerActionRoutes(app: Hono<AppEnv>, deps: HttpDeps): void {
     const tenantId = c.get("tenantId");
     const id = store instanceof PgSessionStore
       ? await writeActionPg(store.pool, tenantId, parsed)
-      : writeAction(store.rawDb(), tenantId, parsed);
+      : await writeActionRouted(store, tenantId, parsed);
     store.invalidateOverlayCache();
     return c.json({ id, timestamp: new Date().toISOString() });
   });
@@ -1663,7 +1695,7 @@ function registerActionRoutes(app: Hono<AppEnv>, deps: HttpDeps): void {
     const tenantId = c.get("tenantId");
     const ids = store instanceof PgSessionStore
       ? await writeActionsBatchPg(store.pool, tenantId, inputs)
-      : writeActionsBatch(store.rawDb(), tenantId, inputs);
+      : await writeActionsBatchRouted(store, tenantId, inputs);
     store.invalidateOverlayCache();
     return c.json({ accepted: ids.length, ids });
   });
@@ -1674,7 +1706,7 @@ function registerActionRoutes(app: Hono<AppEnv>, deps: HttpDeps): void {
     const tenantId = c.get("tenantId");
     const result = store instanceof PgSessionStore
       ? await undoActionPg(store.pool, tenantId, c.req.param("id"))
-      : undoAction(store.rawDb(), tenantId, c.req.param("id"));
+      : await undoActionRouted(store, tenantId, c.req.param("id"));
     if (!result) return c.json({ error: "action not found or already undone" }, 404);
     store.invalidateOverlayCache();
     return c.json({ id: result.undoId, timestamp: new Date().toISOString() });
