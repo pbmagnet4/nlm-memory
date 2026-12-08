@@ -24,6 +24,7 @@
 import { promises as fsPromises, statSync } from "node:fs";
 import type Database from "better-sqlite3";
 import type { Pool } from "pg";
+import { StatManyPartialFailure } from "@ports/transcript-adapter.js";
 import type {
   DiscoverOptions,
   SessionChunk,
@@ -162,8 +163,15 @@ async function statCandidates(
     try {
       stats = await adapter.statMany(candidates);
     } catch (e) {
-      failures.recordBatchFailure(candidates.length, e);
-      return new Map();
+      if (e instanceof StatManyPartialFailure) {
+        // Only the failed chunk skips (retried next tick); the good chunks'
+        // stats stay in play, and the tick log names the failed count.
+        failures.recordBatchFailure(e.failedSources.length, e);
+        stats = e.partial;
+      } else {
+        failures.recordBatchFailure(candidates.length, e);
+        return new Map();
+      }
     }
     const out = new Map<string, SourceStat>();
     for (const p of candidates) {

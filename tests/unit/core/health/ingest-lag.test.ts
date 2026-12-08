@@ -2,7 +2,10 @@ import { mkdtempSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import type { TranscriptAdapter } from "../../../../src/ports/transcript-adapter.js";
+import {
+  StatManyPartialFailure,
+  type TranscriptAdapter,
+} from "../../../../src/ports/transcript-adapter.js";
 import {
   recordClassifyFailure,
   recordClassifySuccess,
@@ -137,6 +140,24 @@ describe("computeIngestLag", () => {
       oldest_pending_at: new Date(NOW - 3 * HOUR).toISOString(),
       oldest_eligible_at: new Date(NOW - 3 * HOUR + 15 * 60_000).toISOString(),
     });
+  });
+
+  it("marks only the failed statMany chunk unreadable and keeps the rest", async () => {
+    const good = file("good", 1, 2 * HOUR);
+    const bad = join(dir, "bad");
+    const partial = {
+      name: "hermes-agent",
+      discover: async () => [good, bad],
+      statMany: async () => {
+        throw new StatManyPartialFailure(
+          [bad],
+          new Map([[good, { mtimeMs: NOW - 2 * HOUR, size: 1 }]]),
+          "database is locked",
+        );
+      },
+    } as unknown as TranscriptAdapter;
+    const report = await computeIngestLag(deps([partial]), NOW);
+    expect(report.adapters["hermes-agent"]).toMatchObject({ pending: 1, unreadable: 1 });
   });
 
   it("counts a source whose stat throws as unreadable without failing the pass", async () => {

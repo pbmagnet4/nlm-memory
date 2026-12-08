@@ -9,9 +9,10 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import Database from "better-sqlite3";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { StatManyPartialFailure } from "../../../../src/ports/transcript-adapter.js";
 import { OpenCodeAdapter } from "../../../../src/core/adapters/opencode.js";
 
-const state = vi.hoisted(() => ({ failInQueries: false, maxInParams: 0, calls: 0 }));
+const state = vi.hoisted(() => ({ failInCalls: [] as number[], inCalls: 0, maxInParams: 0, calls: 0 }));
 
 vi.mock("../../../../src/core/storage/sqlite-read-offloop.js", async (importOriginal) => {
   const mod = await importOriginal<typeof import("../../../../src/core/storage/sqlite-read-offloop.js")>();
@@ -20,8 +21,9 @@ vi.mock("../../../../src/core/storage/sqlite-read-offloop.js", async (importOrig
     queryReadonly: async (dbPath: string, sql: string, params: unknown[], opts: unknown) => {
       state.calls += 1;
       if (typeof sql === "string" && sql.includes("WHERE id IN")) {
+        state.inCalls += 1;
         state.maxInParams = Math.max(state.maxInParams, params.length);
-        if (state.failInQueries) throw new Error("synthetic worker hiccup");
+        if (state.failInCalls.includes(state.inCalls)) throw new Error("synthetic worker hiccup");
       }
       return mod.queryReadonly(dbPath, sql, params as never, opts as never);
     },
@@ -49,7 +51,8 @@ describe("OpenCodeAdapter.statMany hardening", () => {
     dir = mkdtempSync(join(tmpdir(), "nlm-opencode-statmany-"));
     dbPath = join(dir, "opencode.db");
     adapter = new OpenCodeAdapter({ dbPath });
-    state.failInQueries = false;
+    state.failInCalls = [];
+    state.inCalls = 0;
     state.maxInParams = 0;
     state.calls = 0;
   });
@@ -80,14 +83,36 @@ describe("OpenCodeAdapter.statMany hardening", () => {
     expect(batched.get(`${dbPath}::s599`)).toEqual({ mtimeMs: 1599, size: 1599 });
   });
 
-  it("falls back to per-source stat when a chunk round-trip fails", async () => {
-    const sources = seed(5);
-    // Every IN-list round-trip throws, so only a per-source fallback answers.
-    state.failInQueries = true;
-    const batched = await adapter.statMany!(sources);
-    expect(batched.size).toBe(sources.length);
-    for (const s of sources) {
-      expect(batched.get(s)).toEqual(adapter.stat(s));
+  it("rejects with partial results when a later chunk fails, never stats on the loop", async () => {
+    const sources = seed(600);
+    // The second chunk's round-trip throws: no synchronous per-source stat
+    // may run (that would reintroduce loop stalls), so the good chunk's
+    // stats travel with the rejection instead.
+    state.failInCalls = [2];
+    const err: unknown = await adapter.statMany!(sources).then(
+      () => null,
+      (e: unknown) => e,
+    );
+    expect(err).toBeInstanceOf(StatManyPartialFailure);
+    const partial = err as StatManyPartialFailure;
+    expect(partial.failedSources).toEqual(sources.slice(500));
+    expect(partial.partial.size).toBe(500);
+    for (const s of sources.slice(0, 500)) {
+      expect(partial.partial.get(s)).toEqual(adapter.stat(s));
     }
+    expect(partial.message).toContain("100 source(s)");
+  });
+
+  it("rejects with an empty partial when every chunk fails", async () => {
+    const sources = seed(5);
+    state.failInCalls = [1];
+    const err: unknown = await adapter.statMany!(sources).then(
+      () => null,
+      (e: unknown) => e,
+    );
+    expect(err).toBeInstanceOf(StatManyPartialFailure);
+    const partial = err as StatManyPartialFailure;
+    expect(partial.failedSources).toEqual(sources);
+    expect(partial.partial.size).toBe(0);
   });
 });

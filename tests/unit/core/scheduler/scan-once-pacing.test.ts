@@ -25,7 +25,10 @@ import {
   SCAN_BATCH_SOURCES,
   type ScanPacing,
 } from "../../../../src/core/scheduler/scan-once.js";
-import type { TranscriptAdapter } from "../../../../src/ports/transcript-adapter.js";
+import {
+  StatManyPartialFailure,
+  type TranscriptAdapter,
+} from "../../../../src/ports/transcript-adapter.js";
 
 const MIGRATIONS = resolve(__dirname, "../../../../migrations");
 /** Minutes; every fixture file is backdated past this unless stated otherwise. */
@@ -193,6 +196,29 @@ describe("scanOnce pacing", () => {
     expect(results).toEqual([]);
     expect(logs).toHaveLength(1);
     expect(logs[0]).toBe("[scan] busy-adapter could not stat 3 source(s), skipped this tick: SQLITE_BUSY");
+  });
+
+  it("keeps a partial statMany batch and logs only the failed chunk", async () => {
+    const paths = corpus(3);
+    // s00 parses (index 0), s01/s02 do not — the good source must still
+    // produce its chunk while only the failed chunk is counted and logged.
+    const partial = {
+      ...(listAdapter(paths) as unknown as Record<string, unknown>),
+      name: "partial-adapter",
+      statMany: async () => {
+        throw new StatManyPartialFailure(
+          [paths[1]!, paths[2]!],
+          new Map([[paths[0]!, { mtimeMs: Date.now() - 60 * 60_000, size: 999 }]]),
+          "SQLITE_BUSY",
+        );
+      },
+    } as unknown as TranscriptAdapter;
+    const logs: string[] = [];
+    const results = await scanOnce(partial, IDLE_MINUTES, db, Date.now(), (m) => logs.push(m));
+    expect(results.map((r) => r.chunk.id)).toEqual(["sess_0"]);
+    expect(logs).toEqual([
+      "[scan] partial-adapter could not stat 2 source(s), skipped this tick: statMany failed for 2 source(s) this pass: SQLITE_BUSY",
+    ]);
   });
 
   it("stays silent when loop measurement is off", async () => {

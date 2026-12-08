@@ -33,6 +33,7 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import Database from "better-sqlite3";
 import { queryReadonly } from "@core/storage/sqlite-read-offloop.js";
+import { StatManyPartialFailure } from "@ports/transcript-adapter.js";
 import type {
   DetectionResult,
   DiscoverOptions,
@@ -436,9 +437,11 @@ export class OpenCodeAdapter implements TranscriptAdapter {
    * marker). Throws when neither table generation exists, like `stat`.
    *
    * Review hardening: the IN list is chunked (SQLite host-parameter ceiling),
-   * empty input short-circuits with no round-trip, and a failed chunk falls
-   * back to per-source stat for exactly that chunk — one transient worker
-   * hiccup (busy/timeout/queue-full) no longer poisons every source.
+   * empty input short-circuits with no round-trip, and a failed chunk throws
+   * StatManyPartialFailure carrying the good chunks' stats — never a
+   * synchronous per-source fallback on the loop. One transient worker hiccup
+   * (busy/timeout/queue-full) skips only its chunk, with its error attached
+   * for the tick log.
    */
   async statMany(sources: ReadonlyArray<string>): Promise<ReadonlyMap<string, SourceStat | null>> {
     if (sources.length === 0) return new Map();
@@ -454,7 +457,13 @@ export class OpenCodeAdapter implements TranscriptAdapter {
     if (table === null) {
       throw new Error(`opencode.db at ${this.dbPath} has neither session_v2 nor session tables`);
     }
-    const out = new Map<string, SourceStat | null>();
+    // Review round 3: a failed chunk never falls back to synchronous
+    // per-source stat on the loop (up to 500 sequential DB opens — the exact
+    // stall T3358 removes). The chunk's sources skip this tick with its error
+    // attached; callers log it and retry them next tick.
+    const partial = new Map<string, SourceStat | null>();
+    const failed: string[] = [];
+    let firstError: unknown;
     for (let i = 0; i < sources.length; i += OPENCODE_STAT_MANY_CHUNK) {
       const chunk = sources.slice(i, i + OPENCODE_STAT_MANY_CHUNK);
       const ids = chunk.map((s) => this.sessionIdOf(s));
@@ -466,25 +475,24 @@ export class OpenCodeAdapter implements TranscriptAdapter {
           ids,
           { label: "opencode statMany worker" },
         );
-      } catch {
-        // One bad chunk must not poison the pass: stat its sources the old
-        // per-source way. A source that still throws reads as gone (null)
-        // and is retried next tick, like scanOnce's busy-DB skip.
-        for (const s of chunk) {
-          try {
-            out.set(s, this.stat(s));
-          } catch {
-            out.set(s, null);
-          }
-        }
+      } catch (e) {
+        failed.push(...chunk);
+        firstError ??= e;
         continue;
       }
       const byId = new Map(
         rows.map((r) => [r.id, { mtimeMs: r.time_updated, size: r.time_updated } satisfies SourceStat]),
       );
-      for (const s of chunk) out.set(s, byId.get(this.sessionIdOf(s)) ?? null);
+      for (const s of chunk) partial.set(s, byId.get(this.sessionIdOf(s)) ?? null);
     }
-    return out;
+    if (failed.length > 0) {
+      throw new StatManyPartialFailure(
+        failed,
+        partial,
+        firstError instanceof Error ? firstError.message : String(firstError),
+      );
+    }
+    return partial;
   }
 
   async parseSession(source: string): Promise<SessionChunk | null> {

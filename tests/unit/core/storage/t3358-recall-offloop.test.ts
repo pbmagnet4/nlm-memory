@@ -261,6 +261,18 @@ describe("T3358 adapter statMany matches stat", () => {
     expect(batched.get(sources[0]!)).toEqual({ mtimeMs: 1200_000, size: 2 });
   });
 
+  it("hermes-agent statMany rejects whole-pass on a broken DB (no silent nulls)", async () => {
+    // Hermes has no chunked fallback: one GROUP BY answers the whole pass, so
+    // a broken store rejects and the callers' whole-pass paths (UNREADABLE /
+    // skip-all with a log line) apply unchanged.
+    const dbPath = join(dir, "state.db");
+    const db = new Database(dbPath);
+    db.exec("CREATE TABLE unrelated (id TEXT PRIMARY KEY);");
+    db.close();
+    const adapter = new HermesAgentAdapter({ dbPath });
+    await expect(adapter.statMany!([`${dbPath}::a`])).rejects.toThrow();
+  });
+
   it("opencode statMany equals one stat per source", async () => {
     const dbPath = join(dir, "opencode.db");
     const db = new Database(dbPath);

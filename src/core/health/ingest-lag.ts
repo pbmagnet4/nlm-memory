@@ -19,6 +19,7 @@
 import { stat } from "node:fs/promises";
 import type Database from "better-sqlite3";
 import type { Pool } from "pg";
+import { StatManyPartialFailure } from "@ports/transcript-adapter.js";
 import type { SourceStat, TranscriptAdapter } from "@ports/transcript-adapter.js";
 import { MAX_CLASSIFY_FAILURES } from "@core/scheduler/scan-once.js";
 import type { SyncSliceTimingOptions } from "@core/scheduler/loop-monitor.js";
@@ -165,7 +166,15 @@ async function statManyWhole(
 ): Promise<ReadonlyMap<string, SourceStat | null | typeof UNREADABLE>> {
   try {
     return (await adapter.statMany!(paths)) as ReadonlyMap<string, SourceStat | null | typeof UNREADABLE>;
-  } catch {
+  } catch (e) {
+    if (e instanceof StatManyPartialFailure) {
+      // Only the failed chunk reads UNREADABLE (retried next pass); the good
+      // chunks' stats stay in play.
+      return new Map<string, SourceStat | null | typeof UNREADABLE>([
+        ...e.partial,
+        ...e.failedSources.map((s): [string, typeof UNREADABLE] => [s, UNREADABLE]),
+      ]);
+    }
     return new Map(paths.map((p) => [p, UNREADABLE]));
   }
 }

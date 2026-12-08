@@ -88,12 +88,35 @@ export interface TranscriptAdapter {
    */
   stat?(source: string): SourceStat | null;
   /**
-   * T3358 batched async variant of `stat`: one off-loop round-trip for the
-   * whole pass instead of one synchronous open per source. ingest-lag prefers
-   * it when present; scanOnce keeps the sync per-source contract. Missing
-   * keys mean gone (null), and a throw means UNREADABLE for those sources.
+   * T3358 batched async variant of `stat`: off-loop round-trips (chunked per
+   * adapter) instead of one synchronous open per source. ingest-lag and
+   * scanOnce prefer it when present. Missing keys mean gone (null). A plain
+   * throw fails the whole pass (UNREADABLE / skip-all); a
+   * StatManyPartialFailure reports per-chunk results with only the failed
+   * chunk's sources outstanding.
    */
   statMany?(sources: ReadonlyArray<string>): Promise<ReadonlyMap<string, SourceStat | null>>;
+}
+
+/**
+ * Chunk-scoped statMany failure: some chunks answered, one chunk's worker
+ * round-trip failed. Callers keep the partial stats, skip (and log) only the
+ * failed chunk's sources this tick, and retry them next tick. Never a
+ * license to stat synchronously on the loop.
+ */
+export class StatManyPartialFailure extends Error {
+  readonly failedSources: ReadonlyArray<string>;
+  readonly partial: ReadonlyMap<string, SourceStat | null>;
+  constructor(
+    failedSources: ReadonlyArray<string>,
+    partial: ReadonlyMap<string, SourceStat | null>,
+    causeText: string,
+  ) {
+    super(`statMany failed for ${failedSources.length} source(s) this pass: ${causeText}`);
+    this.name = "StatManyPartialFailure";
+    this.failedSources = failedSources;
+    this.partial = partial;
+  }
 }
 
 export interface SourceStat {
