@@ -131,9 +131,15 @@ export class SqliteStorage implements Storage {
   async init(): Promise<void> {
     // SqliteSessionStore runs migrations in its constructor today; the init
     // step warms the read pool instead, so the first recall never pays worker
-    // startup inside its lane budget. Reserved for backends (Postgres) that
-    // need explicit init.
-    await this.sessions.readPool?.warmup();
+    // startup inside its lane budget. Best-effort: a worker hiccup (spawn
+    // error, DB-open failure, timeout on a loaded host) degrades to lazy
+    // workers on first recall, never to a failed open. Reserved for backends
+    // (Postgres) that need explicit init.
+    try {
+      await this.sessions.readPool?.warmup();
+    } catch (e) {
+      console.warn(`[nlm] read pool warmup failed, continuing with lazy workers: ${e instanceof Error ? e.message : String(e)}`);
+    }
   }
 
   async close(): Promise<void> {

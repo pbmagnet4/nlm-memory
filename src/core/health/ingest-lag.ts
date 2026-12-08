@@ -82,6 +82,9 @@ export interface IngestLagDeps {
   readonly yieldEveryPaths?: number;
   /** Yield injection point, so a test can count the hand-offs. */
   readonly yieldFn?: () => Promise<void>;
+  /** File-stat injection point (tests); defaults to async `fs.stat`. Lets a
+   *  test bound and observe per-batch stat concurrency. */
+  readonly statFile?: (path: string) => Promise<SourceStat>;
   /** Loop-monitor sink/threshold for the synchronous segments (T1757). */
   readonly loopLogger?: (msg: string) => void;
   readonly loopThresholdMs?: number;
@@ -150,29 +153,38 @@ function pgStateReader(pool: Pool): AdapterStateReader {
 
 const UNREADABLE = Symbol("unreadable");
 
-/**
- * T3358: stats leave the event loop. Adapters with a batched `statMany`
- * (hermes-agent, opencode) do one off-loop round-trip for the whole pass;
- * file sources use async `fs.stat`. Null when the source is gone;
- * UNREADABLE when stat throws (never fails the pass). Same counters, same
- * order — just no `statSync` slice on the loop.
- */
-async function statAll(
+/** Async file stats in flight within one batch (matches scan-once STAT_CONCURRENCY). */
+const FILE_STAT_CONCURRENCY = 32;
+
+/** Whole-pass stat for adapters with a batched `statMany` (hermes-agent,
+ *  opencode): a single off-loop round-trip, so no per-batch splitting. A
+ *  throw marks every source UNREADABLE (never fails the pass). */
+async function statManyWhole(
   adapter: TranscriptAdapter,
   paths: ReadonlyArray<string>,
 ): Promise<ReadonlyMap<string, SourceStat | null | typeof UNREADABLE>> {
-  if (adapter.statMany) {
-    try {
-      return await adapter.statMany(paths);
-    } catch {
-      return new Map(paths.map((p) => [p, UNREADABLE]));
-    }
+  try {
+    return (await adapter.statMany!(paths)) as ReadonlyMap<string, SourceStat | null | typeof UNREADABLE>;
+  } catch {
+    return new Map(paths.map((p) => [p, UNREADABLE]));
   }
+}
+
+/**
+ * One batch of stats. A custom sync stat (none in-tree) keeps its
+ * one-source-at-a-time behavior so a throw still maps to that source alone;
+ * file sources use bounded-concurrency async stat so a large backlog never
+ * bursts one promise per path. Null when the source is gone; UNREADABLE when
+ * stat throws (never fails the pass).
+ */
+async function statSlice(
+  adapter: TranscriptAdapter,
+  slice: ReadonlyArray<string>,
+  statFile: (path: string) => Promise<SourceStat>,
+): Promise<ReadonlyMap<string, SourceStat | null | typeof UNREADABLE>> {
+  const out = new Map<string, SourceStat | null | typeof UNREADABLE>();
   if (adapter.stat) {
-    // A custom sync stat with no batch variant (none in-tree): keep behavior,
-    // one source at a time so a throw still maps to that source alone.
-    const out = new Map<string, SourceStat | null | typeof UNREADABLE>();
-    for (const p of paths) {
+    for (const p of slice) {
       try {
         out.set(p, adapter.stat(p));
       } catch {
@@ -181,17 +193,19 @@ async function statAll(
     }
     return out;
   }
-  const out = new Map<string, SourceStat | null | typeof UNREADABLE>();
-  await Promise.all(
-    paths.map(async (p) => {
-      try {
-        const st = await stat(p);
-        out.set(p, { mtimeMs: st.mtimeMs, size: st.size });
-      } catch {
-        out.set(p, UNREADABLE);
-      }
-    }),
-  );
+  for (let i = 0; i < slice.length; i += FILE_STAT_CONCURRENCY) {
+    const chunk = slice.slice(i, i + FILE_STAT_CONCURRENCY);
+    await Promise.all(
+      chunk.map(async (p) => {
+        try {
+          const st = await statFile(p);
+          out.set(p, { mtimeMs: st.mtimeMs, size: st.size });
+        } catch {
+          out.set(p, UNREADABLE);
+        }
+      }),
+    );
+  }
   return out;
 }
 
@@ -222,12 +236,21 @@ async function adapterLag(
     log(`[ingest-lag] ${adapter.name} discover failed, skipped this pass: ${e instanceof Error ? e.message : String(e)}`);
     return { pending, parked, unreadable: 1, oldestMs };
   }
-  // T3358: stats are async (one off-loop round-trip or async fs.stat per
-  // batch), so no synchronous slice ever logs here. Same paths, same order,
-  // same counters — the per-batch yield positions are unchanged.
-  const stats = await statAll(adapter, paths);
+  // T3358: stats are async and bounded — statMany adapters do one off-loop
+  // round-trip up front; everything else stats each batch inside the loop
+  // (bounded concurrency for files) so yields gate stat I/O, not just
+  // counting. No synchronous slice ever logs here. Same paths, same order,
+  // same counters.
+  const statFile =
+    deps.statFile ??
+    (async (p: string): Promise<SourceStat> => {
+      const st = await stat(p);
+      return { mtimeMs: st.mtimeMs, size: st.size };
+    });
+  const whole = adapter.statMany ? await statManyWhole(adapter, paths) : undefined;
   for (let i = 0; i < paths.length; i += batch) {
     const slice = paths.slice(i, i + batch);
+    const stats = whole ?? (await statSlice(adapter, slice, statFile));
     for (const path of slice) {
       const st = stats.get(path);
       if (st === UNREADABLE) {

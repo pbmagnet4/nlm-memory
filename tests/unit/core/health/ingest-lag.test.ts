@@ -369,6 +369,42 @@ describe("computeIngestLag pacing", () => {
     expect(STAT_BATCH_PATHS).toBeLessThan(1_000);
   });
 
+  it("stats each batch with bounded concurrency, yielding between batches", async () => {
+    const paths = corpus(100);
+    let inflight = 0;
+    let maxInflight = 0;
+    let statsDone = 0;
+    let yieldsBeforeStatsDone = 0;
+    const d = {
+      ...deps([adapter("claude-code", paths)]),
+      yieldEveryPaths: 10,
+      yieldFn: async () => {
+        if (statsDone < paths.length) yieldsBeforeStatsDone += 1;
+      },
+      statFile: async (p: string) => {
+        inflight += 1;
+        maxInflight = Math.max(maxInflight, inflight);
+        try {
+          await new Promise((r) => setTimeout(r, 2));
+          const st = await import("node:fs/promises").then((fs) => fs.stat(p));
+          return { mtimeMs: st.mtimeMs, size: st.size };
+        } finally {
+          inflight -= 1;
+          statsDone += 1;
+        }
+      },
+    };
+    const report = await computeIngestLag(d, NOW);
+    // The instrumented seam must actually drive the pass.
+    expect(statsDone).toBe(paths.length);
+    expect(report.adapters["claude-code"]!.pending).toBeGreaterThan(0);
+    // Bounded like scan-once STAT_CONCURRENCY, never one promise per path.
+    expect(maxInflight).toBeLessThanOrEqual(32);
+    // Yields gate stat I/O, not just counting: some yield fires before the
+    // last stat resolves (10 batches of 10 → 9 yields, all mid-stat).
+    expect(yieldsBeforeStatsDone).toBe(9);
+  });
+
   it("emits no [loop] sync line for the stat pass (T3358: async stat)", async () => {
     const lines: string[] = [];
     const report = await computeIngestLag(

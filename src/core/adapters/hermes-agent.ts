@@ -229,6 +229,7 @@ export class HermesAgentAdapter implements TranscriptAdapter {
    * opens. Same rows as `stat` (last message time, message count), same keys.
    */
   async statMany(sources: ReadonlyArray<string>): Promise<ReadonlyMap<string, SourceStat | null>> {
+    if (sources.length === 0) return new Map();
     if (!existsSync(this.dbPath)) return new Map(sources.map((s) => [s, null]));
     const rows = await queryReadonly<{ id: string; last: number | null; n: number; started: number | null }>(
       this.dbPath,
