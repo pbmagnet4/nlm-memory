@@ -37,6 +37,7 @@ import { TeamTokenStore } from "@core/tenancy/team-token-store.js";
 export interface SqliteStorageOptions {
   readonly dbPath: string;
   readonly migrationsDir: string;
+  readonly singleWriterGuard?: boolean;
   /**
    * Overrides `installScope()` for the voice lane, which stamps the scope
    * server-side rather than taking it from a caller. Tests pin it; production
@@ -138,7 +139,7 @@ export class SqliteStorage implements Storage {
     const storage = new SqliteStorage(sessions, facts, signals, exemplars, writingSamples, workstreams, entities, learners, embeddingConfig, sources, providers, classifierSettings, embedderSettings, teamTokens);
     // T3401 follow-up: route the session-start write through the writer too.
     storage.nxtosSessionStarts.writeWorker = writeWorker;
-    if (writeWorker) db.pragma("query_only = ON");
+    if (writeWorker && opts.singleWriterGuard) db.pragma("query_only = ON");
     return storage;
   }
 

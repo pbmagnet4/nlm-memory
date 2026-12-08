@@ -56,7 +56,7 @@ describe("T3401 writer contention: user-facing writes route through the writer",
     tmp = mkdtempSync(join(tmpdir(), "nlm-writer-contention-"));
     origSupersedenceLog = process.env["NLM_SUPERSEDENCE_LOG"];
     process.env["NLM_SUPERSEDENCE_LOG"] = join(tmp, "supersedence-log.jsonl");
-    storage = SqliteStorage.create({ dbPath: join(tmp, "c.sqlite"), migrationsDir: MIGRATIONS_DIR });
+    storage = SqliteStorage.create({ dbPath: join(tmp, "c.sqlite"), migrationsDir: MIGRATIONS_DIR, singleWriterGuard: true });
     await storage.init();
   });
 

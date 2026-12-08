@@ -15,7 +15,7 @@ describe("file-backed SQLite main connection", () => {
   let storage: SqliteStorage;
   beforeEach(async () => {
     dir = mkdtempSync(join(tmpdir(), "nlm-query-only-"));
-    storage = SqliteStorage.create({ dbPath: join(dir, "db.sqlite"), migrationsDir });
+    storage = SqliteStorage.create({ dbPath: join(dir, "db.sqlite"), migrationsDir, singleWriterGuard: true });
     await storage.init();
   });
   afterEach(async () => {
@@ -58,4 +58,17 @@ it("leaves in-memory storage writable", async () => {
     storage.rawDb().exec("CREATE TABLE allowed (id INTEGER)");
     expect(storage.rawDb().prepare("SELECT name FROM sqlite_master WHERE name = 'allowed'").get()).toEqual({ name: "allowed" });
   } finally { await storage.close(); }
+});
+
+it("keeps file-backed storage writable by default", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "nlm-default-writes-"));
+  const storage = SqliteStorage.create({ dbPath: join(dir, "db.sqlite"), migrationsDir });
+  try {
+    await storage.init();
+    await withMainWrites(storage, () => storage.rawDb().exec("CREATE TABLE seeded (id INTEGER)"));
+    storage.rawDb().exec("INSERT INTO seeded VALUES (1)");
+  } finally {
+    await storage.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
