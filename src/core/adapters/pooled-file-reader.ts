@@ -29,6 +29,7 @@ function fileIdentity(path: string): string {
 export class PooledFileReader {
   private pool: SqliteReadPool | undefined;
   private identity: string | undefined;
+  private closed = false;
 
   constructor(
     private readonly dbPath: string,
@@ -40,6 +41,7 @@ export class PooledFileReader {
     params: ReadOnlyParams,
     opts: { label: string; timeoutMs?: number },
   ): Promise<ReadonlyArray<T>> {
+    if (this.closed) throw new Error(`PooledFileReader for ${this.dbPath} is closed`);
     const identity = fileIdentity(this.dbPath);
     if (!this.pool || this.identity !== identity) {
       void this.pool?.close().catch(() => {});
@@ -47,5 +49,14 @@ export class PooledFileReader {
       this.identity = identity;
     }
     return this.pool.query<T>(sql, params, { label: opts.label, ...(opts.timeoutMs !== undefined ? { timeoutMs: opts.timeoutMs } : {}) });
+  }
+
+  /** Terminate the worker; later queries reject instead of reopening it. */
+  async close(): Promise<void> {
+    this.closed = true;
+    const pool = this.pool;
+    this.pool = undefined;
+    this.identity = undefined;
+    if (pool) await pool.close();
   }
 }

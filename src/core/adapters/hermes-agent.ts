@@ -165,6 +165,11 @@ export class HermesAgentAdapter implements TranscriptAdapter {
     this.reader = new PooledFileReader(this.dbPath);
   }
 
+  /** Terminate the pooled read worker (daemon shutdown, test afterEach). */
+  close(): Promise<void> {
+    return this.reader.close();
+  }
+
   detect(): DetectionResult {
     if (existsSync(this.dbPath)) {
       return { adapterName: this.name, enabled: true, path: this.dbPath, hint: null };
