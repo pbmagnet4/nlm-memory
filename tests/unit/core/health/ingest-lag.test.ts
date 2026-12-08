@@ -1,7 +1,30 @@
 import { mkdtempSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import Database from "better-sqlite3";
+import { OpenCodeAdapter } from "../../../../src/core/adapters/opencode.js";
+
+const readerState = vi.hoisted(() => ({ constructed: 0, closed: 0 }));
+
+// Count PooledFileReader boots vs closes across lag passes: each pass builds
+// fresh adapters, so the reader count must stay balanced (no accumulation).
+vi.mock("../../../../src/core/adapters/pooled-file-reader.js", async (importOriginal) => {
+  const mod = await importOriginal<typeof import("../../../../src/core/adapters/pooled-file-reader.js")>();
+  return {
+    ...mod,
+    PooledFileReader: class extends mod.PooledFileReader {
+      constructor(...args: ConstructorParameters<typeof mod.PooledFileReader>) {
+        super(...args);
+        readerState.constructed += 1;
+      }
+      override async close(): Promise<void> {
+        readerState.closed += 1;
+        return super.close();
+      }
+    },
+  };
+});
 import {
   StatManyPartialFailure,
   type TranscriptAdapter,
@@ -483,5 +506,27 @@ describe("adapterStateReader", () => {
       await pool.close();
       sessions.readPool = undefined;
     }
+  });
+});
+
+describe("computeIngestLag adapter lifecycle (T3363)", () => {
+  it("boots at most one reader worker per adapter per pass and closes it", async () => {
+    const odb = join(dir, "opencode.db");
+    const seed = new Database(odb);
+    seed.exec("CREATE TABLE session_v2 (id TEXT PRIMARY KEY, time_updated INTEGER, time_archived INTEGER);");
+    // An hour old (ms, matching production units): inside the 14d discover
+    // lookback but past the 15min idle gate.
+    seed.prepare("INSERT INTO session_v2 (id, time_updated) VALUES ('s0', ?)").run(NOW - 3_600_000);
+    seed.close();
+    readerState.constructed = 0;
+    readerState.closed = 0;
+    for (let i = 0; i < 3; i++) {
+      // The daemon builds fresh adapters per pass (sources can change at
+      // runtime); each pass must close what it built.
+      const report = await computeIngestLag(deps([new OpenCodeAdapter({ dbPath: odb })]), NOW);
+      expect(report.adapters["opencode"]?.pending).toBe(1);
+    }
+    expect(readerState.constructed).toBe(3);
+    expect(readerState.closed).toBe(3);
   });
 });

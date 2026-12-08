@@ -164,7 +164,7 @@ import { isAgentLoaded, isBenignBootoutError } from "./launchctl-helpers.js";
 import { DAEMON_PKILL_PATTERN, planRestart, executeRestartPlan, type ExecuteRestartPlanDeps } from "./restart-helpers.js";
 import { isDevBuild, updateCheckCachePath } from "./upgrade-helpers.js";
 import { applyEnvAssignment } from "./config-env.js";
-import { adapterFromSource } from "../core/adapters/from-source.js";
+import { adapterFromSource, closeAdapters } from "../core/adapters/from-source.js";
 import { adapterForCurrentSession, findCurrentSession, runtimeAdapterNames, sessionIdFromEnvironment } from "../core/transcript/current-session.js";
 import type { TranscriptAdapter } from "../ports/transcript-adapter.js";
 import type { LLMClient } from "../ports/llm-client.js";
@@ -1211,9 +1211,12 @@ program
       // T3363 follow-up: adapter pooled readers hold worker threads open, which
       // kept the event loop alive (and SIGABRTed a teardown) when never
       // closed. Close them here — the scheduler is already stopped and
-      // drained by this point, and the DB closes right after.
+      // drained by this point, and the DB closes right after. A rejecting
+      // close must not skip the DB close (closeAdapters never throws).
       closeStorage: async () => {
-        await Promise.all(scheduledAdapters.map((a) => a.close?.()));
+        await closeAdapters(scheduledAdapters, (name, error) =>
+          console.error(`[shutdown] adapter ${name} close failed: ${error instanceof Error ? error.message : String(error)}`),
+        );
         await storage.close();
       },
     }, 30_000);
