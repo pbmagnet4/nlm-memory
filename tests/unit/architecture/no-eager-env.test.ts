@@ -7,7 +7,11 @@ function eagerReads(source: string, filename: string): string[] {
   const file = ts.createSourceFile(filename, source, ts.ScriptTarget.Latest, true);
   const lines: string[] = [];
   function visit(node: ts.Node): void {
-    if (ts.isFunctionLike(node)) return;
+    if (ts.isFunctionLike(node)) {
+      let callee: ts.Node = node;
+      while (ts.isParenthesizedExpression(callee.parent)) callee = callee.parent;
+      if (!ts.isCallExpression(callee.parent) || callee.parent.expression !== callee) return;
+    }
     if (ts.isPropertyAccessExpression(node) && node.name.text === 'env' &&
         ts.isIdentifier(node.expression) && node.expression.text === 'process') {
       lines.push(`${filename}:${file.getLineAndCharacterOfPosition(node.getStart(file)).line + 1}`);
@@ -30,6 +34,13 @@ it('detects eager reads but permits lazy functions', () => {
 export const a = process.env.X;
 class C { x = process.env.X; static { process.env.X; } method() { return process.env.X; } }
 const b = () => process.env.X;`, 'sample.ts')).toEqual(['sample.ts:1', 'sample.ts:2', 'sample.ts:3', 'sample.ts:3']);
+});
+
+it('detects immediately invoked functions but permits deferred functions', () => {
+  expect(eagerReads(`(() => process.env.X)();
+(function () { return process.env.X; })();
+const later = () => process.env.X;
+function deferred() { return process.env.X; }`, 'sample.ts')).toEqual(['sample.ts:1', 'sample.ts:2']);
 });
 
 it('does not read process.env in module-level initializers', () => {
