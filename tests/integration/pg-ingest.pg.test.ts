@@ -125,6 +125,15 @@ describe.skipIf(!PG_TEST_URL)("PgSessionStore.insertSession factSink (PG)", () =
     expect(edges.rows[0]!.to_session).toBe("cont_a");
   });
 
+  it("links a same-timestamp predecessor by session id", async () => {
+    await storage.sessions.insertSession("team_local", record({ id: "cont_a", entities: ["ProjectAtlas"] }));
+    await storage.sessions.insertSession("team_local", record({ id: "cont_b", entities: ["ProjectAtlas"] }));
+    await storage.sessions.insertSession("team_local", record({ id: "cont_z", entities: ["OtherTopic"] }));
+    await storage.sessions.insertSession("team_local", record({ id: "cont_y", entities: ["OtherTopic"] }));
+    const edges = await pool.query("SELECT from_session, to_session FROM session_edges WHERE kind = 'continues'");
+    expect(edges.rows).toEqual([{ from_session: "cont_b", to_session: "cont_a" }]);
+  });
+
   it("does not wire a 'continues' edge when entity-sets differ", async () => {
     await storage.sessions.insertSession("team_local", 
       record({ id: "diff_a", startedAt: "2026-05-19T10:00:00Z", entities: ["ProjectAtlas"] }),

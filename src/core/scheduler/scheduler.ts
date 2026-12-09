@@ -723,6 +723,7 @@ export class ScanScheduler {
             }
             } finally {
               durations.insert = performance.now() - insertStart;
+              release();
             }
             recordIngestProgress();
             inserted += 1;
@@ -782,7 +783,6 @@ export class ScanScheduler {
           storageFailures += 1;
           this.opts.logger(`[scheduler] ingest error for ${chunk.id}: ${e instanceof Error ? e.message : String(e)}`);
         } finally {
-          await waitForPrior;
           release();
           durations.total = readMs + durations.queue + performance.now() - started;
           timedSessions += 1;
@@ -796,16 +796,16 @@ export class ScanScheduler {
       };
       let next = 0;
       const worker = async (): Promise<void> => {
-        while (!classifierDown && next < pending.length) {
+        while (next < pending.length) {
           const item = pending[next++]!;
           const waitForPrior = priorInsert;
           let release!: () => void;
-          priorInsert = new Promise<void>((resolve) => { release = resolve; });
+          const turn = new Promise<void>((resolve) => { release = resolve; });
+          priorInsert = Promise.all([waitForPrior, turn]).then(() => {});
           await processSession(item, waitForPrior, release);
         }
       };
       await Promise.all(Array.from({ length: Math.min(ingestConcurrency(), pending.length) }, worker));
-      if (classifierDown) deferred += pending.length - next;
     logSummary();
 
     if (

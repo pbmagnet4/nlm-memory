@@ -6,7 +6,7 @@
 import { mkdtempSync, readFileSync, existsSync, writeFileSync, utimesSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { GateVerdict, IngestGateMode } from "../../../../src/core/classifier/ingest-gate.js";
 import { ScanScheduler } from "../../../../src/core/scheduler/scheduler.js";
 import { SqliteStorage } from "../../../../src/core/storage/sqlite-storage.js";
@@ -62,6 +62,40 @@ const ERROR: GateVerdict = { score: null, kind: null, skip: false, ms: 3, error:
 describe("ScanScheduler ingest gate", () => {
   beforeEach(() => { process.env["NLM_WORKSTREAM_BIND"] = "true"; });
   afterEach(() => { delete process.env["NLM_WORKSTREAM_BIND"]; });
+
+  it("processes gate-skipped sessions during a classifier outage", async () => {
+    vi.stubEnv("NLM_INGEST_CONCURRENCY", "1");
+    const s = await setup();
+    const paths = ["a", "b", "c"].map((id) => {
+      const path = join(s.tmp, `${id}.jsonl`);
+      writeFileSync(path, "data"); utimesSync(path, 1, 1);
+      return path;
+    });
+    const adapter: TranscriptAdapter = {
+      ...s.adapter,
+      discover: async () => paths,
+      parseSession: async (path) => ({
+        ...(await s.adapter.parseSession(path))!, id: `id-${paths.indexOf(path)}`,
+        sourcePath: path, runtimeSessionId: `id-${paths.indexOf(path)}`,
+        text: paths.indexOf(path) === 1 ? "gate skip" : "classify",
+      }),
+    };
+    const classifier: LLMClient = {
+      ...s.classifier,
+      classify: async () => { s.calls.classify += 1; throw Object.assign(new Error("down"), { code: "ECONNRESET" }); },
+    };
+    try {
+      const report = await new ScanScheduler({
+        store: s.storage.sessions, adapters: [adapter], classifier, idleMinutes: 0, logger: () => {},
+        ingestGate: { mode: "live", threshold: 0.22, shadowLogPath: join(s.tmp, "shadow.jsonl"), judge: async (text) => text === "gate skip" ? SKIP : KEEP },
+      }).tick();
+      expect(report).toMatchObject({ chunksSeen: 3, inserted: 1, gatedSkips: 1, deferred: 2 });
+      expect(s.calls.classify).toBe(1);
+      expect(s.storage.sessions.rawDb().prepare("SELECT id FROM sessions").all()).toEqual([{ id: "id-1" }]);
+    } finally {
+      await s.storage.close(); vi.unstubAllEnvs();
+    }
+  });
 
   it("live + skip: stores the session without classifying or binding", async () => {
     const s = await setup();
