@@ -48,6 +48,7 @@ import { MAX_CLASSIFY_FAILURES, recordClassified, recordClassifiedPg, recordFail
 import type Database from "better-sqlite3";
 import type { Violation } from "@core/integrity/check-invariants.js";
 import { runCheapChecksOffLoop } from "@core/integrity/integrity-offloop.js";
+import { ingestConcurrency } from "@core/classifier/inflight-limiter.js";
 import { classifyAdaptive } from "@core/classifier/hierarchical-classify.js";
 import { isTransientLLMError } from "@core/classifier/transient-error.js";
 import { appendShadowLine, gatedClassification, type GateVerdict, type IngestGateMode } from "@core/classifier/ingest-gate.js";
@@ -515,9 +516,7 @@ export class ScanScheduler {
     // T1782: fired, never awaited — see fireRelevanceNightly.
     this.fireRelevanceNightly();
 
-    let classifierDown = false;
     for (const adapter of this.opts.adapters) {
-      if (classifierDown) break;
       let results;
       try {
         // T3331: first tick per adapter is a full scan (no watermark yet);
@@ -542,7 +541,7 @@ export class ScanScheduler {
         continue;
       }
 
-      for (const { chunk, supersedes, fileSize, resumed, readMs } of results) {
+      const processSession = async ({ chunk, supersedes, fileSize, resumed, readMs }: typeof results[number]): Promise<void> => {
         const started = performance.now();
         const durations: Record<Stage, number> = { read: readMs, classify: 0, facts: 0, insert: 0, total: 0 };
         try {
@@ -551,7 +550,7 @@ export class ScanScheduler {
           const backoff = this.deferrals.get(stateKey);
           if (backoff && now < backoff.until) {
             deferred += 1;
-            continue;
+            return;
           }
           const hash = contentHash(chunk.text);
           if (resumed && this.classifiedHash.get(stateKey) === hash) {
@@ -564,7 +563,7 @@ export class ScanScheduler {
             }
             recordIngestProgress();
             deferred += 1;
-            continue;
+            return;
           }
           const chunkScope: string | null = scopeStampEnabled()
             ? (deriveScope(chunk.projectDir ?? "", loadAliasMap()) ?? null)
@@ -599,8 +598,7 @@ export class ScanScheduler {
                 this.opts.logger(
                   `[scheduler] classifier unavailable for ${chunk.id} (${e instanceof Error ? e.message : String(e)}): deferred, retry in ${Math.round(delayMs / 1000)}s`,
                 );
-                classifierDown = true;
-                break;
+                return;
               }
               classifyFailures += 1;
               const reason = e instanceof TimeoutError ? "timed out" : `error: ${e instanceof Error ? e.message : String(e)}`;
@@ -618,7 +616,7 @@ export class ScanScheduler {
               }
               const ceiling = count >= MAX_CLASSIFY_FAILURES ? ` (failure ${count}/${MAX_CLASSIFY_FAILURES} — will skip until file grows)` : ` (failure ${count}/${MAX_CLASSIFY_FAILURES})`;
               this.opts.logger(`[scheduler] classifier ${reason} for ${chunk.id}${ceiling}`);
-              continue;
+              return;
             } finally {
               durations.classify = performance.now() - classifyStart;
               classifyInflightEnd(inflight);
@@ -637,7 +635,7 @@ export class ScanScheduler {
             this.opts.logger(
               `[scheduler] low-confidence (${classification.confidence} < ${this.opts.confidenceFloor}) for ${chunk.id} - skipping until file grows`,
             );
-            continue;
+            return;
           }
 
           // Task #352 phase 2: stamp agent_persona/parent_session_id at classify
@@ -770,6 +768,9 @@ export class ScanScheduler {
               `[scheduler] storage error for ${chunk.id}: ${e instanceof Error ? e.message : String(e)}`,
             );
           }
+        } catch (e) {
+          storageFailures += 1;
+          this.opts.logger(`[scheduler] ingest error for ${chunk.id}: ${e instanceof Error ? e.message : String(e)}`);
         } finally {
           durations.total = readMs + performance.now() - started;
           timedSessions += 1;
@@ -780,7 +781,15 @@ export class ScanScheduler {
           const fields = stages.map((stage) => `${stage}=${Math.round(durations[stage])}`).join(" ");
           this.opts.logger(`[ingest] session ${adapter.name} ${chunk.id.slice(0, 12)} ${fields}`);
         }
-      }
+      };
+      let next = 0;
+      const worker = async (): Promise<void> => {
+        while (next < results.length) {
+          const item = results[next++]!;
+          await processSession(item);
+        }
+      };
+      await Promise.all(Array.from({ length: Math.min(ingestConcurrency(), results.length) }, worker));
     }
     logSummary();
 

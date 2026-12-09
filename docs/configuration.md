@@ -18,6 +18,8 @@
 | `NLM_MCP_TOKEN` | auto-generated | Bearer credential for `/mcp` and authenticated API modes; see [Security](../SECURITY.md) |
 | `NLM_MCP_CONFIG` | `~/.mcp.json` | Path the `connect`/`disconnect` commands modify |
 | `NLM_CLASSIFIER` | `ollama` | `ollama` (local, default), `deepseek`, `openai`, `anthropic`, `openrouter`, or `openai-compatible` |
+| `NLM_INGEST_CONCURRENCY` | `3` | Maximum sessions processed concurrently per scheduler tick and adapter; use `1` for serial processing. Invalid or non-positive values use the default. |
+| `NLM_CLASSIFY_MAX_INFLIGHT` | ingest concurrency | Process-wide cap on concurrent classifier requests, including oversized-session chunks. A positive integer overrides the default, even if lower than ingest concurrency; set before startup. |
 | `NLM_CLASSIFIER_MODEL` | `qwen3.5:4b` | Model id for the chosen provider. `qwen3.5:4b` (Q4_K_M, 4.7B) is the recommended local default. For measured tier expectations, see [docs/classifier-tiers.md](classifier-tiers.md). |
 | `NLM_OLLAMA_URL` | `http://localhost:11434` | Override Ollama endpoint |
 | `NLM_CODE_EXEMPLARS_ENABLED` | — | Set to `1` to enable the code-exemplar lane (capture from code-bearing signals + the `recall_code` tool/routes). Off by default. |
