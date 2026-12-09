@@ -392,10 +392,19 @@ describe("ScanScheduler.tick", () => {
 
     const adapter = new ClaudeCodeAdapter({ projectsPath: projects, idleMinutes: 15 });
     const classifier = new StubClassifier();
+    const classify = classifier.classify.bind(classifier);
+    const completion: string[] = [];
+    vi.spyOn(classifier, "classify").mockImplementation(async (...args) => {
+      const text = (args as unknown as [string])[0];
+      if (text.includes("Widget Project")) await new Promise((resolve) => setTimeout(resolve, 100));
+      completion.push(text.includes("Widget Project") ? "earlier" : "later");
+      return classify();
+    });
     const scheduler = new ScanScheduler({
       store, adapters: [adapter], classifier, embedder: null, logger: () => {},
     });
     const report = await scheduler.tick();
+    expect(completion).toEqual(["later", "earlier"]);
     expect(report.inserted).toBe(2);
 
     const db = store.rawDb();

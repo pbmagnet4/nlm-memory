@@ -71,6 +71,7 @@ async function findContinuesPredecessorPg(
   client: PoolClient,
   tenantId: string,
   newId: string,
+  startedAt: string,
   rawEntities: ReadonlyArray<string>,
 ): Promise<string | null> {
   const entities = [...new Set(rawEntities.map((e) => e.trim()).filter(Boolean))];
@@ -88,6 +89,7 @@ async function findContinuesPredecessorPg(
        JOIN session_entities se ON se.session_id = s.id AND se.tenant_id = s.tenant_id
       WHERE s.id != $1
         AND ${tc.sql}
+        AND s.started_at < $${entities.length + 4}
         AND se.entity_canonical IN (${placeholders})
       GROUP BY s.id
      HAVING COUNT(DISTINCT se.entity_canonical) = $${entities.length + 3}
@@ -95,7 +97,7 @@ async function findContinuesPredecessorPg(
           = (SELECT COUNT(*) FROM session_entities x WHERE x.session_id = s.id)
       ORDER BY s.started_at DESC, s.id DESC
       LIMIT 1`,
-    [newId, tc.param, ...entities, entities.length],
+    [newId, tc.param, ...entities, entities.length, startedAt],
   );
   return res.rows[0]?.id ?? null;
 }
@@ -641,7 +643,7 @@ export class PgSessionStore implements SessionStore {
           [predecessorStatus, supersedes.priorSessionId, predStatusTc.param],
         );
       } else {
-        const priorId = await findContinuesPredecessorPg(client, tenantId, record.id, record.entities);
+        const priorId = await findContinuesPredecessorPg(client, tenantId, record.id, record.startedAt, record.entities);
         if (priorId !== null) {
           await client.query(
             `INSERT INTO session_edges (from_session, to_session, kind)

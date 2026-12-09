@@ -517,6 +517,7 @@ export class ScanScheduler {
     this.fireRelevanceNightly();
 
     let classifierDown = false;
+    const pending: Array<{ adapter: TranscriptAdapter; item: Awaited<ReturnType<typeof scanOnce>>[number] }> = [];
     for (const adapter of this.opts.adapters) {
       let results;
       try {
@@ -542,8 +543,12 @@ export class ScanScheduler {
         continue;
       }
 
-      const enqueued = performance.now();
-      const processSession = async ({ chunk, supersedes, fileSize, resumed, readMs }: typeof results[number]): Promise<void> => {
+      pending.push(...results.map((item) => ({ adapter, item })));
+    }
+    pending.sort((a, b) => a.item.chunk.startedAt.localeCompare(b.item.chunk.startedAt) || a.item.chunk.id.localeCompare(b.item.chunk.id));
+    const enqueued = performance.now();
+    let priorInsert = Promise.resolve();
+    const processSession = async ({ adapter, item: { chunk, supersedes, fileSize, resumed, readMs } }: typeof pending[number], waitForPrior: Promise<void>, release: () => void): Promise<void> => {
         const started = performance.now();
         const durations: Record<Stage, number> = { read: readMs, queue: started - enqueued, classify: 0, facts: 0, insert: 0, total: 0 };
         try {
@@ -696,6 +701,7 @@ export class ScanScheduler {
             : [];
           durations.facts = performance.now() - factsStart;
 
+          await waitForPrior;
           try {
             const insertStart = performance.now();
             try {
@@ -776,6 +782,8 @@ export class ScanScheduler {
           storageFailures += 1;
           this.opts.logger(`[scheduler] ingest error for ${chunk.id}: ${e instanceof Error ? e.message : String(e)}`);
         } finally {
+          await waitForPrior;
+          release();
           durations.total = readMs + durations.queue + performance.now() - started;
           timedSessions += 1;
           for (const stage of stages) {
@@ -788,14 +796,16 @@ export class ScanScheduler {
       };
       let next = 0;
       const worker = async (): Promise<void> => {
-        while (!classifierDown && next < results.length) {
-          const item = results[next++]!;
-          await processSession(item);
+        while (!classifierDown && next < pending.length) {
+          const item = pending[next++]!;
+          const waitForPrior = priorInsert;
+          let release!: () => void;
+          priorInsert = new Promise<void>((resolve) => { release = resolve; });
+          await processSession(item, waitForPrior, release);
         }
       };
-      await Promise.all(Array.from({ length: Math.min(ingestConcurrency(), results.length) }, worker));
-      if (classifierDown) { deferred += results.length - next; break; }
-    }
+      await Promise.all(Array.from({ length: Math.min(ingestConcurrency(), pending.length) }, worker));
+      if (classifierDown) deferred += pending.length - next;
     logSummary();
 
     if (
