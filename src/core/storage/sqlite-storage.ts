@@ -152,7 +152,11 @@ export class SqliteStorage implements Storage {
   }
 
   async warmReadPool(): Promise<void> {
-    await this.sessions.readPool?.warmup();
+    try {
+      await this.sessions.readPool?.warmup();
+    } catch (error) {
+      console.warn(`[sqlite] read pool warm-up failed: ${String(error)}`);
+    }
   }
 
   async close(): Promise<void> {

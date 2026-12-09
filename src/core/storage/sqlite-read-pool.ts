@@ -170,10 +170,10 @@ export class SqliteReadPool {
         slot =
           [...this.slots].find((s) => !s.pending && !s.stopping) ??
           (this.slots.size < this.maxSlots ? this.spawn() : undefined);
-      } catch {
+      } catch (error) {
         this.queue.shift();
         pending.cleanup();
-        pending.reject(new Error(`${pending.label}: read pool worker startup failed`));
+        pending.reject(new Error(`${pending.label}: read pool worker startup failed: ${String(error)}`));
         continue;
       }
       if (!slot) return;

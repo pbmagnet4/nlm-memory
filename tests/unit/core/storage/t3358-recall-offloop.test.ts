@@ -71,6 +71,22 @@ describe("T3358 recall reads run through the worker path", () => {
     query.mockRestore();
   });
 
+  it("recovers lazily when warm-up worker spawn fails", async () => {
+    const pool = storage.sessions.readPool!;
+    const spawn = vi.spyOn(pool as unknown as { spawn: () => never }, "spawn").mockImplementationOnce(() => { throw new Error("spawn failed"); });
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      await expect(storage.warmReadPool()).resolves.toBeUndefined();
+      expect(warn).toHaveBeenCalledOnce();
+      expect(String(warn.mock.calls[0])).toContain("spawn failed");
+      const hits = await storage.sessions.keywordSearch(DEFAULT_TEAM_ID, "pgvector", 10);
+      expect(hits.map((hit) => hit.sessionId)).toEqual(["s_pg"]);
+    } finally {
+      spawn.mockRestore();
+      warn.mockRestore();
+    }
+  });
+
   it("keywordSearch returns the same ranking through the worker", async () => {
     const hits = await storage.sessions.keywordSearch(DEFAULT_TEAM_ID, "pgvector", 10);
     expect(hits[0]?.sessionId).toBe("s_pg");
