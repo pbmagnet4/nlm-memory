@@ -154,6 +154,7 @@ describe("fault injection — recall answers when its dependencies do not (T1775
     dbPath = join(tmp, "canonical.sqlite");
     storage = SqliteStorage.create({ dbPath, migrationsDir: MIGRATIONS_DIR });
     await storage.init();
+    await storage.warmReadPool();
     store = storage.sessions;
     for (const session of SEED) {
       store.insertSessionForTest(session);

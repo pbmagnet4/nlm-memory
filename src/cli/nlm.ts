@@ -423,7 +423,7 @@ export async function buildStack() {
   if (storage instanceof SqliteStorage) {
     await storage.init();
     try {
-      await storage.sessions.readPool?.warmup();
+      await storage.warmReadPool();
     } catch (e) {
       console.error(`[nlm] read pool warmup failed, continuing with lazy boot: ${e instanceof Error ? e.message : String(e)}`);
     }

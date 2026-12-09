@@ -151,6 +151,10 @@ export class SqliteStorage implements Storage {
     // Migrations run in the constructor; workers boot on demand.
   }
 
+  async warmReadPool(): Promise<void> {
+    await this.sessions.readPool?.warmup();
+  }
+
   async close(): Promise<void> {
     await this.sessions.semanticReader?.close();
     await this.sessions.readPool?.close();
