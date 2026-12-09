@@ -404,7 +404,7 @@ async function buildStorage(path: string, singleWriterGuard = false): Promise<Sq
   return SqliteStorage.create({ dbPath: path, migrationsDir: MIGRATIONS_DIR, singleWriterGuard });
 }
 
-async function buildStack() {
+export async function buildStack() {
   // Load .env before any registry seeds so secrets carried in env vars
   // (DEEPSEEK_API_KEY today; OPENAI_API_KEY etc. tomorrow) bridge into
   // the providers table on first boot under launchd.
