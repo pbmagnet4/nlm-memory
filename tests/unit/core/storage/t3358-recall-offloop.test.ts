@@ -73,16 +73,30 @@ describe("T3358 recall reads run through the worker path", () => {
 
   it("recovers lazily when warm-up worker spawn fails", async () => {
     const pool = storage.sessions.readPool!;
-    const spawn = vi.spyOn(pool as unknown as { spawn: () => never }, "spawn").mockImplementationOnce(() => { throw new Error("spawn failed"); });
+    const spawn = vi.spyOn(pool as unknown as { spawn: () => never }, "spawn").mockImplementation(() => { throw new Error("spawn failed"); });
     const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
     try {
-      await expect(storage.warmReadPool()).resolves.toBeUndefined();
+      await expect(storage.warmReadPool()).resolves.toBe("failed");
+      expect(spawn).toHaveBeenCalledTimes(2);
+      spawn.mockRestore();
       expect(warn).toHaveBeenCalledOnce();
       expect(String(warn.mock.calls[0])).toContain("spawn failed");
       const hits = await storage.sessions.keywordSearch(DEFAULT_TEAM_ID, "pgvector", 10);
       expect(hits.map((hit) => hit.sessionId)).toEqual(["s_pg"]);
     } finally {
       spawn.mockRestore();
+      warn.mockRestore();
+    }
+  });
+
+  it("bounds warm-up and reports a timeout", async () => {
+    const warmup = vi.spyOn(storage.sessions.readPool!, "warmup").mockImplementation(() => new Promise(() => {}));
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      await expect(storage.warmReadPool(10)).resolves.toBe("timeout");
+      expect(warn).toHaveBeenCalledOnce();
+    } finally {
+      warmup.mockRestore();
       warn.mockRestore();
     }
   });
