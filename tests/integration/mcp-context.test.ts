@@ -26,6 +26,7 @@ describe("bounded structured memory context", () => {
     dir = mkdtempSync(join(tmpdir(), "nlm-context-"));
     storage = await SqliteStorage.create({ dbPath: join(dir, "test.sqlite"), migrationsDir });
     await storage.init();
+    await storage.warmReadPool();
     storage.sessions.insertSessionForTest(makeSession({ id: "source", label: "SQLite choice",
       summary: "Selected SQLite for local storage.", body, decisions: [rationale] }), tenant);
     const llm = new FixedEmbedder();

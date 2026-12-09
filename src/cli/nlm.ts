@@ -404,7 +404,7 @@ async function buildStorage(path: string, singleWriterGuard = false): Promise<Sq
   return SqliteStorage.create({ dbPath: path, migrationsDir: MIGRATIONS_DIR, singleWriterGuard });
 }
 
-async function buildStack() {
+export async function buildStack() {
   // Load .env before any registry seeds so secrets carried in env vars
   // (DEEPSEEK_API_KEY today; OPENAI_API_KEY etc. tomorrow) bridge into
   // the providers table on first boot under launchd.
@@ -422,6 +422,11 @@ async function buildStack() {
   // inside buildStorage and must not run twice.
   if (storage instanceof SqliteStorage) {
     await storage.init();
+    try {
+      await storage.warmReadPool();
+    } catch (e) {
+      console.error(`[nlm] read pool warmup failed, continuing with lazy boot: ${e instanceof Error ? e.message : String(e)}`);
+    }
     // T3401 follow-up: the writer worker is lazy (see SqliteStorage.init),
     // so warm it here — before serving — or the first insert would pay
     // thread startup inside its 250ms slice. Best-effort like the pools: a

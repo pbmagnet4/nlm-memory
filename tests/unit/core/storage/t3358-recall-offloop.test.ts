@@ -47,21 +47,28 @@ describe("T3358 recall reads run through the worker path", () => {
     rmSync(dir, { recursive: true, force: true });
   });
 
-  it("init succeeds even when pool warmup fails (warmup is best-effort)", async () => {
-    // A worker hiccup at boot (spawn error, DB-open failure, timeout on a
-    // loaded host) must degrade to lazy workers, never fail storage open.
-    const pool = storage.sessions.readPool!;
-    const warmup = vi.spyOn(pool, "warmup").mockRejectedValueOnce(new Error("synthetic spawn failure"));
-    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+  it("initializes and closes a file-backed pool without spawning workers", async () => {
+    const query = vi.spyOn(SqliteReadPool.prototype, "query");
+    const fresh = SqliteStorage.create({ dbPath: join(dir, "fresh.sqlite"), migrationsDir: MIGRATIONS });
     try {
-      await expect(storage.init()).resolves.toBeUndefined();
-      expect(warmup).toHaveBeenCalledOnce();
-      // The pool still serves afterwards: first recall boots workers lazily.
-      const hits = await storage.sessions.keywordSearch(DEFAULT_TEAM_ID, "pgvector", 10);
-      expect(hits[0]?.sessionId).toBe("s_pg");
+      await fresh.init();
+      expect(query).not.toHaveBeenCalled();
+      await fresh.close();
+      expect(query).not.toHaveBeenCalled();
     } finally {
-      warn.mockRestore();
+      query.mockRestore();
     }
+  });
+
+  it("leaves the pool unbooted until the first query", async () => {
+    const pool = storage.sessions.readPool!;
+    const query = vi.spyOn(pool, "query");
+    await storage.init();
+    expect(query).not.toHaveBeenCalled();
+    const hits = await storage.sessions.keywordSearch(DEFAULT_TEAM_ID, "pgvector", 10);
+    expect(query).toHaveBeenCalled();
+    expect(hits.map((hit) => hit.sessionId)).toEqual(["s_pg"]);
+    query.mockRestore();
   });
 
   it("keywordSearch returns the same ranking through the worker", async () => {
