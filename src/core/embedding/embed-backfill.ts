@@ -381,7 +381,7 @@ export async function reembedCorpus(opts: BackfillOptions): Promise<BackfillRepo
     }
 
     // Upsert prose config row on successful completion and persist final state.
-    configStore.upsertLane(runtimeConfig, new Date().toISOString());
+    await configStore.upsertLane(runtimeConfig, new Date().toISOString());
     saveState(statePath, done, { provider, model, dim });
 
     return {

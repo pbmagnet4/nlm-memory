@@ -1,3 +1,4 @@
+import type { SqliteWriteWorker } from "@core/storage/sqlite-write-worker.js";
 /**
  * scanOnce — mtime-gated incremental discovery shared by every adapter.
  *
@@ -270,6 +271,7 @@ export async function scanOnce(
   // back to a one-shot worker (file-backed) or inline (`:memory:`) exactly
   // as before — same SQL, same rows either way.
   pool?: SqliteReadPool,
+  writer?: SqliteWriteWorker,
 ): Promise<ReadonlyArray<ScanResult>> {
   const idleMs = idleMinutes * 60 * 1000;
   const yieldFn = pacing.yieldFn ?? yieldToEventLoop;
@@ -320,9 +322,8 @@ export async function scanOnce(
       }
       // File grew: reset failure_count so resume gets a clean slate.
       if (prior.failure_count >= MAX_CLASSIFY_FAILURES) {
-        db.prepare(
-          "UPDATE adapter_state SET failure_count = 0 WHERE adapter_name = ? AND source_path = ?",
-        ).run(adapter.name, path);
+        if (writer) await writer.call<void>("adapterState", "resetFailures", [adapter.name, path]);
+        else db.prepare("UPDATE adapter_state SET failure_count = 0 WHERE adapter_name = ? AND source_path = ?").run(adapter.name, path);
       }
     }
 
@@ -330,7 +331,8 @@ export async function scanOnce(
     if (!parsed) continue;
     const chunk = parsed.chunk;
     if (!chunk) {
-      recordSkipped(db, adapter.name, path, st.size);
+      if (writer) await writer.call<void>("adapterState", "recordSkipped", [adapter.name, path, st.size]);
+      else recordSkipped(db, adapter.name, path, st.size);
       recordIngestProgress();
       continue;
     }

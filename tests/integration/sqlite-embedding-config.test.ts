@@ -39,8 +39,8 @@ describe("SqliteEmbeddingConfigStore (via SqliteStorage)", () => {
     expect(storage.embeddingConfig.getLane("code")).toBeNull();
   });
 
-  it("upsertLane persists a row that getLane retrieves", () => {
-    storage.embeddingConfig.upsertLane(
+  it("upsertLane persists a row that getLane retrieves", async () => {
+    await storage.embeddingConfig.upsertLane(
       { lane: "prose", provider: "ollama", model: "nomic-embed-text", dim: 768 },
       "2026-07-01T00:00:00Z",
     );
@@ -53,12 +53,12 @@ describe("SqliteEmbeddingConfigStore (via SqliteStorage)", () => {
     });
   });
 
-  it("upsertLane overwrites an existing row (ON CONFLICT update)", () => {
-    storage.embeddingConfig.upsertLane(
+  it("upsertLane overwrites an existing row (ON CONFLICT update)", async () => {
+    await storage.embeddingConfig.upsertLane(
       { lane: "prose", provider: "ollama", model: "old-model", dim: 384 },
       "2026-07-01T00:00:00Z",
     );
-    storage.embeddingConfig.upsertLane(
+    await storage.embeddingConfig.upsertLane(
       { lane: "prose", provider: "ollama", model: "new-model", dim: 768 },
       "2026-07-02T00:00:00Z",
     );
@@ -67,12 +67,12 @@ describe("SqliteEmbeddingConfigStore (via SqliteStorage)", () => {
     expect(cfg?.dim).toBe(768);
   });
 
-  it("prose and code lanes are independent", () => {
-    storage.embeddingConfig.upsertLane(
+  it("prose and code lanes are independent", async () => {
+    await storage.embeddingConfig.upsertLane(
       { lane: "prose", provider: "ollama", model: "prose-model", dim: 768 },
       "2026-07-01T00:00:00Z",
     );
-    storage.embeddingConfig.upsertLane(
+    await storage.embeddingConfig.upsertLane(
       { lane: "code", provider: "ollama", model: "code-model", dim: 256 },
       "2026-07-01T00:00:00Z",
     );

@@ -1,3 +1,5 @@
+import { SqliteEmbeddingConfigStore } from "./sqlite-embedding-config.js";
+import { recordClassified, recordFailed, recordSkipped } from "../scheduler/scan-once.js";
 import { SourceRegistry } from "../sources/source-registry.js";
 import { ProviderRegistry } from "../providers/provider-registry.js";
 import { TeamTokenStore } from "../tenancy/team-token-store.js";
@@ -57,6 +59,8 @@ const embedderSettings = new SqliteEmbedderSettingsStore(db);
 
 const dreamSettings = new SqliteDreamSettingsStore(db);
 
+const embeddingConfig = new SqliteEmbeddingConfigStore(db);
+
 const CALL_ALLOWLIST: Readonly<Record<string, Readonly<Record<string, (...args: never[]) => unknown>>>> = {
   sources: {
     insert: (...args: Parameters<SourceRegistry["insert"]>) => sources.insert(...args),
@@ -88,7 +92,20 @@ const CALL_ALLOWLIST: Readonly<Record<string, Readonly<Record<string, (...args: 
   dreamSettings: {
     save: (...args: Parameters<SqliteDreamSettingsStore["save"]>) => dreamSettings.save(...args),
   },
+  embeddingConfig: { upsertLane: (...args: Parameters<SqliteEmbeddingConfigStore["upsertLane"]>) => embeddingConfig.upsertLane(...args) },
+  adapterState: {
+    recordClassified: (adapter: string, path: string, session: string, size: number) => recordClassified(db, adapter, path, session, size),
+    recordFailed: (adapter: string, path: string, size: number) => recordFailed(db, adapter, path, size),
+    recordSkipped: (adapter: string, path: string, size: number) => recordSkipped(db, adapter, path, size),
+    resetFailures: (adapter: string, path: string) => { db.prepare("UPDATE adapter_state SET failure_count = 0 WHERE adapter_name = ? AND source_path = ?").run(adapter, path); },
+  },
   sessions: {
+    deleteSessionChunks: (sessionId: string) => store.deleteSessionChunks(sessionId),
+    insertChunkEmbedding: (...args: Parameters<SqliteSessionStore["insertChunkEmbedding"]>) => store.insertChunkEmbedding(...args),
+    markChunkEmbedPending: (...args: Parameters<SqliteSessionStore["markChunkEmbedPending"]>) => store.markChunkEmbedPending(...args),
+    deferChunkEmbedPending: (...args: Parameters<SqliteSessionStore["deferChunkEmbedPending"]>) => store.deferChunkEmbedPending(...args),
+    clearChunkEmbedPending: (...args: Parameters<SqliteSessionStore["clearChunkEmbedPending"]>) => store.clearChunkEmbedPending(...args),
+    insertFactsForSession: (tenantId: string, sessionId: string, facts: Parameters<SqliteSessionStore["insertFactsTransaction"]>[3]) => store.insertFactsTransaction(tenantId, sessionId, factStore, facts),
     markSuperseded: (tenantId: string, sessionId: string, supersededBy: string) =>
       store.markSuperseded(tenantId, sessionId, supersededBy),
     setWorkstreamBinding: (

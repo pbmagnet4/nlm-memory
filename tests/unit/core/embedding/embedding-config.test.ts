@@ -32,60 +32,60 @@ function makeStore(initial: EmbeddingLaneConfig | null = null): EmbeddingConfigS
   };
 }
 
-describe("reconcileLane", () => {
-  it("records the running config and returns 'recorded' when no row exists", () => {
+describe("reconcileLane", async () => {
+  it("records the running config and returns 'recorded' when no row exists", async () => {
     const store = makeStore(null);
     const runtime = makeCfg();
-    const result = reconcileLane(store, runtime, "2026-07-01T00:00:00Z");
+    const result = await reconcileLane(store, runtime, "2026-07-01T00:00:00Z");
     expect(result.state).toBe("recorded");
     expect(result.stored).toBeNull();
     expect(store.upsertCount).toBe(1);
   });
 
-  it("returns 'match' and does not write when stored config is identical", () => {
+  it("returns 'match' and does not write when stored config is identical", async () => {
     const cfg = makeCfg();
     const store = makeStore(cfg);
-    const result = reconcileLane(store, makeCfg(), "2026-07-01T00:00:00Z");
+    const result = await reconcileLane(store, makeCfg(), "2026-07-01T00:00:00Z");
     expect(result.state).toBe("match");
     expect(result.stored).toEqual(cfg);
     expect(store.upsertCount).toBe(0);
   });
 
-  it("returns 'stale' with the stored row when provider differs", () => {
+  it("returns 'stale' with the stored row when provider differs", async () => {
     const stored = makeCfg({ provider: "openai" });
     const store = makeStore(stored);
-    const result = reconcileLane(store, makeCfg({ provider: "ollama" }), "2026-07-01T00:00:00Z");
+    const result = await reconcileLane(store, makeCfg({ provider: "ollama" }), "2026-07-01T00:00:00Z");
     expect(result.state).toBe("stale");
     expect(result.stored).toEqual(stored);
   });
 
-  it("returns 'stale' with the stored row when model differs", () => {
+  it("returns 'stale' with the stored row when model differs", async () => {
     const stored = makeCfg({ model: "old-model" });
     const store = makeStore(stored);
-    const result = reconcileLane(store, makeCfg({ model: "new-model" }), "2026-07-01T00:00:00Z");
+    const result = await reconcileLane(store, makeCfg({ model: "new-model" }), "2026-07-01T00:00:00Z");
     expect(result.state).toBe("stale");
     expect(result.stored).toEqual(stored);
   });
 
-  it("returns 'stale' with the stored row when dim differs", () => {
+  it("returns 'stale' with the stored row when dim differs", async () => {
     const stored = makeCfg({ dim: 384 });
     const store = makeStore(stored);
-    const result = reconcileLane(store, makeCfg({ dim: 768 }), "2026-07-01T00:00:00Z");
+    const result = await reconcileLane(store, makeCfg({ dim: 768 }), "2026-07-01T00:00:00Z");
     expect(result.state).toBe("stale");
     expect(result.stored).toEqual(stored);
   });
 
-  it("does not overwrite the stored row on stale", () => {
+  it("does not overwrite the stored row on stale", async () => {
     const stored = makeCfg({ provider: "openai" });
     const store = makeStore(stored);
-    reconcileLane(store, makeCfg({ provider: "ollama" }), "2026-07-01T00:00:00Z");
+    await reconcileLane(store, makeCfg({ provider: "ollama" }), "2026-07-01T00:00:00Z");
     expect(store.upsertCount).toBe(0);
   });
 
-  it("handles the 'code' lane", () => {
+  it("handles the 'code' lane", async () => {
     const store = makeStore(null);
     const runtime = makeCfg({ lane: "code", model: "nomic-embed-code", dim: 256 });
-    const result = reconcileLane(store, runtime, "2026-07-01T00:00:00Z");
+    const result = await reconcileLane(store, runtime, "2026-07-01T00:00:00Z");
     expect(result.state).toBe("recorded");
     expect(result.stored).toBeNull();
   });

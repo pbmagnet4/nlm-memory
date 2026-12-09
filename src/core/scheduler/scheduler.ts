@@ -483,6 +483,7 @@ export class ScanScheduler {
     // T3363: the store's persistent read pool serves scanOnce's adapter_state
     // SELECT — one warm pool per tick instead of a one-shot worker spawn.
     const readPool = store instanceof PgSessionStore ? undefined : store.readPool;
+    const writer = store instanceof PgSessionStore ? undefined : store.writeWorker;
     // T1770: daily cheap-invariant sweep off the main JS loop. File-backed
     // SQLite runs in a worker thread over a separate read-only connection
     // (awaiting it yields the event loop, so HTTP/recall stay served); the
@@ -522,7 +523,7 @@ export class ScanScheduler {
           };
         results = await this.timed(`scan:${adapter.name}`, () => _pgPool
           ? scanOncePg(adapter, this.opts.idleMinutes, _pgPool, Date.now(), this.opts.logger, this.scanPacing, incremental)
-          : scanOnce(adapter, this.opts.idleMinutes, sqliteDb!, Date.now(), this.opts.logger, this.scanPacing, incremental, readPool));
+          : scanOnce(adapter, this.opts.idleMinutes, sqliteDb!, Date.now(), this.opts.logger, this.scanPacing, incremental, readPool, writer));
         this.scanHighWater.set(adapter.name, Date.now());
       } catch (e) {
         this.opts.logger(
@@ -545,7 +546,8 @@ export class ScanScheduler {
           if (_pgPool) {
             await recordClassifiedPg(_pgPool, adapter.name, chunk.sourcePath, chunk.id, fileSize);
           } else {
-            recordClassified(sqliteDb!, adapter.name, chunk.sourcePath, chunk.id, fileSize);
+            if (writer) await writer.call<void>("adapterState", "recordClassified", [adapter.name, chunk.sourcePath, chunk.id, fileSize]);
+            else recordClassified(sqliteDb!, adapter.name, chunk.sourcePath, chunk.id, fileSize);
           }
           recordIngestProgress();
           deferred += 1;
@@ -592,7 +594,8 @@ export class ScanScheduler {
             if (_pgPool) {
               count = await recordFailedPg(_pgPool, adapter.name, chunk.sourcePath, fileSize);
             } else {
-              recordFailed(sqliteDb!, adapter.name, chunk.sourcePath, fileSize);
+              if (writer) await writer.call<void>("adapterState", "recordFailed", [adapter.name, chunk.sourcePath, fileSize]);
+              else recordFailed(sqliteDb!, adapter.name, chunk.sourcePath, fileSize);
               count = sqliteDb!
                 .prepare<[string, string], { failure_count: number }>(
                   "SELECT COALESCE(failure_count, 0) AS failure_count FROM adapter_state WHERE adapter_name = ? AND source_path = ?",
@@ -612,7 +615,8 @@ export class ScanScheduler {
           if (_pgPool) {
             await recordSkippedPg(_pgPool, adapter.name, chunk.sourcePath, fileSize);
           } else {
-            recordSkipped(sqliteDb!, adapter.name, chunk.sourcePath, fileSize);
+            if (writer) await writer.call<void>("adapterState", "recordSkipped", [adapter.name, chunk.sourcePath, fileSize]);
+            else recordSkipped(sqliteDb!, adapter.name, chunk.sourcePath, fileSize);
           }
           recordIngestProgress();
           this.opts.logger(
@@ -687,7 +691,8 @@ export class ScanScheduler {
           if (_pgPool) {
             await recordClassifiedPg(_pgPool, adapter.name, chunk.sourcePath, chunk.id, fileSize);
           } else {
-            recordClassified(sqliteDb!, adapter.name, chunk.sourcePath, chunk.id, fileSize);
+            if (writer) await writer.call<void>("adapterState", "recordClassified", [adapter.name, chunk.sourcePath, chunk.id, fileSize]);
+            else recordClassified(sqliteDb!, adapter.name, chunk.sourcePath, chunk.id, fileSize);
           }
           recordIngestProgress();
           inserted += 1;
@@ -736,7 +741,8 @@ export class ScanScheduler {
           if (_pgPool) {
             await recordFailedPg(_pgPool, adapter.name, chunk.sourcePath, fileSize);
           } else {
-            recordFailed(sqliteDb!, adapter.name, chunk.sourcePath, fileSize);
+            if (writer) await writer.call<void>("adapterState", "recordFailed", [adapter.name, chunk.sourcePath, fileSize]);
+            else recordFailed(sqliteDb!, adapter.name, chunk.sourcePath, fileSize);
           }
           this.opts.logger(
             `[scheduler] storage error for ${chunk.id}: ${e instanceof Error ? e.message : String(e)}`,

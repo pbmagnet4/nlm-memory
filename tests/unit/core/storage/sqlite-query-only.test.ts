@@ -6,6 +6,8 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { SqliteStorage } from "../../../../src/core/storage/sqlite-storage.js";
 import { onlineBackupSnapshot } from "../../../../src/core/storage/db-restore.js";
 
+import { makeSession } from "../../../fixtures/sessions.js";
+import { makeFact } from "../../../fixtures/facts.js";
 import { withMainWrites } from "../../../helpers/with-main-writes.js";
 
 const migrationsDir = resolve(__dirname, "../../../../migrations");
@@ -51,6 +53,33 @@ describe("file-backed SQLite main connection", () => {
     expect((await storage.classifierSettings.get()).timeoutMs).toBe(3000);
     expect((await storage.embedderSettings.get("prose")).model).toBe("fixture");
     expect(await storage.dreamSettings.load()).toEqual({ enabled: false });
+  });
+
+  it("routes adapter state updates on the guarded connection", async () => {
+    const writer = storage.sessions.writeWorker!;
+    await writer.call("adapterState", "recordFailed", ["fixture", "/file", 10]);
+    expect(storage.rawDb().prepare("SELECT failure_count FROM adapter_state WHERE adapter_name = ?").get("fixture")).toEqual({ failure_count: 1 });
+    await writer.call("adapterState", "resetFailures", ["fixture", "/file"]);
+    await writer.call("adapterState", "recordSkipped", ["fixture", "/file", 11]);
+    await writer.call("adapterState", "recordClassified", ["fixture", "/file", "session", 12]);
+    expect(storage.rawDb().prepare("SELECT session_id, file_size, failure_count FROM adapter_state WHERE adapter_name = ?").get("fixture")).toEqual({ session_id: "session", file_size: 12, failure_count: 0 });
+  });
+
+  it("routes embedding config and chunk bookkeeping on the guarded connection", async () => {
+    await storage.embeddingConfig.upsertLane({ lane: "prose", provider: "test", model: "test", dim: 768 }, "2026-01-01T00:00:00Z");
+    expect(storage.embeddingConfig.getLane("prose")?.dim).toBe(768);
+    await withMainWrites(storage, () => storage.sessions.insertSessionForTest(makeSession({ id: "guard-session", body: "guard text" })));
+    await storage.sessions.markChunkEmbedPending("guard-session", 0, "failed");
+    expect(storage.sessions.listChunksDueForEmbedding(10, new Date("2099-01-01"))).toHaveLength(1);
+    await storage.sessions.clearChunkEmbedPending("guard-session", 0);
+    expect(storage.sessions.listChunksDueForEmbedding(10, new Date("2099-01-01"))).toHaveLength(0);
+    await storage.sessions.markChunkEmbedPending("guard-session", 0, "failed");
+    expect(await storage.sessions.insertChunkEmbedding("guard-session", 0, new Float32Array(768))).toBe(true);
+    await storage.sessions.deleteSessionChunks("guard-session");
+    expect(storage.rawDb().prepare("SELECT COUNT(*) AS n FROM session_chunk_map WHERE session_id = ?").get("guard-session")).toEqual({ n: 0 });
+    const fact = makeFact({ id: "guard-fact", sourceSessionId: "guard-session" });
+    await storage.sessions.insertFactsForSession("team_local", "guard-session", storage.facts, [fact]);
+    expect(await storage.facts.getById("team_local", "guard-fact")).not.toBeNull();
   });
 
   it("allows checkpoint and online backup", async () => {

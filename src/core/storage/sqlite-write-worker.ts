@@ -81,7 +81,7 @@ export type WriterCallTarget =
   | "nxtosStarts"
   | "actions"
   | "sources" | "providers" | "teamTokens" | "properties"
-  | "classifierSettings" | "embedderSettings" | "dreamSettings";
+  | "classifierSettings" | "embedderSettings" | "dreamSettings" | "adapterState" | "embeddingConfig";
 
 export interface WriterCall {
   readonly store: WriterCallTarget;

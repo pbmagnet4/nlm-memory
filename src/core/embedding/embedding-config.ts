@@ -9,7 +9,7 @@ export interface EmbeddingLaneConfig {
 
 export interface EmbeddingConfigStore {
   getLane(lane: EmbeddingLane): EmbeddingLaneConfig | null;
-  upsertLane(cfg: EmbeddingLaneConfig, updatedAtIso: string): void;
+  upsertLane(cfg: EmbeddingLaneConfig, updatedAtIso: string): void | Promise<void>;
 }
 
 export type LaneReconcileState = "recorded" | "match" | "stale";
@@ -19,14 +19,14 @@ export interface LaneReconcileResult {
   readonly stored: EmbeddingLaneConfig | null;
 }
 
-export function reconcileLane(
+export async function reconcileLane(
   store: EmbeddingConfigStore,
   runtime: EmbeddingLaneConfig,
   nowIso: string,
-): LaneReconcileResult {
+): Promise<LaneReconcileResult> {
   const stored = store.getLane(runtime.lane);
   if (!stored) {
-    store.upsertLane(runtime, nowIso);
+    await store.upsertLane(runtime, nowIso);
     return { state: "recorded", stored: null };
   }
   const match =

@@ -189,7 +189,7 @@ describe("frozen ranking-arm support", () => {
   it("runs cached default and both-hybrid through pinned services with one shared logical embedding", async () => {
     const f = fixture(); rmSync(f.db);
     const storage = SqliteStorage.create({ dbPath: f.db, migrationsDir: resolve("migrations") }); await storage.init();
-    storage.embeddingConfig.upsertLane({ lane: "prose", provider: "openai", model: "synthetic", dim: 768 }, new Date(0).toISOString());
+    await storage.embeddingConfig.upsertLane({ lane: "prose", provider: "openai", model: "synthetic", dim: 768 }, new Date(0).toISOString());
     storage.sessions.insertSessionForTest(makeSession({ id: "source", label: "SQLite", summary: "SQLite uses a single writer", body: "SQLite uses a single writer" }), "team_local");
     await storage.close();
     f.manifest.snapshot.sha256 = sha256(readFileSync(f.db)); f.manifest.tokenizer = null;

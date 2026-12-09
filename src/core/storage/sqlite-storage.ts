@@ -131,6 +131,7 @@ export class SqliteStorage implements Storage {
     const learners = new SqliteLearnerStore(db);
     learners.writeWorker = writeWorker;
     const embeddingConfig = new SqliteEmbeddingConfigStore(db);
+    embeddingConfig.writeWorker = writeWorker;
     const sources = new SourceRegistry(db);
     const providers = new ProviderRegistry(db);
     const classifierSettings = new SqliteClassifierSettingsStore(db);

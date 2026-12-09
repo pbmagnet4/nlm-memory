@@ -672,7 +672,7 @@ describe("reprocess", () => {
       await store.insertSession("team_local", 
         baseRecord({ id: "sess_guard", startedAt: "2026-01-01T10:00:00Z" }),
       );
-      storage.embeddingConfig.upsertLane(
+      await storage.embeddingConfig.upsertLane(
         { lane: "prose", provider: "other-provider", model: "other-model", dim: 384 },
         "2026-01-01T00:00:00Z",
       );
@@ -706,7 +706,7 @@ describe("reprocess", () => {
       await store.insertSession("team_local", 
         baseRecord({ id: "sess_force", startedAt: "2026-01-01T10:00:00Z" }),
       );
-      storage.embeddingConfig.upsertLane(
+      await storage.embeddingConfig.upsertLane(
         { lane: "prose", provider: "other-provider", model: "other-model", dim: 384 },
         "2026-01-01T00:00:00Z",
       );
@@ -740,7 +740,7 @@ describe("reprocess", () => {
       await store.insertSession("team_local", 
         baseRecord({ id: "sess_match", startedAt: "2026-01-01T10:00:00Z" }),
       );
-      storage.embeddingConfig.upsertLane(
+      await storage.embeddingConfig.upsertLane(
         { lane: "prose", provider: "ollama", model: "nomic-embed-text", dim: 768 },
         "2026-01-01T00:00:00Z",
       );

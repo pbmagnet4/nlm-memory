@@ -337,7 +337,7 @@ async function reconcileEmbeddingLanes(
     const dim = result.vector.length;
     const info = lanes.prose;
     const runtime: EmbeddingLaneConfig = { lane: "prose", provider: info.provider, model: info.model, dim };
-    const rec = reconcileLane(configStore, runtime, nowIso);
+    const rec = await reconcileLane(configStore, runtime, nowIso);
     if (rec.state === "stale") {
       const stored = rec.stored!;
       console.error(
@@ -358,7 +358,7 @@ async function reconcileEmbeddingLanes(
     const dim = result.dim;
     const { provider, model } = lanes.code;
     const runtime: EmbeddingLaneConfig = { lane: "code", provider, model, dim };
-    const rec = reconcileLane(configStore, runtime, nowIso);
+    const rec = await reconcileLane(configStore, runtime, nowIso);
     if (rec.state === "stale") {
       const stored = rec.stored!;
       console.error(

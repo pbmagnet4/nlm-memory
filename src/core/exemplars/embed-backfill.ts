@@ -148,7 +148,7 @@ export async function backfillExemplarEmbeddings(
     }
     // Written straight after the drop: an interrupted run then resumes by
     // absence-discovery instead of dropping the vectors it already rebuilt.
-    if (stale || stored === null) config.upsertLane(runtime, new Date().toISOString());
+    if (stale || stored === null) await config.upsertLane(runtime, new Date().toISOString());
 
     const sql =
       "SELECT e.id, e.task_context, e.code FROM code_exemplars e " +

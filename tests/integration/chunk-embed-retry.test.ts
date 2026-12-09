@@ -86,17 +86,17 @@ describe("chunk embed atomicity, retry and I7b-1 repair", () => {
     rmSync(dir, { recursive: true, force: true });
   });
 
-  it("a failing map insert rolls the vector back instead of orphaning it", () => {
+  it("a failing map insert rolls the vector back instead of orphaning it", async () => {
     // no such session: the map row's foreign key fails after the vector went in
-    expect(() => storage.sessions.insertChunkEmbedding("ghost-session", 0, vec(1))).toThrow();
+    await expect(storage.sessions.insertChunkEmbedding("ghost-session", 0, vec(1))).rejects.toThrow();
     expect(count("session_embedding_chunks_rowids")).toBe(0);
     expect(runChecksOnSqlite(storage.rawDb()).find((v) => v.id === "I7b-1")).toBeUndefined();
   });
 
   it("a sweep insert for a chunk that was mapped meanwhile adds no duplicate vector and clears the retry record", async () => {
     await ingest("s1");
-    storage.sessions.markChunkEmbedPending("s1", 0, "raced");
-    storage.sessions.insertChunkEmbedding("s1", 0, vec(5));
+    await storage.sessions.markChunkEmbedPending("s1", 0, "raced");
+    await storage.sessions.insertChunkEmbedding("s1", 0, vec(5));
     expect(count("session_embedding_chunks_rowids")).toBe(1);
     expect(count("session_chunk_map")).toBe(1);
     expect(count("chunk_embed_pending")).toBe(0);
@@ -189,7 +189,7 @@ describe("chunk embed atomicity, retry and I7b-1 repair", () => {
     await ingest("s1");
     const readText = storage.sessions.chunkText("s1", 0)!;
     storage.rawDb().prepare("UPDATE sessions SET body = 'changed body' WHERE id = 's1'").run();
-    expect(storage.sessions.insertChunkEmbedding("s1", 0, vec(1), readText)).toBe(false);
+    expect(await storage.sessions.insertChunkEmbedding("s1", 0, vec(1), readText)).toBe(false);
     expect(count("session_embedding_chunks_rowids")).toBe(0);
     expect(count("chunk_embed_pending")).toBe(1);
   });

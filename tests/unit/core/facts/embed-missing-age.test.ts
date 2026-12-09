@@ -72,7 +72,7 @@ describe("oldestFactEmbedPending", () => {
     expect(oldestFactEmbedPending(storage.rawDb())).toEqual({ pending: 0, oldestAt: null });
   });
 
-  it("returns the oldest first-enqueue time and preserves it across retries", () => {
+  it("returns the oldest first-enqueue time and preserves it across retries", async () => {
     storage.facts.markEmbedPending("f0", "boom");
     storage.facts.markEmbedPending("f1", "boom");
     const db = storage.rawDb();
@@ -84,7 +84,7 @@ describe("oldestFactEmbedPending", () => {
     expect(oldestFactEmbedPending(db)).toEqual({ pending: 2, oldestAt: "2026-11-29T11:00:00Z" });
   });
 
-  it("normalizes writer-stamped SQLite datetimes to strict ISO", () => {
+  it("normalizes writer-stamped SQLite datetimes to strict ISO", async () => {
     storage.facts.markEmbedPending("f0", "boom");
     const got = oldestFactEmbedPending(storage.rawDb());
     expect(got.pending).toBe(1);
@@ -102,7 +102,7 @@ describe("oldestFactEmbedPending", () => {
   });
 });
 
-describe("oldestFactEmbedPending eligibility (RC7 regression)", () => {
+describe("oldestFactEmbedPending eligibility (RC7 regression)", async () => {
   let dir: string;
   let storage: SqliteStorage;
 
@@ -154,7 +154,7 @@ describe("oldestFactEmbedPending eligibility (RC7 regression)", () => {
     expect(oldestFactEmbedPending(db)).toEqual({ pending: 0, oldestAt: null });
   });
 
-  it("exclusion contrast: older ineligible rows never mask the eligible oldest", () => {
+  it("exclusion contrast: older ineligible rows never mask the eligible oldest", async () => {
     const db = storage.rawDb();
     for (const id of ["elig", "sup"]) storage.facts.markEmbedPending(id, "boom");
     db.prepare("UPDATE fact_embed_pending SET created_at = '2026-11-29T11:00:00Z' WHERE fact_id = 'elig'").run();
@@ -166,7 +166,7 @@ describe("oldestFactEmbedPending eligibility (RC7 regression)", () => {
   });
 });
 
-describe("oldestChunkEmbedPending", () => {
+describe("oldestChunkEmbedPending", async () => {
   let dir: string;
   let storage: SqliteStorage;
 
@@ -182,32 +182,32 @@ describe("oldestChunkEmbedPending", () => {
     rmSync(dir, { recursive: true, force: true });
   });
 
-  it("is idle on an empty pending table", () => {
+  it("is idle on an empty pending table", async () => {
     expect(oldestChunkEmbedPending(storage.rawDb())).toEqual({ pending: 0, oldestAt: null });
   });
 
-  it("returns the oldest first-enqueue time and preserves it across retries", () => {
+  it("returns the oldest first-enqueue time and preserves it across retries", async () => {
     const sessions = storage.sessions;
-    sessions.markChunkEmbedPending("cc_test_1", 0, "boom", new Date("2026-11-29T11:30:00Z"));
-    sessions.markChunkEmbedPending("cc_test_1", 1, "boom", new Date("2026-11-29T11:00:00Z"));
+    await sessions.markChunkEmbedPending("cc_test_1", 0, "boom", new Date("2026-11-29T11:30:00Z"));
+    await sessions.markChunkEmbedPending("cc_test_1", 1, "boom", new Date("2026-11-29T11:00:00Z"));
     // Retry of chunk 1 with a later clock must not rejuvenate the row.
-    sessions.markChunkEmbedPending("cc_test_1", 1, "boom again", new Date("2026-11-29T12:00:00Z"));
+    await sessions.markChunkEmbedPending("cc_test_1", 1, "boom again", new Date("2026-11-29T12:00:00Z"));
     expect(oldestChunkEmbedPending(storage.rawDb())).toEqual({
       pending: 2,
       oldestAt: "2026-11-29T11:00:00.000Z",
     });
   });
 
-  it("reads legacy NULL rows as unknown, never as idle or new", () => {
-    storage.sessions.markChunkEmbedPending("cc_test_1", 0, "boom");
+  it("reads legacy NULL rows as unknown, never as idle or new", async () => {
+    await storage.sessions.markChunkEmbedPending("cc_test_1", 0, "boom");
     storage.rawDb().prepare("UPDATE chunk_embed_pending SET created_at = NULL").run();
     expect(oldestChunkEmbedPending(storage.rawDb())).toEqual({ pending: 1, oldestAt: null });
   });
 
-  it("excludes chunks that have since been mapped to a vector", () => {
+  it("excludes chunks that have since been mapped to a vector", async () => {
     const db = storage.rawDb();
-    storage.sessions.markChunkEmbedPending("cc_test_1", 0, "boom", new Date("2026-11-29T11:00:00Z"));
-    storage.sessions.markChunkEmbedPending("cc_test_1", 1, "boom", new Date("2026-11-29T12:00:00Z"));
+    await storage.sessions.markChunkEmbedPending("cc_test_1", 0, "boom", new Date("2026-11-29T11:00:00Z"));
+    await storage.sessions.markChunkEmbedPending("cc_test_1", 1, "boom", new Date("2026-11-29T12:00:00Z"));
     db.prepare("INSERT INTO session_chunk_map (chunk_id, session_id, chunk_idx) VALUES (7, 'cc_test_1', 0)").run();
     expect(oldestChunkEmbedPending(db)).toEqual({ pending: 1, oldestAt: "2026-11-29T12:00:00.000Z" });
   });
