@@ -157,6 +157,28 @@ describe("scanOnce incremental union", () => {
     const key = (r: { chunk: { id: string }; resumed: boolean }) => [r.chunk.id, r.resumed];
     expect(incr.map(key).sort()).toEqual(full.map(key).sort());
   });
+
+  it("revisits a previously active file in a pruned directory until processed", async () => {
+    const path = join(projects, "oldproj", "active.jsonl");
+    copyFileSync(join(FIXTURES, "short_session.jsonl"), path);
+    age(join(projects, "oldproj"), 2 * 3_600_000);
+    const adapter = new ClaudeCodeAdapter({ projectsPath: projects });
+    const db = storage.sessions.rawDb();
+    const pending = new Set<string>();
+    const now = Date.now();
+    await scanOnce(adapter, IDLE_MINUTES, db, now, () => {}, {}, undefined, undefined, undefined, pending);
+    expect(pending.has(path)).toBe(true);
+    const results = await scanOnce(adapter, IDLE_MINUTES, db, now + 16 * 60_000, () => {}, {}, {
+      since: SINCE(), pruneUnchangedDirs: true,
+    }, undefined, undefined, pending);
+    const result = results.find((r) => r.chunk.sourcePath === path);
+    expect(result).toBeDefined();
+    recordClassified(db, adapter.name, path, result!.chunk.id, result!.fileSize);
+    await scanOnce(adapter, IDLE_MINUTES, db, now + 16 * 60_000, () => {}, {}, {
+      since: SINCE(), pruneUnchangedDirs: true,
+    }, undefined, undefined, pending);
+    expect(pending.has(path)).toBe(false);
+  });
 });
 
 describe("incremental discover in nested date layouts (T3331 review)", () => {
