@@ -152,7 +152,7 @@ async function statOne(
   failures: StatFailures,
   path: string,
 ): Promise<SourceStat | null | undefined> {
-  if (adapter.stat) return failures.stat(adapter, path) ?? undefined;
+  if (adapter.stat) return failures.stat(adapter, path);
   try {
     return await fsPromises.stat(path);
   } catch (e) {
@@ -317,7 +317,11 @@ export async function scanOnce(
     if (shouldYield(i, batch)) await yieldFn();
     const path = candidates[i]!;
     const st = stats.get(path);
-    if (!st) { if (st === null) pending?.delete(path); continue; }
+    if (!st) {
+      if (st === null) pending?.delete(path);
+      else if (!byPath.has(path)) rememberPending(pending, path);
+      continue;
+    }
     if (!byPath.has(path)) rememberPending(pending, path);
     const age = now - st.mtimeMs;
     if (age < idleMs) continue;
@@ -450,7 +454,11 @@ export async function scanOncePg(
     // Bug 1 fix: mtime gate — skip files still being written
     const sourcePath = paths[i]!;
     const st = pgStats.get(sourcePath);
-    if (!st) { if (st === null) pending?.delete(sourcePath); continue; }
+    if (!st) {
+      if (st === null) pending?.delete(sourcePath);
+      else if (!stateMap.has(sourcePath)) rememberPending(pending, sourcePath);
+      continue;
+    }
     if (!stateMap.has(sourcePath)) rememberPending(pending, sourcePath);
     if (now - st.mtimeMs < idleMs) continue;
 

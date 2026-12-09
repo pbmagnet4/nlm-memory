@@ -69,6 +69,51 @@ describe("scanOnce stat failures", () => {
 });
 
 describe("pending stat retries", () => {
+  it.each([false, true])("retries a first sighting after transient stat failure (PG: %s)", async (pg) => {
+    const dir = mkdtempSync(join(tmpdir(), "nlm-first-sighting-"));
+    const storage = SqliteStorage.create({ dbPath: join(dir, "t.db"), migrationsDir: MIGRATIONS_DIR });
+    await storage.init();
+    try {
+      const path = join(dir, "source");
+      let discover = true;
+      let fail = true;
+      const adapter = new BusyStatAdapter([]);
+      Object.assign(adapter, {
+        discover: async () => discover ? [path] : [],
+        stat: () => { if (fail) throw new Error("busy"); return { mtimeMs: OLD, size: 10 }; },
+      });
+      const pending = new Set<string>();
+      const run = () => pg
+        ? scanOncePg(adapter, 15, { query: async () => ({ rows: [] }) } as unknown as Pool, Date.now(), () => {}, {}, { since: new Date(), pruneUnchangedDirs: true }, pending)
+        : scanOnce(adapter, 15, storage.sessions.rawDb(), Date.now(), () => {}, {}, { since: new Date(), pruneUnchangedDirs: true }, undefined, undefined, pending);
+      expect(await run()).toEqual([]);
+      expect(pending.has(path)).toBe(true);
+      discover = false;
+      fail = false;
+      expect((await run()).map((r) => r.chunk.sourcePath)).toContain(path);
+    } finally {
+      await storage.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it.each([false, true])("forgets a pending source when adapter stat returns null (PG: %s)", async (pg) => {
+    const dir = mkdtempSync(join(tmpdir(), "nlm-gone-"));
+    const storage = SqliteStorage.create({ dbPath: join(dir, "t.db"), migrationsDir: MIGRATIONS_DIR });
+    await storage.init();
+    try {
+      const adapter = new BusyStatAdapter([]);
+      Object.assign(adapter, { stat: () => null });
+      const pending = new Set(["gone"]);
+      if (pg) await scanOncePg(adapter, 15, { query: async () => ({ rows: [] }) } as unknown as Pool, Date.now(), () => {}, {}, { since: new Date(), pruneUnchangedDirs: true }, pending);
+      else await scanOnce(adapter, 15, storage.sessions.rawDb(), Date.now(), () => {}, {}, { since: new Date(), pruneUnchangedDirs: true }, undefined, undefined, pending);
+      expect(pending.size).toBe(0);
+    } finally {
+      await storage.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it.each(["total", "partial", "adapter", "busy", "missing", "explicit missing"])("handles %s on SQLite and PG", async (mode) => {
     const dir = mkdtempSync(join(tmpdir(), "nlm-pending-"));
     const storage = SqliteStorage.create({ dbPath: join(dir, "t.db"), migrationsDir: MIGRATIONS_DIR });
