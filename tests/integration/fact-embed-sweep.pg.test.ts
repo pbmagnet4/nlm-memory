@@ -68,6 +68,14 @@ describe.skipIf(!PG_TEST_URL)("Postgres fact embedding drop -> pending -> sweep"
     expect((await sweep(new FixedEmbedder(), later)).attempted).toBe(0);
   });
 
+  it("tracks embedding inserts and deletes in the due index", async () => {
+    await storage.facts.insert(DEFAULT_TEAM_ID, makeFact({ id: "f1", sourceSessionId: "cc_test_1" }));
+    await storage.facts.upsertEmbedding(DEFAULT_TEAM_ID, "f1", new Float32Array(768));
+    expect(await storage.facts.listFactsDueForEmbedding(DEFAULT_TEAM_ID, 25)).toEqual([]);
+    await pool.query("DELETE FROM fact_embeddings WHERE fact_id = $1", ["f1"]);
+    expect(await storage.facts.listFactsDueForEmbedding(DEFAULT_TEAM_ID, 25)).toMatchObject([{ id: "f1" }]);
+  });
+
   it("a failing retry increases attempts and pushes the next try out", async () => {
     await ingest([makeFact({ id: "f1" })]);
     expect(await sweep(down(), later)).toMatchObject({ attempted: 1, repaired: 0, failed: 1 });

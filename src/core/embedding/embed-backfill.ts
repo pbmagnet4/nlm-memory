@@ -226,13 +226,16 @@ export async function reembedCorpus(opts: BackfillOptions): Promise<BackfillRepo
       );
       db.exec("DELETE FROM session_chunk_map");
       process.stderr.write(`[embed-backfill] DROP TABLE IF EXISTS fact_embeddings\n`);
-      db.exec("DROP TABLE IF EXISTS fact_embeddings");
-      db.exec(
-        `CREATE VIRTUAL TABLE fact_embeddings USING vec0(` +
-        `fact_id TEXT PRIMARY KEY, ` +
-        `embedding float[${dim}]` +
-        `)`,
-      );
+      db.transaction(() => {
+        db.exec("DROP TABLE IF EXISTS fact_embeddings");
+        db.exec("UPDATE facts SET embedded_at = NULL");
+        db.exec(
+          `CREATE VIRTUAL TABLE fact_embeddings USING vec0(` +
+          `fact_id TEXT PRIMARY KEY, ` +
+          `embedding float[${dim}]` +
+          `)`,
+        );
+      })();
       // Ignore the stale state file; start fresh for this config.
       stateData.done = new Set();
     }
@@ -371,8 +374,11 @@ export async function reembedCorpus(opts: BackfillOptions): Promise<BackfillRepo
         try {
           const out = await opts.embedder.embed(factText, "document");
           const blob = Buffer.from(out.vector.buffer, out.vector.byteOffset, out.vector.byteLength);
-          delFactEmb.run(fact.id);
-          insFactEmb.run(fact.id, blob);
+          db.transaction(() => {
+            delFactEmb.run(fact.id);
+            insFactEmb.run(fact.id, blob);
+            db.prepare("UPDATE facts SET embedded_at = ? WHERE id = ?").run(new Date().toISOString(), fact.id);
+          })();
           factsReembedded += 1;
         } catch {
           // Best-effort: fact row survives; semantic recall misses it until re-run.
