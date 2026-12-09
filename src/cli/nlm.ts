@@ -3472,7 +3472,7 @@ program
     autoloadEnv();
     try {
       const result = await runDigest({
-        port: (opts.port as number | undefined) ?? Number.parseInt(process.env["NLM_PORT"] ?? DEFAULT_NLM_PORT, 10),
+        port: Number.isFinite(opts.port) ? opts.port as number : port(),
         telegram: opts.telegram === true,
       });
       if (!result.daemonReachable) {
