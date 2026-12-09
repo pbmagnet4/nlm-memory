@@ -422,10 +422,9 @@ export async function buildStack() {
   // inside buildStorage and must not run twice.
   if (storage instanceof SqliteStorage) {
     await storage.init();
-    try {
-      await storage.warmReadPool();
-    } catch (e) {
-      console.error(`[nlm] read pool warmup failed, continuing with lazy boot: ${e instanceof Error ? e.message : String(e)}`);
+    const warmStatus = await storage.warmReadPool();
+    if (warmStatus !== "warm") {
+      console.error(`[nlm] read pool warmup ${warmStatus}, continuing with lazy boot`);
     }
     // T3401 follow-up: the writer worker is lazy (see SqliteStorage.init),
     // so warm it here — before serving — or the first insert would pay

@@ -151,12 +151,23 @@ export class SqliteStorage implements Storage {
     // Migrations run in the constructor; workers boot on demand.
   }
 
-  async warmReadPool(): Promise<void> {
-    try {
-      await this.sessions.readPool?.warmup();
-    } catch (error) {
-      console.warn(`[sqlite] read pool warm-up failed: ${String(error)}`);
-    }
+  async warmReadPool(timeoutMs = 5000): Promise<"warm" | "timeout" | "failed"> {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let timedOut = false;
+    const warmup = Promise.resolve().then(() => this.sessions.readPool?.warmup()).then(
+      () => "warm" as const,
+      (error: unknown) => {
+        if (!timedOut) console.warn(`[sqlite] read pool warm-up failed: ${String(error)}`);
+        return "failed" as const;
+      },
+    );
+    const timeout = new Promise<"timeout">((resolve) => {
+      timer = setTimeout(() => { timedOut = true; resolve("timeout"); }, timeoutMs);
+    });
+    const status = await Promise.race([warmup, timeout]);
+    clearTimeout(timer);
+    if (status === "timeout") console.warn("[sqlite] read pool warm-up timed out");
+    return status;
   }
 
   async close(): Promise<void> {
