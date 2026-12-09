@@ -33,6 +33,8 @@ import { makeSession } from "../fixtures/sessions.js";
 import { DEFAULT_TEAM_ID } from "../../src/core/tenancy/default-team.js";
 import { usePgTestSchema } from "../helpers/pg-test-schema.js";
 
+import { pgMigrationVersions } from "../helpers/pg-migration-versions.js";
+
 const PG_TEST_URL = process.env["NLM_PG_TEST_URL"];
 const T = DEFAULT_TEAM_ID;
 const MIGRATIONS_DIR = join(
@@ -294,7 +296,7 @@ describe.skipIf(!PG_TEST_URL)("data-management routes (PG backend)", () => {
     expect(stats.dbPath).toBe("postgresql");
     expect(stats.dbPresent).toBe(true);
     expect(stats.dbBytes).toBeGreaterThan(0);
-    expect(stats.schemaVersion).toBe(49);
+    expect(stats.schemaVersion).toBe(Math.max(...pgMigrationVersions(MIGRATIONS_DIR)));
     expect(stats.tables.find((t) => t.name === "sessions")?.rows).toBe(1);
     expect(stats.runtimes).toContainEqual({ runtime: "claude-code", n: 1 });
   });
