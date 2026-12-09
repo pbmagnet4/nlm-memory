@@ -46,6 +46,7 @@ export interface ScanResult {
   readonly chunk: SessionChunk;
   readonly supersedes: string | null;
   readonly fileSize: number;
+  readonly readMs: number;
   /** True when the source was classified before and has changed size since (not a first sighting). */
   readonly resumed: boolean;
 }
@@ -327,7 +328,9 @@ export async function scanOnce(
       }
     }
 
+    const readStart = performance.now();
     const parsed = await parseOrLog(adapter, path, log);
+    const readMs = performance.now() - readStart;
     if (!parsed) continue;
     const chunk = parsed.chunk;
     if (!chunk) {
@@ -338,7 +341,7 @@ export async function scanOnce(
     }
     const supersedes =
       prior?.session_id && prior.session_id !== chunk.id ? prior.session_id : null;
-    out.push({ chunk, supersedes, fileSize: st.size, resumed: prior !== undefined });
+    out.push({ chunk, supersedes, fileSize: st.size, readMs, resumed: prior !== undefined });
   }
   statFailures.report(adapter, log);
   return out;
@@ -453,7 +456,9 @@ export async function scanOncePg(
       );
     }
 
+    const readStart = performance.now();
     const parsed = await parseOrLog(adapter, sourcePath, log);
+    const readMs = performance.now() - readStart;
     if (!parsed) continue;
     const chunk = parsed.chunk;
     if (!chunk) {
@@ -464,7 +469,7 @@ export async function scanOncePg(
 
     const supersedes =
       state?.sessionId && state.sessionId !== chunk.id ? state.sessionId : null;
-    results.push({ chunk, supersedes, fileSize: st.size, resumed: state !== undefined });
+    results.push({ chunk, supersedes, fileSize: st.size, readMs, resumed: state !== undefined });
   }
 
   statFailures.report(adapter, log);

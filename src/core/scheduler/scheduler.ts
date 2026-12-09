@@ -454,10 +454,20 @@ export class ScanScheduler {
   }
 
   private async runTick(): Promise<TickReport> {
+    const stages = ["read", "classify", "facts", "insert", "total"] as const;
+    type Stage = typeof stages[number];
+    const sums: Record<Stage, number> = { read: 0, classify: 0, facts: 0, insert: 0, total: 0 };
+    const maxima = { ...sums };
+    let timedSessions = 0;
+    const logSummary = (): void => {
+      const fields = stages.map((stage) => `${stage}_sum=${Math.round(sums[stage])} ${stage}_max=${Math.round(maxima[stage])}`).join(" ");
+      this.opts.logger(`[ingest] tick count=${timedSessions} ${fields}`);
+    };
     // T1772: a tripped disk guard pauses the whole tick — discovery is pure
     // read but classification ends in writes, and the dream passes at the
     // tick tail all write. Recall and every other read path stay served.
     if (this.opts.diskGuard && (await this.opts.diskGuard.shouldSkip("scheduler-tick"))) {
+      logSummary();
       return { inserted: 0, gatedSkips: 0, skippedLowConfidence: 0, classifyFailures: 0, storageFailures: 0, chunksSeen: 0, deferred: 0 };
     }
     this.tickCount += 1;
@@ -532,224 +542,247 @@ export class ScanScheduler {
         continue;
       }
 
-      for (const { chunk, supersedes, fileSize, resumed } of results) {
-        chunksSeen += 1;
-        const stateKey = `${adapter.name}\0${chunk.sourcePath}`;
-        const backoff = this.deferrals.get(stateKey);
-        if (backoff && now < backoff.until) {
-          deferred += 1;
-          continue;
-        }
-        const hash = contentHash(chunk.text);
-        if (resumed && this.classifiedHash.get(stateKey) === hash) {
-          // Source changed on disk but yields the same session text: remember the new size, skip the classifier.
-          if (_pgPool) {
-            await recordClassifiedPg(_pgPool, adapter.name, chunk.sourcePath, chunk.id, fileSize);
-          } else {
-            if (writer) await writer.call<void>("adapterState", "recordClassified", [adapter.name, chunk.sourcePath, chunk.id, fileSize]);
-            else recordClassified(sqliteDb!, adapter.name, chunk.sourcePath, chunk.id, fileSize);
+      for (const { chunk, supersedes, fileSize, resumed, readMs } of results) {
+        const started = performance.now();
+        const durations: Record<Stage, number> = { read: readMs, classify: 0, facts: 0, insert: 0, total: 0 };
+        try {
+          chunksSeen += 1;
+          const stateKey = `${adapter.name}\0${chunk.sourcePath}`;
+          const backoff = this.deferrals.get(stateKey);
+          if (backoff && now < backoff.until) {
+            deferred += 1;
+            continue;
           }
-          recordIngestProgress();
-          deferred += 1;
-          continue;
-        }
-        const chunkScope: string | null = scopeStampEnabled()
-          ? (deriveScope(chunk.projectDir ?? "", loadAliasMap()) ?? null)
-          : null;
-        await this.drainSignals(chunk, chunkScope);
-
-        const gated = await this.consultGate(chunk);
-        let classification;
-        if (gated) {
-          gatedSkips += 1;
-          classification = gatedClassification(chunk.label);
-          this.opts.logger(`[scheduler] gate skipped classifier for ${chunk.id} (P(stored) ${gated.score?.toFixed(3)})`);
-        } else {
-          // In-flight age (T1769): tracked at the scheduler boundary only —
-          // one-shot classifyAdaptive callers (reprocess, reclassify-oversized)
-          // are untracked and unchanged. The finally always clears, success or
-          // failure, so a dead call can never wedge the snapshot.
-          const inflight = classifyInflightStart();
-          try {
-            classification = await classifyAdaptive(chunk.text, this.opts.classifier, {
-              perCallTimeoutMs: this.opts.classifyTimeoutMs(),
-            });
-            recordClassifySuccess();
-          } catch (e) {
-            recordClassifyFailure(e instanceof TimeoutError ? "timeout" : "error");
-            if (isTransientLLMError(e)) {
-              // Infrastructure error, not the transcript's fault: no strike, retry with exponential backoff.
-              const delayMs = Math.min((backoff?.delayMs ?? DEFER_BASE_MS / 2) * 2, DEFER_CAP_MS);
-              this.deferrals.set(stateKey, { until: Date.now() + delayMs, delayMs });
-              deferred += 1;
-              this.opts.logger(
-                `[scheduler] classifier unavailable for ${chunk.id} (${e instanceof Error ? e.message : String(e)}): deferred, retry in ${Math.round(delayMs / 1000)}s`,
-              );
-              classifierDown = true;
-              break;
-            }
-            classifyFailures += 1;
-            const reason = e instanceof TimeoutError ? "timed out" : `error: ${e instanceof Error ? e.message : String(e)}`;
-            let count: number;
+          const hash = contentHash(chunk.text);
+          if (resumed && this.classifiedHash.get(stateKey) === hash) {
+            // Source changed on disk but yields the same session text: remember the new size, skip the classifier.
             if (_pgPool) {
-              count = await recordFailedPg(_pgPool, adapter.name, chunk.sourcePath, fileSize);
+              await recordClassifiedPg(_pgPool, adapter.name, chunk.sourcePath, chunk.id, fileSize);
+            } else {
+              if (writer) await writer.call<void>("adapterState", "recordClassified", [adapter.name, chunk.sourcePath, chunk.id, fileSize]);
+              else recordClassified(sqliteDb!, adapter.name, chunk.sourcePath, chunk.id, fileSize);
+            }
+            recordIngestProgress();
+            deferred += 1;
+            continue;
+          }
+          const chunkScope: string | null = scopeStampEnabled()
+            ? (deriveScope(chunk.projectDir ?? "", loadAliasMap()) ?? null)
+            : null;
+          await this.drainSignals(chunk, chunkScope);
+
+          const gated = await this.consultGate(chunk);
+          let classification;
+          if (gated) {
+            gatedSkips += 1;
+            classification = gatedClassification(chunk.label);
+            this.opts.logger(`[scheduler] gate skipped classifier for ${chunk.id} (P(stored) ${gated.score?.toFixed(3)})`);
+          } else {
+            // In-flight age (T1769): tracked at the scheduler boundary only —
+            // one-shot classifyAdaptive callers (reprocess, reclassify-oversized)
+            // are untracked and unchanged. The finally always clears, success or
+            // failure, so a dead call can never wedge the snapshot.
+            const inflight = classifyInflightStart();
+            const classifyStart = performance.now();
+            try {
+              classification = await classifyAdaptive(chunk.text, this.opts.classifier, {
+                perCallTimeoutMs: this.opts.classifyTimeoutMs(),
+              });
+              recordClassifySuccess();
+            } catch (e) {
+              recordClassifyFailure(e instanceof TimeoutError ? "timeout" : "error");
+              if (isTransientLLMError(e)) {
+                // Infrastructure error, not the transcript's fault: no strike, retry with exponential backoff.
+                const delayMs = Math.min((backoff?.delayMs ?? DEFER_BASE_MS / 2) * 2, DEFER_CAP_MS);
+                this.deferrals.set(stateKey, { until: Date.now() + delayMs, delayMs });
+                deferred += 1;
+                this.opts.logger(
+                  `[scheduler] classifier unavailable for ${chunk.id} (${e instanceof Error ? e.message : String(e)}): deferred, retry in ${Math.round(delayMs / 1000)}s`,
+                );
+                classifierDown = true;
+                break;
+              }
+              classifyFailures += 1;
+              const reason = e instanceof TimeoutError ? "timed out" : `error: ${e instanceof Error ? e.message : String(e)}`;
+              let count: number;
+              if (_pgPool) {
+                count = await recordFailedPg(_pgPool, adapter.name, chunk.sourcePath, fileSize);
+              } else {
+                if (writer) await writer.call<void>("adapterState", "recordFailed", [adapter.name, chunk.sourcePath, fileSize]);
+                else recordFailed(sqliteDb!, adapter.name, chunk.sourcePath, fileSize);
+                count = sqliteDb!
+                  .prepare<[string, string], { failure_count: number }>(
+                    "SELECT COALESCE(failure_count, 0) AS failure_count FROM adapter_state WHERE adapter_name = ? AND source_path = ?",
+                  )
+                  .get(adapter.name, chunk.sourcePath)?.failure_count ?? 1;
+              }
+              const ceiling = count >= MAX_CLASSIFY_FAILURES ? ` (failure ${count}/${MAX_CLASSIFY_FAILURES} — will skip until file grows)` : ` (failure ${count}/${MAX_CLASSIFY_FAILURES})`;
+              this.opts.logger(`[scheduler] classifier ${reason} for ${chunk.id}${ceiling}`);
+              continue;
+            } finally {
+              durations.classify = performance.now() - classifyStart;
+              classifyInflightEnd(inflight);
+            }
+          }
+
+          if (classification.confidence < this.opts.confidenceFloor) {
+            skippedLowConfidence += 1;
+            if (_pgPool) {
+              await recordSkippedPg(_pgPool, adapter.name, chunk.sourcePath, fileSize);
+            } else {
+              if (writer) await writer.call<void>("adapterState", "recordSkipped", [adapter.name, chunk.sourcePath, fileSize]);
+              else recordSkipped(sqliteDb!, adapter.name, chunk.sourcePath, fileSize);
+            }
+            recordIngestProgress();
+            this.opts.logger(
+              `[scheduler] low-confidence (${classification.confidence} < ${this.opts.confidenceFloor}) for ${chunk.id} - skipping until file grows`,
+            );
+            continue;
+          }
+
+          // Task #352 phase 2: stamp agent_persona/parent_session_id at classify
+          // time. claude-code and muse encode subagent lineage in
+          // runtimeSessionId + label (deriveSubagentMeta reverses that encoding);
+          // every other adapter has no subagent concept, so persona is just the
+          // runtime name.
+          const subagentMeta = SUBAGENT_RUNTIMES.has(adapter.name)
+            ? deriveSubagentMeta(chunk.runtimeSessionId, chunk.label)
+            : { persona: adapter.name, parentSessionId: null };
+
+          // Task #352 phase 2 (Task 5): re-scan the raw transcript for
+          // primary_model/total_tokens/skill. claude-code-jsonl only in v1;
+          // scanTranscriptDerivables itself returns all-null for every other
+          // transcriptKind, so this is safe to call unconditionally.
+          const transcriptDerivables = await scanTranscriptDerivables(chunk.sourcePath, adapter.transcriptKind);
+
+          const record: IngestRecord = {
+            id: chunk.id,
+            runtime: chunk.runtime,
+            runtimeSessionId: chunk.runtimeSessionId || null,
+            startedAt: chunk.startedAt,
+            endedAt: chunk.endedAt || null,
+            durationMin: chunk.durationMin,
+            label: classification.label,
+            summary: classification.summary,
+            body: chunk.text.slice(0, BODY_CAP),
+            status: "closed",
+            transcriptKind: adapter.transcriptKind,
+            transcriptPath: chunk.sourcePath,
+            transcriptOffset: chunk.byteRange[0],
+            transcriptLength: chunk.byteRange[1],
+            entities: classification.entities,
+            decisions: classification.decisions,
+            openQuestions: classification.open,
+            scope: chunkScope,
+            projectDir: chunk.projectDir,
+            agentPersona: subagentMeta.persona,
+            parentSessionId: subagentMeta.parentSessionId,
+            primaryModel: transcriptDerivables.primaryModel,
+            totalTokens: transcriptDerivables.totalTokens,
+            skill: transcriptDerivables.skill,
+            ...(gated
+              ? { classifier: { provider: "ingest-gate", model: "gate", confidence: gated.score ?? 0 } }
+              : this.opts.classifierDescriptor !== undefined
+                ? { classifier: { ...this.opts.classifierDescriptor, confidence: classification.confidence } }
+                : {}),
+          };
+
+          const supersedesArg = supersedes ? { priorSessionId: supersedes, kind: "replaces" as const } : null;
+          const factsStart = performance.now();
+          const facts: ReadonlyArray<Fact> = this.opts.factStore
+            ? extractFacts(classification, chunk.id, chunk.startedAt, { sourceBody: record.body ?? "" })
+            : [];
+          durations.facts = performance.now() - factsStart;
+
+          try {
+            const insertStart = performance.now();
+            try {
+            // Store + factStore are constructed from the same backend, so the
+            // factStore cast below is sound — TS just can't correlate the two
+            // union members across a single call site.
+            if (store instanceof PgSessionStore) {
+              await store.insertSession(this.opts.tenantId, record, this.opts.embedder, supersedesArg,
+                this.opts.factStore ? { factStore: this.opts.factStore as PgFactStore, facts } : null);
+            } else {
+              await store.insertSession(this.opts.tenantId, record, this.opts.embedder, supersedesArg,
+                this.opts.factStore ? { factStore: this.opts.factStore as SqliteFactStore, facts } : null);
+            }
+            if (_pgPool) {
+              await recordClassifiedPg(_pgPool, adapter.name, chunk.sourcePath, chunk.id, fileSize);
+            } else {
+              if (writer) await writer.call<void>("adapterState", "recordClassified", [adapter.name, chunk.sourcePath, chunk.id, fileSize]);
+              else recordClassified(sqliteDb!, adapter.name, chunk.sourcePath, chunk.id, fileSize);
+            }
+            } finally {
+              durations.insert = performance.now() - insertStart;
+            }
+            recordIngestProgress();
+            inserted += 1;
+            this.deferrals.delete(stateKey);
+            if (!gated) this.classifiedHash.set(stateKey, hash);
+            if (!gated && bindWorkstreamsEnabled() && this.opts.workstreams) {
+              await bindSessionToWorkstream(
+                {
+                  namer: this.opts.classifier,
+                  workstreams: this.opts.workstreams,
+                  sessions: this.opts.store,
+                  aliasToLabel: this.aliasToLabel,
+                  log: this.opts.logger,
+                },
+                this.opts.tenantId,
+                {
+                  sessionId: chunk.id,
+                  label: classification.label,
+                  summary: classification.summary,
+                  ...(record.body != null ? { body: record.body } : {}),
+                  entities: classification.entities,
+                  startedAt: chunk.startedAt,
+                  scope: chunkScope,
+                },
+              );
+            }
+            if (this.opts.exemplarStore && this.opts.installScope) {
+              await drainSessionExemplars(
+                this.opts.tenantId,
+                {
+                  sessionId: chunk.id,
+                  projectDir: chunk.projectDir,
+                  text: chunk.text,
+                  startedAt: chunk.startedAt,
+                  summary: classification.summary,
+                  decisions: classification.decisions,
+                  installScope: this.opts.installScope,
+                  ...(chunk.model ? { model: chunk.model } : {}),
+                  scope: chunkScope,
+                },
+                { exemplarStore: this.opts.exemplarStore, codeEmbedder: this.opts.codeEmbedder, logger: this.opts.logger },
+              );
+            }
+          } catch (e) {
+            storageFailures += 1;
+            if (_pgPool) {
+              await recordFailedPg(_pgPool, adapter.name, chunk.sourcePath, fileSize);
             } else {
               if (writer) await writer.call<void>("adapterState", "recordFailed", [adapter.name, chunk.sourcePath, fileSize]);
               else recordFailed(sqliteDb!, adapter.name, chunk.sourcePath, fileSize);
-              count = sqliteDb!
-                .prepare<[string, string], { failure_count: number }>(
-                  "SELECT COALESCE(failure_count, 0) AS failure_count FROM adapter_state WHERE adapter_name = ? AND source_path = ?",
-                )
-                .get(adapter.name, chunk.sourcePath)?.failure_count ?? 1;
             }
-            const ceiling = count >= MAX_CLASSIFY_FAILURES ? ` (failure ${count}/${MAX_CLASSIFY_FAILURES} — will skip until file grows)` : ` (failure ${count}/${MAX_CLASSIFY_FAILURES})`;
-            this.opts.logger(`[scheduler] classifier ${reason} for ${chunk.id}${ceiling}`);
-            continue;
-          } finally {
-            classifyInflightEnd(inflight);
-          }
-        }
-
-        if (classification.confidence < this.opts.confidenceFloor) {
-          skippedLowConfidence += 1;
-          if (_pgPool) {
-            await recordSkippedPg(_pgPool, adapter.name, chunk.sourcePath, fileSize);
-          } else {
-            if (writer) await writer.call<void>("adapterState", "recordSkipped", [adapter.name, chunk.sourcePath, fileSize]);
-            else recordSkipped(sqliteDb!, adapter.name, chunk.sourcePath, fileSize);
-          }
-          recordIngestProgress();
-          this.opts.logger(
-            `[scheduler] low-confidence (${classification.confidence} < ${this.opts.confidenceFloor}) for ${chunk.id} - skipping until file grows`,
-          );
-          continue;
-        }
-
-        // Task #352 phase 2: stamp agent_persona/parent_session_id at classify
-        // time. claude-code and muse encode subagent lineage in
-        // runtimeSessionId + label (deriveSubagentMeta reverses that encoding);
-        // every other adapter has no subagent concept, so persona is just the
-        // runtime name.
-        const subagentMeta = SUBAGENT_RUNTIMES.has(adapter.name)
-          ? deriveSubagentMeta(chunk.runtimeSessionId, chunk.label)
-          : { persona: adapter.name, parentSessionId: null };
-
-        // Task #352 phase 2 (Task 5): re-scan the raw transcript for
-        // primary_model/total_tokens/skill. claude-code-jsonl only in v1;
-        // scanTranscriptDerivables itself returns all-null for every other
-        // transcriptKind, so this is safe to call unconditionally.
-        const transcriptDerivables = await scanTranscriptDerivables(chunk.sourcePath, adapter.transcriptKind);
-
-        const record: IngestRecord = {
-          id: chunk.id,
-          runtime: chunk.runtime,
-          runtimeSessionId: chunk.runtimeSessionId || null,
-          startedAt: chunk.startedAt,
-          endedAt: chunk.endedAt || null,
-          durationMin: chunk.durationMin,
-          label: classification.label,
-          summary: classification.summary,
-          body: chunk.text.slice(0, BODY_CAP),
-          status: "closed",
-          transcriptKind: adapter.transcriptKind,
-          transcriptPath: chunk.sourcePath,
-          transcriptOffset: chunk.byteRange[0],
-          transcriptLength: chunk.byteRange[1],
-          entities: classification.entities,
-          decisions: classification.decisions,
-          openQuestions: classification.open,
-          scope: chunkScope,
-          projectDir: chunk.projectDir,
-          agentPersona: subagentMeta.persona,
-          parentSessionId: subagentMeta.parentSessionId,
-          primaryModel: transcriptDerivables.primaryModel,
-          totalTokens: transcriptDerivables.totalTokens,
-          skill: transcriptDerivables.skill,
-          ...(gated
-            ? { classifier: { provider: "ingest-gate", model: "gate", confidence: gated.score ?? 0 } }
-            : this.opts.classifierDescriptor !== undefined
-              ? { classifier: { ...this.opts.classifierDescriptor, confidence: classification.confidence } }
-              : {}),
-        };
-
-        const supersedesArg = supersedes ? { priorSessionId: supersedes, kind: "replaces" as const } : null;
-        const facts: ReadonlyArray<Fact> = this.opts.factStore
-          ? extractFacts(classification, chunk.id, chunk.startedAt, { sourceBody: record.body ?? "" })
-          : [];
-
-        try {
-          // Store + factStore are constructed from the same backend, so the
-          // factStore cast below is sound — TS just can't correlate the two
-          // union members across a single call site.
-          if (store instanceof PgSessionStore) {
-            await store.insertSession(this.opts.tenantId, record, this.opts.embedder, supersedesArg,
-              this.opts.factStore ? { factStore: this.opts.factStore as PgFactStore, facts } : null);
-          } else {
-            await store.insertSession(this.opts.tenantId, record, this.opts.embedder, supersedesArg,
-              this.opts.factStore ? { factStore: this.opts.factStore as SqliteFactStore, facts } : null);
-          }
-          if (_pgPool) {
-            await recordClassifiedPg(_pgPool, adapter.name, chunk.sourcePath, chunk.id, fileSize);
-          } else {
-            if (writer) await writer.call<void>("adapterState", "recordClassified", [adapter.name, chunk.sourcePath, chunk.id, fileSize]);
-            else recordClassified(sqliteDb!, adapter.name, chunk.sourcePath, chunk.id, fileSize);
-          }
-          recordIngestProgress();
-          inserted += 1;
-          this.deferrals.delete(stateKey);
-          if (!gated) this.classifiedHash.set(stateKey, hash);
-          if (!gated && bindWorkstreamsEnabled() && this.opts.workstreams) {
-            await bindSessionToWorkstream(
-              {
-                namer: this.opts.classifier,
-                workstreams: this.opts.workstreams,
-                sessions: this.opts.store,
-                aliasToLabel: this.aliasToLabel,
-                log: this.opts.logger,
-              },
-              this.opts.tenantId,
-              {
-                sessionId: chunk.id,
-                label: classification.label,
-                summary: classification.summary,
-                ...(record.body != null ? { body: record.body } : {}),
-                entities: classification.entities,
-                startedAt: chunk.startedAt,
-                scope: chunkScope,
-              },
+            this.opts.logger(
+              `[scheduler] storage error for ${chunk.id}: ${e instanceof Error ? e.message : String(e)}`,
             );
           }
-          if (this.opts.exemplarStore && this.opts.installScope) {
-            await drainSessionExemplars(
-              this.opts.tenantId,
-              {
-                sessionId: chunk.id,
-                projectDir: chunk.projectDir,
-                text: chunk.text,
-                startedAt: chunk.startedAt,
-                summary: classification.summary,
-                decisions: classification.decisions,
-                installScope: this.opts.installScope,
-                ...(chunk.model ? { model: chunk.model } : {}),
-                scope: chunkScope,
-              },
-              { exemplarStore: this.opts.exemplarStore, codeEmbedder: this.opts.codeEmbedder, logger: this.opts.logger },
-            );
+        } finally {
+          durations.total = readMs + performance.now() - started;
+          timedSessions += 1;
+          for (const stage of stages) {
+            sums[stage] += durations[stage];
+            maxima[stage] = Math.max(maxima[stage], durations[stage]);
           }
-        } catch (e) {
-          storageFailures += 1;
-          if (_pgPool) {
-            await recordFailedPg(_pgPool, adapter.name, chunk.sourcePath, fileSize);
-          } else {
-            if (writer) await writer.call<void>("adapterState", "recordFailed", [adapter.name, chunk.sourcePath, fileSize]);
-            else recordFailed(sqliteDb!, adapter.name, chunk.sourcePath, fileSize);
-          }
-          this.opts.logger(
-            `[scheduler] storage error for ${chunk.id}: ${e instanceof Error ? e.message : String(e)}`,
-          );
+          const fields = stages.map((stage) => `${stage}=${Math.round(durations[stage])}`).join(" ");
+          this.opts.logger(`[ingest] session ${adapter.name} ${chunk.id.slice(0, 12)} ${fields}`);
         }
       }
     }
+    logSummary();
 
     if (
       process.env["NLM_CODE_EXEMPLARS_ENABLED"] === "1" &&

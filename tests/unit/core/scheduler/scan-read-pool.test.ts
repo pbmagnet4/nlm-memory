@@ -65,7 +65,7 @@ describe("scanOnce read pool (T3363)", () => {
         const viaPool = await scanOnce(adapter, 0, storage.rawDb(), Date.now(), () => {}, undefined, undefined, pool);
         const viaOneshot = await scanOnce(adapter, 0, storage.rawDb());
         expect(viaPool).toHaveLength(1);
-        expect(viaPool).toEqual(viaOneshot);
+        expect(viaPool).toEqual(viaOneshot.map((result) => ({ ...result, readMs: expect.any(Number) })));
         expect(labels).toEqual([`scan adapter_state:${adapter.name} worker`]);
       } finally {
         await pool.close();
@@ -139,7 +139,7 @@ describe("scanOnce read pool (T3363)", () => {
       try {
         const first = await scanOnce(adapter, 0, storage.rawDb(), Date.now(), () => {}, undefined, undefined, pool);
         const second = await scanOnce(adapter, 0, storage.rawDb(), Date.now(), () => {}, undefined, undefined, pool);
-        expect(second).toEqual(first);
+        expect(second).toEqual(first.map((result) => ({ ...result, readMs: expect.any(Number) })));
         expect(labels).toEqual([
           `scan adapter_state:${adapter.name} worker`,
           `scan adapter_state:${adapter.name} worker`,
