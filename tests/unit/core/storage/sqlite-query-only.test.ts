@@ -17,7 +17,7 @@ describe("file-backed SQLite main connection", () => {
   let storage: SqliteStorage;
   beforeEach(async () => {
     dir = mkdtempSync(join(tmpdir(), "nlm-query-only-"));
-    storage = SqliteStorage.create({ dbPath: join(dir, "db.sqlite"), migrationsDir, singleWriterGuard: true });
+    storage = SqliteStorage.create({ dbPath: join(dir, "db.sqlite"), migrationsDir, singleWriterGuard: true, installScopeProvider: () => "guard-scope" });
     await storage.init();
   });
   afterEach(async () => {
@@ -80,6 +80,30 @@ describe("file-backed SQLite main connection", () => {
     const fact = makeFact({ id: "guard-fact", sourceSessionId: "guard-session" });
     await storage.sessions.insertFactsForSession("team_local", "guard-session", storage.facts, [fact]);
     expect(await storage.facts.getById("team_local", "guard-fact")).not.toBeNull();
+  });
+
+  it("routes writing-sample writes through the guarded worker", async () => {
+    const sample = { voice: "edward", channel: "linkedin", source: "published", text: "Guarded sample text", outcome: "published", sourceRef: "guard-ref", ts: "2026-11-20T09:00:00.000Z" } as const;
+    const inserted = await storage.writingSamples.insert("team_local", sample);
+    expect(inserted.skipped).toBe(false);
+    expect(storage.rawDb().prepare("SELECT install_scope FROM writing_samples WHERE id = ?").get(inserted.id)).toEqual({ install_scope: "guard-scope" });
+    await storage.writingSamples.upsertEmbedding("team_local", inserted.id, new Float32Array(768));
+    expect(await storage.writingSamples.retireByRefs("team_local", ["guard-ref"])).toBe(1);
+  });
+
+  it("routes exemplar writes through the guarded worker", async () => {
+    const input = { installScope: "guard-scope", signalId: null, sessionId: null, repo: "/repo", model: "model", lang: "ts", taskContext: "task", code: "const x = 1", codeHash: "hash1", outcome: "pass", gitSha: null, survived: null, scope: null, ts: "2026-11-20T09:00:00.000Z" } as const;
+    const inserted = await storage.exemplars.insert("team_local", input);
+    expect(inserted.skipped).toBe(false);
+    expect(await storage.exemplars.insertMany("team_local", [{ ...input, codeHash: "hash2", code: "const x = 2" }])).toBe(1);
+    const reverted = await storage.exemplars.insert("team_local", { ...input, codeHash: "hash3", code: "const x = 3", survived: 0 });
+    await storage.exemplars.upsertEmbedding("team_local", inserted.id, new Float32Array(768));
+    await storage.exemplars.upsertEmbedding("team_local", reverted.id, new Float32Array(768));
+    expect(await storage.exemplars.setVerdict("team_local", inserted.id, { retired: true }, "human")).toEqual({ status: "applied" });
+    expect(await storage.exemplars.applyBucketCap("team_local", "guard-scope", 10)).toBe(0);
+    expect(await storage.exemplars.pruneReverted("team_local", "guard-scope")).toBe(1);
+    expect(await storage.exemplars.getById("team_local", reverted.id)).toBeNull();
+    expect(await storage.exemplars.pruneOlderThan("team_local", "2020-01-01")).toBe(0);
   });
 
   it("allows checkpoint and online backup", async () => {

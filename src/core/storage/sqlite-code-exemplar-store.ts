@@ -1,3 +1,4 @@
+import type { SqliteWriteWorker } from "./sqlite-write-worker.js";
 /**
  * SqliteCodeExemplarStore — CodeExemplarStore over the shared better-sqlite3
  * connection (same handle as the rest of SqliteStorage).
@@ -81,6 +82,7 @@ export interface ExemplarSweepOptions {
 }
 
 export class SqliteCodeExemplarStore implements CodeExemplarStore {
+  writeWorker?: SqliteWriteWorker | undefined;
   private readonly deleteChunkRows: number;
   private readonly yieldBetweenChunks: () => Promise<void>;
 
@@ -94,6 +96,7 @@ export class SqliteCodeExemplarStore implements CodeExemplarStore {
   }
 
   async insert(tenantId: string, input: CodeExemplarInput): Promise<{ id: string; skipped: boolean }> {
+    if (this.writeWorker) return this.writeWorker.call<Awaited<ReturnType<SqliteCodeExemplarStore["insert"]>>>("exemplars", "insert", [tenantId, input]);
     const id = exemplarId({
       installScope: input.installScope,
       repo: input.repo,
@@ -105,6 +108,7 @@ export class SqliteCodeExemplarStore implements CodeExemplarStore {
   }
 
   async insertMany(tenantId: string, inputs: ReadonlyArray<CodeExemplarInput>): Promise<number> {
+    if (this.writeWorker) return this.writeWorker.call<Awaited<ReturnType<SqliteCodeExemplarStore["insertMany"]>>>("exemplars", "insertMany", [tenantId, inputs]);
     if (inputs.length === 0) return 0;
     const stmt = this.insertStmt();
     let inserted = 0;
@@ -133,6 +137,7 @@ export class SqliteCodeExemplarStore implements CodeExemplarStore {
    * another tenant's exemplar must never fall through to a write.
    */
   async upsertEmbedding(tenantId: string, exemplarId: string, vector: Float32Array): Promise<void> {
+    if (this.writeWorker) return this.writeWorker.call<Awaited<ReturnType<SqliteCodeExemplarStore["upsertEmbedding"]>>>("exemplars", "upsertEmbedding", [tenantId, exemplarId, vector]);
     const tc = tenantClause(tenantId);
     const owned = this.db
       .prepare<[string, string], { id: string }>(`SELECT id FROM code_exemplars WHERE id = ? AND ${tc.sql}`)
@@ -277,6 +282,7 @@ export class SqliteCodeExemplarStore implements CodeExemplarStore {
   }
 
   async applyBucketCap(tenantId: string, installScope: string, maxPerBucket: number): Promise<number> {
+    if (this.writeWorker) return this.writeWorker.call<Awaited<ReturnType<SqliteCodeExemplarStore["applyBucketCap"]>>>("exemplars", "applyBucketCap", [tenantId, installScope, maxPerBucket]);
     type BucketRow = { repo: string; lang: string | null; outcome_class: string };
     const bucketTc = tenantClause(tenantId);
     const buckets = this.db
@@ -320,6 +326,7 @@ export class SqliteCodeExemplarStore implements CodeExemplarStore {
   }
 
   async pruneReverted(tenantId: string, installScope: string): Promise<number> {
+    if (this.writeWorker) return this.writeWorker.call<Awaited<ReturnType<SqliteCodeExemplarStore["pruneReverted"]>>>("exemplars", "pruneReverted", [tenantId, installScope]);
     type IdRow = { id: string };
     const tc = tenantClause(tenantId);
     const ids = this.db
@@ -369,6 +376,7 @@ export class SqliteCodeExemplarStore implements CodeExemplarStore {
     patch: ExemplarVerdictPatch,
     source: ExemplarVerdictSource,
   ): Promise<ExemplarVerdictResult> {
+    if (this.writeWorker) return this.writeWorker.call<Awaited<ReturnType<SqliteCodeExemplarStore["setVerdict"]>>>("exemplars", "setVerdict", [tenantId, id, patch, source]);
     const tc = tenantClause(tenantId);
     const row = this.db
       .prepare<unknown[], { label_source: "llm" | "human" }>(
@@ -395,6 +403,7 @@ export class SqliteCodeExemplarStore implements CodeExemplarStore {
   }
 
   async pruneOlderThan(tenantId: string, olderThanTs: string): Promise<number> {
+    if (this.writeWorker) return this.writeWorker.call<Awaited<ReturnType<SqliteCodeExemplarStore["pruneOlderThan"]>>>("exemplars", "pruneOlderThan", [tenantId, olderThanTs]);
     type IdRow = { id: string };
     const tc = tenantClause(tenantId);
     const ids = this.db

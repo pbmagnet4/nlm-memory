@@ -124,7 +124,9 @@ export class SqliteStorage implements Storage {
     const signals = new SqliteSignalStore(db);
     signals.writeWorker = writeWorker;
     const exemplars = new SqliteCodeExemplarStore(db);
+    exemplars.writeWorker = writeWorker;
     const writingSamples = new SqliteWritingSampleStore(db, reader, { installScopeProvider: opts.installScopeProvider });
+    writingSamples.writeWorker = writeWorker;
     const workstreams = new SqliteWorkstreamStore(db);
     workstreams.writeWorker = writeWorker;
     const entities = new SqliteEntityStore(db);

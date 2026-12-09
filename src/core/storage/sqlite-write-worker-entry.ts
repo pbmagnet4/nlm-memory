@@ -1,3 +1,5 @@
+import { SqliteCodeExemplarStore } from "./sqlite-code-exemplar-store.js";
+import { SqliteWritingSampleStore } from "./sqlite-writing-sample-store.js";
 import { SqliteEmbeddingConfigStore } from "./sqlite-embedding-config.js";
 import { recordClassified, recordFailed, recordSkipped } from "../scheduler/scan-once.js";
 import { SourceRegistry } from "../sources/source-registry.js";
@@ -61,6 +63,9 @@ const dreamSettings = new SqliteDreamSettingsStore(db);
 
 const embeddingConfig = new SqliteEmbeddingConfigStore(db);
 
+const exemplars = new SqliteCodeExemplarStore(db);
+const writingSamples = new SqliteWritingSampleStore(db);
+
 const CALL_ALLOWLIST: Readonly<Record<string, Readonly<Record<string, (...args: never[]) => unknown>>>> = {
   sources: {
     insert: (...args: Parameters<SourceRegistry["insert"]>) => sources.insert(...args),
@@ -98,6 +103,21 @@ const CALL_ALLOWLIST: Readonly<Record<string, Readonly<Record<string, (...args: 
     recordFailed: (adapter: string, path: string, size: number) => recordFailed(db, adapter, path, size),
     recordSkipped: (adapter: string, path: string, size: number) => recordSkipped(db, adapter, path, size),
     resetFailures: (adapter: string, path: string) => { db.prepare("UPDATE adapter_state SET failure_count = 0 WHERE adapter_name = ? AND source_path = ?").run(adapter, path); },
+  },
+  exemplars: {
+    insert: (...args: Parameters<SqliteCodeExemplarStore["insert"]>) => exemplars.insert(...args),
+    insertMany: (...args: Parameters<SqliteCodeExemplarStore["insertMany"]>) => exemplars.insertMany(...args),
+    upsertEmbedding: (...args: Parameters<SqliteCodeExemplarStore["upsertEmbedding"]>) => exemplars.upsertEmbedding(...args),
+    applyBucketCap: (...args: Parameters<SqliteCodeExemplarStore["applyBucketCap"]>) => exemplars.applyBucketCap(...args),
+    pruneReverted: (...args: Parameters<SqliteCodeExemplarStore["pruneReverted"]>) => exemplars.pruneReverted(...args),
+    setVerdict: (...args: Parameters<SqliteCodeExemplarStore["setVerdict"]>) => exemplars.setVerdict(...args),
+    pruneOlderThan: (...args: Parameters<SqliteCodeExemplarStore["pruneOlderThan"]>) => exemplars.pruneOlderThan(...args),
+  },
+  writingSamples: {
+    insert: (tenantId: string, input: Parameters<SqliteWritingSampleStore["insert"]>[1], scope: string) =>
+      new SqliteWritingSampleStore(db, undefined, { installScopeProvider: () => scope }).insert(tenantId, input),
+    upsertEmbedding: (...args: Parameters<SqliteWritingSampleStore["upsertEmbedding"]>) => writingSamples.upsertEmbedding(...args),
+    retireByRefs: (...args: Parameters<SqliteWritingSampleStore["retireByRefs"]>) => writingSamples.retireByRefs(...args),
   },
   sessions: {
     deleteSessionChunks: (sessionId: string) => store.deleteSessionChunks(sessionId),

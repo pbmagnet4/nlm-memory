@@ -1,3 +1,4 @@
+import type { SqliteWriteWorker } from "./sqlite-write-worker.js";
 /**
  * SqliteWritingSampleStore — WritingSampleStore over the shared better-sqlite3
  * connection (same handle as the rest of SqliteStorage).
@@ -100,6 +101,7 @@ function nullable(value: string | null | undefined): string | null {
 }
 
 export class SqliteWritingSampleStore implements WritingSampleStore {
+  writeWorker?: SqliteWriteWorker | undefined;
   private readonly resolveScope: () => string;
 
   constructor(
@@ -112,6 +114,7 @@ export class SqliteWritingSampleStore implements WritingSampleStore {
 
   async insert(tenantId: string, input: WritingSampleInput): Promise<{ id: string; skipped: boolean }> {
     const scope = this.resolveScope();
+    if (this.writeWorker) return this.writeWorker.call<{ id: string; skipped: boolean }>("writingSamples", "insert", [tenantId, input, scope]);
     const textHash = writingTextHash(input.text);
     const id = writingSampleId({
       tenantId,
@@ -148,6 +151,7 @@ export class SqliteWritingSampleStore implements WritingSampleStore {
    * another tenant's sample must never fall through to a write.
    */
   async upsertEmbedding(tenantId: string, id: string, vector: Float32Array): Promise<void> {
+    if (this.writeWorker) return this.writeWorker.call<Awaited<ReturnType<SqliteWritingSampleStore["upsertEmbedding"]>>>("writingSamples", "upsertEmbedding", [tenantId, id, vector]);
     const tc = tenantClause(tenantId);
     const owned = this.db
       .prepare<[string, string], { id: string }>(`SELECT id FROM writing_samples WHERE id = ? AND ${tc.sql}`)
@@ -236,6 +240,7 @@ export class SqliteWritingSampleStore implements WritingSampleStore {
   }
 
   async retireByRefs(tenantId: string, refs: readonly string[]): Promise<number> {
+    if (this.writeWorker) return this.writeWorker.call<Awaited<ReturnType<SqliteWritingSampleStore["retireByRefs"]>>>("writingSamples", "retireByRefs", [tenantId, refs]);
     if (refs.length === 0) return 0;
     const tc = tenantClause(tenantId);
     const placeholders = refs.map(() => "?").join(",");
