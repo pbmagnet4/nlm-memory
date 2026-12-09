@@ -1114,6 +1114,7 @@ export function applyFixOnSqlite(db: Database.Database, guard: FixGuardOptions =
   if (ghostDecision.mode === "applied") {
     for (const { bad_id } of ghostIds) {
       deletedGhostEmbeddings += delGhostEmb.run(bad_id).changes;
+      db.prepare("UPDATE facts SET embedded_at = NULL WHERE id = ?").run(bad_id);
     }
   }
 
@@ -1154,6 +1155,7 @@ export function applyFixOnSqlite(db: Database.Database, guard: FixGuardOptions =
       for (const id of repair.supersededIds) {
         supersede.run(repair.keptId, id);
         dropEmbedding.run(id);
+        db.prepare("UPDATE facts SET embedded_at = NULL WHERE id = ?").run(id);
       }
     }
   })();
@@ -1163,10 +1165,14 @@ export function applyFixOnSqlite(db: Database.Database, guard: FixGuardOptions =
   db.transaction(() => {
     for (const repair of repairedDangling) {
       setSupersededBy.run(repair.supersededBy, repair.factId);
-      if (repair.supersededBy !== null) dropEmbedding.run(repair.factId);
+      if (repair.supersededBy !== null) {
+        dropEmbedding.run(repair.factId);
+        db.prepare("UPDATE facts SET embedded_at = NULL WHERE id = ?").run(repair.factId);
+      }
       for (const id of repair.alsoSuperseded) {
         setSupersededBy.run(repair.factId, id);
         dropEmbedding.run(id);
+        db.prepare("UPDATE facts SET embedded_at = NULL WHERE id = ?").run(id);
       }
     }
   })();

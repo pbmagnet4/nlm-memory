@@ -493,11 +493,12 @@ export class SqliteFactStore implements FactStore {
       .get(factId, tc.param);
     if (!owned) return;
     const blob = Buffer.from(vector.buffer, vector.byteOffset, vector.byteLength);
-    this.db.prepare("DELETE FROM fact_embeddings WHERE fact_id = ?").run(factId);
-    this.db
-      .prepare("INSERT INTO fact_embeddings (fact_id, embedding) VALUES (?, ?)")
-      .run(factId, blob);
-    this.db.prepare("DELETE FROM fact_embed_pending WHERE fact_id = ?").run(factId);
+    this.db.transaction(() => {
+      this.db.prepare("DELETE FROM fact_embeddings WHERE fact_id = ?").run(factId);
+      this.db.prepare("INSERT INTO fact_embeddings (fact_id, embedding) VALUES (?, ?)").run(factId, blob);
+      this.db.prepare("UPDATE facts SET embedded_at = ? WHERE id = ?").run(new Date().toISOString(), factId);
+      this.db.prepare("DELETE FROM fact_embed_pending WHERE fact_id = ?").run(factId);
+    })();
   }
 
   /**
@@ -539,7 +540,7 @@ export class SqliteFactStore implements FactStore {
         `SELECT f.id, f.subject, f.predicate, f.value FROM facts f
          LEFT JOIN fact_embed_pending p ON p.fact_id = f.id
          WHERE f.superseded_by IS NULL AND f.retired_at IS NULL AND ${tc.sql}
-           AND f.id NOT IN (SELECT id FROM fact_embeddings_rowids)
+           AND f.embedded_at IS NULL
            AND (p.fact_id IS NULL OR p.next_attempt_at <= ?)
          ORDER BY f.created_at LIMIT ?`,
       [tc.param, now.toISOString(), limit], "fact listFactsDueForEmbedding worker");
@@ -572,6 +573,7 @@ export class SqliteFactStore implements FactStore {
       // k-nearest slots and silently reduces effective recall (NLM #351).
       if (newId !== null) {
         this.db.prepare("DELETE FROM fact_embeddings WHERE fact_id = ?").run(oldId);
+        this.db.prepare("UPDATE facts SET embedded_at = NULL WHERE id = ?").run(oldId);
       }
     });
     txn();
@@ -594,6 +596,7 @@ export class SqliteFactStore implements FactStore {
         .prepare(`UPDATE facts SET retired_at = ? WHERE id = ? AND ${updateTc.sql}`)
         .run(new Date().toISOString(), factId, updateTc.param);
       this.db.prepare("DELETE FROM fact_embeddings WHERE fact_id = ?").run(factId);
+      this.db.prepare("UPDATE facts SET embedded_at = NULL WHERE id = ?").run(factId);
     });
     txn();
   }
@@ -663,6 +666,7 @@ export class SqliteFactStore implements FactStore {
         if (row.id === winner.id) continue;
         markStmt.run(winner.id, row.id);
         delEmbeddingStmt.run(row.id);
+        this.db.prepare("UPDATE facts SET embedded_at = NULL WHERE id = ?").run(row.id);
       }
     };
     for (const f of collapseWinners(facts)) collapseKey(f.subject, f.predicate, f.property?.slug ?? null, f.id);

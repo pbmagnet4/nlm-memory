@@ -355,7 +355,7 @@ export class PgFactStore implements FactStore {
       `SELECT f.id, f.subject, f.predicate, f.value FROM facts f
        LEFT JOIN fact_embed_pending p ON p.fact_id = f.id
        WHERE f.superseded_by IS NULL AND f.retired_at IS NULL AND ${tc.sql}
-         AND NOT EXISTS (SELECT 1 FROM fact_embeddings e WHERE e.fact_id = f.id)
+         AND f.embedded_at IS NULL
          AND (p.fact_id IS NULL OR p.next_attempt_at <= $2::timestamptz)
        ORDER BY f.created_at, f.id LIMIT $3`,
       [tc.param, now.toISOString(), limit],

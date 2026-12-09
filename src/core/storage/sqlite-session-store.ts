@@ -1529,6 +1529,7 @@ export class SqliteSessionStore implements SessionStore {
         if (successor) {
           updateFactSuperseded.run(successor.id, pFact.id, updateFactTc.param);
           delFactEmbedding.run(pFact.id);
+          this.db.prepare("UPDATE facts SET embedded_at = NULL WHERE id = ?").run(pFact.id);
         }
       }
     });
