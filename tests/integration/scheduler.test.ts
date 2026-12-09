@@ -376,6 +376,21 @@ describe("ScanScheduler.tick", () => {
     expect(edges.some((e) => e.kind === "replaces" && e.to_session === priorSessionId)).toBe(true);
   });
 
+  it("links a same-timestamp predecessor by session id", async () => {
+    const base = {
+      runtime: "test", runtimeSessionId: "a", startedAt: "2026-05-20T10:00:00Z",
+      endedAt: null, durationMin: 1, label: "label", summary: "summary", body: "body",
+      status: "closed" as const, transcriptKind: "test", transcriptPath: "/test/a",
+      transcriptOffset: 0, transcriptLength: 4, entities: ["NLM"], decisions: [], openQuestions: [], scope: null,
+    };
+    await store.insertSession("team_local", { ...base, id: "a" });
+    await store.insertSession("team_local", { ...base, id: "b", runtimeSessionId: "b", transcriptPath: "/test/b" });
+    await store.insertSession("team_local", { ...base, id: "z", runtimeSessionId: "z", transcriptPath: "/test/z", entities: ["other"] });
+    await store.insertSession("team_local", { ...base, id: "y", runtimeSessionId: "y", transcriptPath: "/test/y", entities: ["other"] });
+    expect(store.rawDb().prepare("SELECT from_session, to_session FROM session_edges WHERE kind = 'continues'").all())
+      .toEqual([{ from_session: "b", to_session: "a" }]);
+  });
+
   it("wires a 'continues' edge to a prior session that shares the same entity-set", async () => {
     // Two distinct transcript files in two projects. The stub classifier tags
     // both with the same entity ("NLM"), so the second ingest (a genuinely new

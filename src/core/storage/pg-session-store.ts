@@ -89,7 +89,7 @@ async function findContinuesPredecessorPg(
        JOIN session_entities se ON se.session_id = s.id AND se.tenant_id = s.tenant_id
       WHERE s.id != $1
         AND ${tc.sql}
-        AND s.started_at < $${entities.length + 4}
+        AND (s.started_at < $${entities.length + 4} OR (s.started_at = $${entities.length + 4} AND s.id < $1))
         AND se.entity_canonical IN (${placeholders})
       GROUP BY s.id
      HAVING COUNT(DISTINCT se.entity_canonical) = $${entities.length + 3}

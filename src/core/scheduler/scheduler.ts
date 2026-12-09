@@ -796,7 +796,7 @@ export class ScanScheduler {
       };
       let next = 0;
       const worker = async (): Promise<void> => {
-        while (!classifierDown && next < pending.length) {
+        while (next < pending.length) {
           const item = pending[next++]!;
           const waitForPrior = priorInsert;
           let release!: () => void;
@@ -806,7 +806,6 @@ export class ScanScheduler {
         }
       };
       await Promise.all(Array.from({ length: Math.min(ingestConcurrency(), pending.length) }, worker));
-      if (classifierDown) deferred += pending.length - next;
     logSummary();
 
     if (

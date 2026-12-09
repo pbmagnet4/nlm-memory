@@ -266,11 +266,11 @@ function findContinuesPredecessor(
        SELECT s.id AS id
          FROM matches m
          JOIN sessions s ON s.id = m.session_id AND s.tenant_id = m.tenant_id
-        WHERE s.started_at < ?
+        WHERE (s.started_at < ? OR (s.started_at = ? AND s.id < ?))
         ORDER BY s.started_at DESC, s.id DESC
         LIMIT 1`,
     )
-    .get(tc.param, newId, ...entities, entities.length, startedAt);
+    .get(tc.param, newId, ...entities, entities.length, startedAt, startedAt, newId);
   return row?.id ?? null;
 }
 
