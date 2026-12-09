@@ -26,7 +26,7 @@ export function parseSinceMs(raw: string): number | null {
 
 /** Default daemon log candidates under a state root, install-wiring path
  *  first: the nlm install routes stderr to `logs/daemon-err.log`, while the
- *  MSM5 launcher writes `daemon.err`. */
+ *  custom launcher may write `daemon.err`. */
 export function stallLogCandidates(stateRoot: string): readonly string[] {
   return [join(stateRoot, "logs", "daemon-err.log"), join(stateRoot, "daemon.err")];
 }

@@ -1,8 +1,8 @@
 /**
  * T3400: off-disk weekly entry point for the child process. Every
  * filesystem touch of the off-disk target runs HERE — never on the daemon
- * main thread, where a TCC-blocked open() on a stale mount parked the loop
- * for ~24 min (RC15). The parent kills this process on timeout (SIGKILL
+ * main thread, where a TCC-blocked open() on a stale mount can block the loop.
+ * The parent kills this process on timeout (SIGKILL
  * always reaps it, unlike worker.terminate() on a thread parked in
  * open()), so the daemon keeps serving.
  *

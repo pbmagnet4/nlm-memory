@@ -687,9 +687,9 @@ describe("review #3 resolveWeeklyDir", () => {
     }
   });
   it("accepts a resolved off-disk target and normalizes it", () => {
-    expect(resolveWeeklyDir("/Volumes/Promise RAID/Backups/MSM5/nlm/", roots)).toEqual({
+    expect(resolveWeeklyDir("/Volumes/EXAMPLE-Backups/nlm/", roots)).toEqual({
       ok: true,
-      dir: "/Volumes/Promise RAID/Backups/MSM5/nlm",
+      dir: "/Volumes/EXAMPLE-Backups/nlm",
     });
   });
   it("accepts a path that merely shares a string prefix with the data dir", () => {
