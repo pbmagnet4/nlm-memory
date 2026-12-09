@@ -51,7 +51,7 @@ function parseEmbedDeadline(raw: string | undefined): number {
   const n = Number(raw);
   return Number.isFinite(n) && n > 0 ? n : 2000;
 }
-const EMBED_DEADLINE_MS = parseEmbedDeadline(process.env["NLM_RECALL_EMBED_DEADLINE_MS"]);
+const embedDeadlineMs = () => parseEmbedDeadline(process.env["NLM_RECALL_EMBED_DEADLINE_MS"]);
 
 function isFactInjectionEnabled(): boolean {
   const raw = process.env["NLM_HOOK_INJECT_FACTS"];
@@ -107,7 +107,7 @@ export class RecallService {
   constructor(private readonly deps: RecallServiceDeps) {}
 
   get embeddingClient(): LLMClient { return this.deps.llm; }
-  get embeddingTimeoutMs(): number { return EMBED_DEADLINE_MS; }
+  get embeddingTimeoutMs(): number { return embedDeadlineMs(); }
 
   async search(tenantId: string, input: RecallQuery, options: RecallExecutionOptions = {}): Promise<RecallResult> {
     options.signal?.throwIfAborted();
@@ -210,7 +210,7 @@ export class RecallService {
       } else {
         try {
           const embedding = await timed("embed", () =>
-            embedForRecall(this.deps.llm, semanticQuery, options, EMBED_DEADLINE_MS),
+            embedForRecall(this.deps.llm, semanticQuery, options, embedDeadlineMs()),
           );
           options.signal?.throwIfAborted();
           semNeighbors = await timed("semantic", () =>

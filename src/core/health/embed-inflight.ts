@@ -6,13 +6,13 @@ function parseCap(raw: string | undefined): number {
   return Number.isFinite(n) && n > 0 ? n : DEFAULT_CAP;
 }
 
-const cap = parseCap(process.env["NLM_RECALL_MAX_INFLIGHT_EMBEDS"]);
+const cap = () => parseCap(process.env["NLM_RECALL_MAX_INFLIGHT_EMBEDS"]);
 
 let current = 0;
 let shedTotal = 0;
 
 export function tryAcquire(): boolean {
-  if (current >= cap) {
+  if (current >= cap()) {
     shedTotal++;
     return false;
   }
@@ -31,7 +31,7 @@ export interface EmbedInflightSnapshot {
 }
 
 export function inflightSnapshot(): EmbedInflightSnapshot {
-  return { current, cap, shedTotal };
+  return { current, cap: cap(), shedTotal };
 }
 
 export function resetForTests(): void {
