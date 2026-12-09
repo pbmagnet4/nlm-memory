@@ -34,3 +34,20 @@ it("returns the same fact and embedding-due rows from pooled and in-memory reads
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+it("serves corpus fact and entity counts through the read pool", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "corpus-read-pool-"));
+  const storage = SqliteStorage.create({ dbPath: join(dir, "db.sqlite"), migrationsDir: resolve(__dirname, "../../../../migrations") });
+  try {
+    await storage.init();
+    const query = vi.spyOn(storage.facts.readPool!, "query");
+    const { sqliteCorpusStatsDeps } = await import("../../../../src/core/metrics/corpus-stats.js");
+    const deps = sqliteCorpusStatsDeps(storage.rawDb(), join(dir, "db.sqlite"), undefined, storage.facts.readPool);
+    expect(await deps.getFactStats()).toEqual({ factsActive: 0, factsSuperseded: 0, factsRetired: 0 });
+    expect(await deps.getEntityStats()).toEqual({ entities: 0, hapaxEntities: 0 });
+    expect(query).toHaveBeenCalledTimes(2);
+  } finally {
+    await storage.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
