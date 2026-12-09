@@ -3,8 +3,7 @@
  * copies plus the weekly off-disk copy target.
  *
  * The pre-deploy copies are written by the deploy script (outside this
- * repo), one full DB copy per release rehearsal — ~2 GB each, 41 of them
- * piled up in Nov 2026. The backup job enforces the policy itself:
+ * repo), one full DB copy per release rehearsal. The backup job enforces the policy:
  * a group (base file + its `-shm`/`-wal` sidecars) becomes eligible once
  * its date-in-name is more than `NLM_PREDEPLOY_KEEP_DAYS` (default 7) old;
  * the newest group is always kept, so at least one restorable copy
@@ -15,14 +14,14 @@
  *
  * The weekly off-disk copy guards against whole-disk loss, which same-disk
  * snapshots cannot. `NLM_BACKUP_WEEKLY_DIR` points at the off-disk target
- * (Promise RAID / NAS mount); no target is configured in the repo — when it
+ * (such as an external volume or NAS mount); no target is configured in the repo — when it
  * is unset no copy is attempted. At most one copy per 7 days: the newest
  * verified snapshot is copied only when the target holds nothing fresher.
  *
  * T3400: every filesystem touch of the off-disk target (existence/mount
  * checks, listing, copy, chmod, verify, prune) runs in a child process
  * with a hard timeout — never on the daemon main thread, where a
- * TCC-blocked open() on a stale mount parked the loop for ~24 min (RC15).
+ * TCC-blocked open() on a stale mount can block the loop.
  * Unlike worker.terminate(), which hangs when the thread is parked in a
  * blocking open(), SIGKILL always reaps the child. See docs/backups.md
  * for the macOS permission the launchd job needs for external volumes.
@@ -150,8 +149,7 @@ const yieldToLoop = (): Promise<void> => new Promise((resolve) => setImmediate(r
 /**
  * T3400 follow-up: delete files one at a time with an event-loop turn
  * between files. Each unlink runs on the libuv threadpool, so a victim
- * burst (one unlink per expired ~2 GB copy) never stalls the main thread
- * the way the synchronous rmSync burst did (579ms on the RC15 shape).
+ * burst does not stall the main thread as synchronous removal can.
  */
 export async function removeFilesYielding(paths: ReadonlyArray<string>): Promise<void> {
   for (const p of paths) {

@@ -38,7 +38,7 @@ cover the fast local reads and the rename.
   a bad week becomes data loss. Every deletion is logged. The window is
   `NLM_PREDEPLOY_KEEP_DAYS` (default 7).
 - **Weekly off-disk copy**: when `NLM_BACKUP_WEEKLY_DIR` points at an
-  off-disk target (e.g. `/Volumes/Promise RAID/Backups/MSM5/nlm`), the
+  off-disk target (e.g. `/Volumes/EXAMPLE-Backups/nlm`), the
   newest snapshot is copied at most once per 7 days — atomically (temp
   name at 0600, then rename after quick_check passes, so a half-written copy
   is never counted) — and the target keeps the newest `NLM_BACKUP_WEEKLY_KEEP`
@@ -63,40 +63,16 @@ cover the fast local reads and the rename.
 
 ## External volumes and macOS privacy (TCC) — read before re-enabling
 
-RC15 (2026-12-08): the daemon main thread parked ~24 min in
-`fs.readdirSync → open()` on `/Volumes/Promise RAID/Backups/MSM5/nlm`;
-no logs, every HTTP/MCP request got TCP resets. `ls` from a shell worked
-the whole time. That combination — shell fine, daemon wedged — is the
-signature of a TCC gate, not a dead disk.
+Access to an external volume can block a headless daemon even when the
+volume is accessible from a shell. Off-disk filesystem operations run in a
+child process with a timeout so a blocked operation cannot stall the daemon.
 
-- `/Volumes/*` is TCC-gated (service `SystemPolicyRemovableVolumes`):
-  access needs the **Files & Folders → Removable Volumes** toggle or
-  **Full Disk Access** for the *responsible* app identity — not just Unix
-  permission bits. A shell works because Terminal holds a grant; that
-  proves nothing about the daemon.
-- TCC judges a launchd job as **the job's program**. The daemon runs
-  Homebrew node, which is **ad-hoc signed** (`codesign -dv
-  /opt/homebrew/bin/node` → `Signature=adhoc`), and ad-hoc signatures
-  cannot persist TCC grants. With no GUI session to answer it, the
-  consent prompt is never answered, so `open()` blocks indefinitely
-  instead of failing fast.
-- Re-enabling `NLM_BACKUP_WEEKLY_DIR` therefore needs one of: run node
-  from a properly signed binary that holds the Removable Volumes (or
-  Full Disk Access) grant, or an MDM/PPPC profile granting the job's
-  program. Until then the var stays unset (current mitigation — do not
-  re-enable blindly).
-- References: headless-Mac TCC wedge mechanism
-  ([laz.dev](https://laz.dev/for-agents/headless-mac-tcc-consent-prompt-wedge.html));
-  daemonized-server TCC loss on reparenting
-  ([herdr#390](https://github.com/herdrdev/herdr/issues/390));
-  Removable Volumes vs Full Disk Access service names
-  (`SystemPolicyRemovableVolumes`, `SystemPolicyAllFiles`);
-  timeout-and-continue precedent for launchd restores from `/Volumes`
-  (trusty-search warm-boot docs).
-- Nothing in this repo changes system settings: no `tccutil`, no TCC.db
-  writes, no prompt-clicking. Verify grants in System Settings → Privacy
-  & Security, and confirm the daemon's binary identity with `codesign`
-  before re-enabling.
+On macOS, `/Volumes/*` access requires **Files & Folders → Removable
+Volumes** or **Full Disk Access** for the responsible program. A launchd
+job needs a grant for its program identity; a shell's grant does not apply.
+Use a properly signed binary with the grant or an MDM/PPPC profile for the
+job's program. Verify the grant and binary identity before enabling
+`NLM_BACKUP_WEEKLY_DIR`.
 
 ## Environment
 
