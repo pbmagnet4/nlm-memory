@@ -240,6 +240,7 @@ function findContinuesPredecessor(
   db: Database.Database,
   tenantId: string,
   newId: string,
+  startedAt: string,
   rawEntities: ReadonlyArray<string>,
 ): string | null {
   const entities = [...new Set(rawEntities.map((e) => e.trim()).filter(Boolean))];
@@ -265,10 +266,11 @@ function findContinuesPredecessor(
        SELECT s.id AS id
          FROM matches m
          JOIN sessions s ON s.id = m.session_id AND s.tenant_id = m.tenant_id
+        WHERE s.started_at < ?
         ORDER BY s.started_at DESC, s.id DESC
         LIMIT 1`,
     )
-    .get(tc.param, newId, ...entities, entities.length);
+    .get(tc.param, newId, ...entities, entities.length, startedAt);
   return row?.id ?? null;
 }
 
@@ -969,7 +971,7 @@ export class SqliteSessionStore implements SessionStore {
               `UPDATE sessions SET status = ?, updated_at = datetime('now') WHERE id = ? AND ${predStatusTc.sql}`,
             ).run(predecessorStatus, supersedes.priorSessionId, predStatusTc.param);
           } else {
-            const priorId = findContinuesPredecessor(db, tenantId, record.id, record.entities);
+            const priorId = findContinuesPredecessor(db, tenantId, record.id, record.startedAt, record.entities);
             if (priorId !== null) {
               db.prepare(
                 `INSERT OR IGNORE INTO session_edges (from_session, to_session, kind)
