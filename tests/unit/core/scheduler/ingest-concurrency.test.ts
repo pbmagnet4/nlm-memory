@@ -11,7 +11,7 @@ import type { LLMClient } from "../../../../src/ports/llm-client.js";
 const ok = { label: "l", summary: "s", entities: [], decisions: [], open: [], confidence: 0.9, facts: [] };
 afterEach(() => vi.unstubAllEnvs());
 
-it.each([[3, false], [1, false], [3, true]] as const)("processes six sessions with concurrency %i (failure: %s)", async (concurrency, fail) => {
+it.each([[3, false], [1, false], [3, true], [3, "transient"]] as const)("processes six sessions with concurrency %i (failure: %s)", async (concurrency, fail) => {
   vi.stubEnv("NLM_INGEST_CONCURRENCY", String(concurrency));
   const dir = mkdtempSync(join(tmpdir(), "nlm-concurrency-"));
   const storage = SqliteStorage.create({ dbPath: join(dir, "db.sqlite"), migrationsDir: resolve(__dirname, "../../../../migrations") });
@@ -26,20 +26,26 @@ it.each([[3, false], [1, false], [3, true]] as const)("processes six sessions wi
   let active = 0, max = 0;
   const order: string[] = [];
   const classifier: LLMClient = {
-    classify: async (text) => { order.push(text); active++; max = Math.max(max, active); await new Promise((r) => setTimeout(r, 80)); active--; if (fail && text === paths[0]) throw new Error("bad session"); return ok; },
+    classify: async (text) => { order.push(text); active++; max = Math.max(max, active); await new Promise((r) => setTimeout(r, 80)); active--; if (fail && text === paths[0]) throw fail === "transient" ? Object.assign(new Error("down"), { code: "ECONNRESET" }) : new Error("bad session"); return ok; },
     embed: async () => { throw new Error("unused"); }, rewriteForRecall: async () => { throw new Error("unused"); }, nameWorkstream: async () => null,
   };
   const logs: string[] = [];
   try {
     const scheduler = new ScanScheduler({ store: storage.sessions, adapters: [adapter], classifier, idleMinutes: 0, logger: (line) => logs.push(line) });
     const report = await scheduler.tick();
+    if (fail === "transient") {
+      expect(order.length).toBeLessThanOrEqual(3);
+      expect(storage.sessions.rawDb().prepare("SELECT count(*) AS n FROM adapter_state").get()).toEqual({ n: order.length - 1 });
+      return;
+    }
     expect(report).toMatchObject({ chunksSeen: 6, inserted: fail ? 5 : 6, classifyFailures: fail ? 1 : 0, storageFailures: 0 });
     expect(storage.sessions.rawDb().prepare("SELECT count(*) AS n, sum(failure_count) AS failures FROM adapter_state").get()).toEqual({ n: 6, failures: fail ? 1 : 0 });
     expect(new Set(order).size).toBe(6);
     expect(max).toBe(concurrency);
     if (concurrency === 1) expect(order).toEqual(paths);
     expect(logs.filter((line) => line.startsWith("[ingest] session "))).toHaveLength(6);
-    expect(logs.some((line) => line.startsWith("[ingest] tick count=6 "))).toBe(true);
+    expect(logs.some((line) => line.startsWith("[ingest] tick count=6 ") && line.includes("queue_sum="))).toBe(true);
+    if (concurrency === 3) expect(logs.filter((line) => line.startsWith("[ingest] session ")).slice(3).every((line) => Number(line.match(/queue=(\d+)/)?.[1]) > 0)).toBe(true);
   } finally { await storage.close(); rmSync(dir, { recursive: true, force: true }); }
 });
 

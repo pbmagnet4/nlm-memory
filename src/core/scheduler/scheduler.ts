@@ -455,9 +455,9 @@ export class ScanScheduler {
   }
 
   private async runTick(): Promise<TickReport> {
-    const stages = ["read", "classify", "facts", "insert", "total"] as const;
+    const stages = ["read", "queue", "classify", "facts", "insert", "total"] as const;
     type Stage = typeof stages[number];
-    const sums: Record<Stage, number> = { read: 0, classify: 0, facts: 0, insert: 0, total: 0 };
+    const sums: Record<Stage, number> = { read: 0, queue: 0, classify: 0, facts: 0, insert: 0, total: 0 };
     const maxima = { ...sums };
     let timedSessions = 0;
     const logSummary = (): void => {
@@ -516,6 +516,7 @@ export class ScanScheduler {
     // T1782: fired, never awaited — see fireRelevanceNightly.
     this.fireRelevanceNightly();
 
+    let classifierDown = false;
     for (const adapter of this.opts.adapters) {
       let results;
       try {
@@ -541,9 +542,10 @@ export class ScanScheduler {
         continue;
       }
 
+      const enqueued = performance.now();
       const processSession = async ({ chunk, supersedes, fileSize, resumed, readMs }: typeof results[number]): Promise<void> => {
         const started = performance.now();
-        const durations: Record<Stage, number> = { read: readMs, classify: 0, facts: 0, insert: 0, total: 0 };
+        const durations: Record<Stage, number> = { read: readMs, queue: started - enqueued, classify: 0, facts: 0, insert: 0, total: 0 };
         try {
           chunksSeen += 1;
           const stateKey = `${adapter.name}\0${chunk.sourcePath}`;
@@ -581,6 +583,7 @@ export class ScanScheduler {
             // one-shot classifyAdaptive callers (reprocess, reclassify-oversized)
             // are untracked and unchanged. The finally always clears, success or
             // failure, so a dead call can never wedge the snapshot.
+            if (classifierDown) { deferred += 1; return; }
             const inflight = classifyInflightStart();
             const classifyStart = performance.now();
             try {
@@ -591,6 +594,7 @@ export class ScanScheduler {
             } catch (e) {
               recordClassifyFailure(e instanceof TimeoutError ? "timeout" : "error");
               if (isTransientLLMError(e)) {
+                classifierDown = true;
                 // Infrastructure error, not the transcript's fault: no strike, retry with exponential backoff.
                 const delayMs = Math.min((backoff?.delayMs ?? DEFER_BASE_MS / 2) * 2, DEFER_CAP_MS);
                 this.deferrals.set(stateKey, { until: Date.now() + delayMs, delayMs });
@@ -772,7 +776,7 @@ export class ScanScheduler {
           storageFailures += 1;
           this.opts.logger(`[scheduler] ingest error for ${chunk.id}: ${e instanceof Error ? e.message : String(e)}`);
         } finally {
-          durations.total = readMs + performance.now() - started;
+          durations.total = readMs + durations.queue + performance.now() - started;
           timedSessions += 1;
           for (const stage of stages) {
             sums[stage] += durations[stage];
@@ -784,12 +788,13 @@ export class ScanScheduler {
       };
       let next = 0;
       const worker = async (): Promise<void> => {
-        while (next < results.length) {
+        while (!classifierDown && next < results.length) {
           const item = results[next++]!;
           await processSession(item);
         }
       };
       await Promise.all(Array.from({ length: Math.min(ingestConcurrency(), results.length) }, worker));
+      if (classifierDown) { deferred += results.length - next; break; }
     }
     logSummary();
 

@@ -86,8 +86,8 @@ describe("ScanScheduler.tick", () => {
     try {
       const scheduler = new ScanScheduler({ store, adapters: [adapter], classifier, logger: (line) => logs.push(line) });
       await scheduler.tick();
-      expect(logs).toContainEqual(expect.stringMatching(/^\[ingest\] session claude-code \S+ read=11 classify=23 facts=0 insert=37 total=71$/));
-      expect(logs).toContain("[ingest] tick count=1 read_sum=11 read_max=11 classify_sum=23 classify_max=23 facts_sum=0 facts_max=0 insert_sum=37 insert_max=37 total_sum=71 total_max=71");
+      expect(logs).toContainEqual(expect.stringMatching(/^\[ingest\] session claude-code \S+ read=11 queue=0 classify=23 facts=0 insert=37 total=71$/));
+      expect(logs).toContain("[ingest] tick count=1 read_sum=11 read_max=11 queue_sum=0 queue_max=0 classify_sum=23 classify_max=23 facts_sum=0 facts_max=0 insert_sum=37 insert_max=37 total_sum=71 total_max=71");
     } finally {
       clockSpy.mockRestore();
     }
