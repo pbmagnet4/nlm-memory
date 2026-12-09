@@ -1,9 +1,12 @@
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { mkdtempSync, rmSync, writeFileSync, utimesSync } from "node:fs";
+import { promises as fsPromises } from "node:fs";
+import type { Pool } from "pg";
+import { StatManyPartialFailure } from "../../../../src/ports/transcript-adapter.js";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { SqliteStorage } from "../../../../src/core/storage/sqlite-storage.js";
-import { scanOnce } from "../../../../src/core/scheduler/scan-once.js";
+import { scanOnce, scanOncePg } from "../../../../src/core/scheduler/scan-once.js";
 import type { SessionChunk, SourceStat, TranscriptAdapter } from "../../../../src/ports/transcript-adapter.js";
 
 const MIGRATIONS_DIR = resolve(__dirname, "../../../../migrations");
@@ -62,5 +65,50 @@ describe("scanOnce stat failures", () => {
     expect(logs[0]).toContain("2 source(s)");
     const rows = db.prepare("SELECT source_path FROM adapter_state WHERE adapter_name = ?").all("busy-db");
     expect(rows).toEqual([]);
+  });
+});
+
+describe("pending stat retries", () => {
+  it.each(["total", "partial", "adapter", "busy", "missing", "explicit missing"])("handles %s on SQLite and PG", async (mode) => {
+    const dir = mkdtempSync(join(tmpdir(), "nlm-pending-"));
+    const storage = SqliteStorage.create({ dbPath: join(dir, "t.db"), migrationsDir: MIGRATIONS_DIR });
+    await storage.init();
+    try {
+      for (const pg of [false, true]) {
+        const path = join(dir, "source");
+        writeFileSync(path, "x");
+        utimesSync(path, OLD / 1000, OLD / 1000);
+        const pending = new Set([path]);
+        let fail = true;
+        const adapter = new BusyStatAdapter([]);
+        if (mode === "total" || mode === "partial" || mode === "explicit missing") {
+          Object.assign(adapter, { statMany: async () => {
+            if (!fail) return new Map([[path, { mtimeMs: OLD, size: 10 }]]);
+            if (mode === "total") throw new Error("busy");
+            if (mode === "partial") throw new StatManyPartialFailure([path], new Map(), "busy");
+            return new Map([[path, null]]);
+          } });
+        } else if (mode === "adapter") {
+          Object.assign(adapter, { stat: () => { if (fail) throw new Error("busy"); return { mtimeMs: OLD, size: 10 }; } });
+        } else {
+          Object.assign(adapter, { stat: undefined });
+          if (mode === "missing") rmSync(path);
+        }
+        const spy = mode === "busy" ? vi.spyOn(fsPromises, "stat").mockRejectedValueOnce(Object.assign(new Error("busy"), { code: "EBUSY" })) : undefined;
+        const run = () => pg
+          ? scanOncePg(adapter, 15, { query: async () => ({ rows: [] }) } as unknown as Pool, Date.now(), () => {}, {}, { since: new Date(), pruneUnchangedDirs: true }, pending)
+          : scanOnce(adapter, 15, storage.sessions.rawDb(), Date.now(), () => {}, {}, { since: new Date(), pruneUnchangedDirs: true }, undefined, undefined, pending);
+        expect(await run()).toEqual([]);
+        expect(pending.has(path)).toBe(!["missing", "explicit missing"].includes(mode));
+        spy?.mockRestore();
+        if (pending.has(path)) {
+          fail = false;
+          expect((await run()).map((r) => r.chunk.sourcePath)).toContain(path);
+        }
+      }
+    } finally {
+      await storage.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });
