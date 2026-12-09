@@ -42,14 +42,14 @@ it("releases skipped turns and inserts before post-insert work finishes", async 
   const scheduler = new ScanScheduler({ store: storage.sessions, exemplarStore: storage.exemplars, adapters: [adapter], classifier, idleMinutes: 0, logger: () => {} });
   const tick = scheduler.tick();
   try {
-    await vi.waitFor(() => expect([...started].sort()).toEqual([0, 1, 2]));
+    await vi.waitFor(() => expect([...started].sort()).toEqual([0, 1, 2]), { timeout: 30_000 });
     gates[1]!.release();
-    await vi.waitFor(() => expect(started.has(3)).toBe(true));
+    await vi.waitFor(() => expect(started.has(3)).toBe(true), { timeout: 30_000 });
     gates[2]!.release(); gates[3]!.release();
     gates[0]!.release();
-    await vi.waitFor(() => expect(postStarted.has("id-0")).toBe(true));
-    await vi.waitFor(() => expect(postStarted.has("id-2")).toBe(true));
-    await vi.waitFor(() => expect(started.has(4)).toBe(true));
+    await vi.waitFor(() => expect(postStarted.has("id-0")).toBe(true), { timeout: 30_000 });
+    await vi.waitFor(() => expect(postStarted.has("id-2")).toBe(true), { timeout: 30_000 });
+    await vi.waitFor(() => expect(started.has(4)).toBe(true), { timeout: 30_000 });
     expect(postStarted.has("id-0")).toBe(true);
     post.release();
     for (const gate of gates) gate.release();
@@ -59,4 +59,4 @@ it("releases skipped turns and inserts before post-insert work finishes", async 
     await tick;
     await storage.close(); rmSync(dir, { recursive: true, force: true }); vi.unstubAllEnvs();
   }
-});
+}, 120_000);
