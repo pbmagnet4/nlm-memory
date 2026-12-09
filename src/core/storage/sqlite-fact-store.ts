@@ -130,13 +130,11 @@ export class SqliteFactStore implements FactStore {
     if (ids.length === 0) return [];
     const placeholders = ids.map(() => "?").join(",");
     const tc = tenantClause(tenantId);
-    const rows = this.db
-      .prepare<unknown[], FactRow>(
+    const rows = await this.queryReadonly<FactRow>(
         `SELECT id, kind, subject, predicate, value, source_session_id,
                 source_quote, created_at, superseded_by, confidence, retired_at, ${SOURCE_ANCHOR_COLUMNS}, ${PROPERTY_COLUMNS}
          FROM facts ${SOURCE_ANCHOR_JOIN} WHERE id IN (${placeholders}) AND ${tc.sql}`,
-      )
-      .all(...ids, tc.param);
+      [...ids, tc.param], "fact getByIds worker");
     return rows.map((r) => this.rowToFact(r));
   }
 
@@ -531,22 +529,20 @@ export class SqliteFactStore implements FactStore {
    * recorded as pending (a crash between commit and embed, or a pre-T732 drop)
    * or whose backoff has elapsed. Oldest first.
    */
-  listFactsDueForEmbedding(
+  async listFactsDueForEmbedding(
     tenantId: string,
     limit: number,
     now: Date = new Date(),
-  ): ReadonlyArray<{ id: string; subject: string; predicate: string; value: string }> {
+  ): Promise<ReadonlyArray<{ id: string; subject: string; predicate: string; value: string }>> {
     const tc = tenantClause(tenantId, "f.tenant_id");
-    return this.db
-      .prepare<[string, string, number], { id: string; subject: string; predicate: string; value: string }>(
+    return this.queryReadonly<{ id: string; subject: string; predicate: string; value: string }>(
         `SELECT f.id, f.subject, f.predicate, f.value FROM facts f
          LEFT JOIN fact_embed_pending p ON p.fact_id = f.id
          WHERE f.superseded_by IS NULL AND f.retired_at IS NULL AND ${tc.sql}
            AND f.id NOT IN (SELECT id FROM fact_embeddings_rowids)
            AND (p.fact_id IS NULL OR p.next_attempt_at <= ?)
          ORDER BY f.created_at LIMIT ?`,
-      )
-      .all(tc.param, now.toISOString(), limit);
+      [tc.param, now.toISOString(), limit], "fact listFactsDueForEmbedding worker");
   }
 
   async markSuperseded(tenantId: string, oldId: string, newId: string | null): Promise<void> {
