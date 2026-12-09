@@ -1,3 +1,4 @@
+import type { SqliteReadPool } from "@core/storage/sqlite-read-pool.js";
 import { statSync } from "node:fs";
 import { yieldToEventLoop } from "@core/util/yield-loop.js";
 import { timeSyncSlice, type SyncSliceTimingOptions } from "@core/scheduler/loop-monitor.js";
@@ -22,8 +23,8 @@ export interface CorpusStatsDeps {
   getBodyStats():
     | { bodyBytes: number; cappedBodies: number }
     | Promise<{ bodyBytes: number; cappedBodies: number }>;
-  getEntityStats(): { entities: number; hapaxEntities: number };
-  getFactStats(): { factsActive: number; factsSuperseded: number; factsRetired: number };
+  getEntityStats(): { entities: number; hapaxEntities: number } | Promise<{ entities: number; hapaxEntities: number }>;
+  getFactStats(): { factsActive: number; factsSuperseded: number; factsRetired: number } | Promise<{ factsActive: number; factsSuperseded: number; factsRetired: number }>;
   getMarkers(): number;
   getExemplars(): number;
 }
@@ -32,8 +33,8 @@ export async function computeCorpusStats(deps: CorpusStatsDeps): Promise<CorpusS
   const dbBytes = deps.getDbBytes();
   const sessions = deps.getSessions();
   const { bodyBytes, cappedBodies } = await deps.getBodyStats();
-  const { entities, hapaxEntities } = deps.getEntityStats();
-  const { factsActive, factsSuperseded, factsRetired } = deps.getFactStats();
+  const { entities, hapaxEntities } = await deps.getEntityStats();
+  const { factsActive, factsSuperseded, factsRetired } = await deps.getFactStats();
   const markers = deps.getMarkers();
   const exemplars = deps.getExemplars();
   return {
@@ -59,6 +60,7 @@ export function sqliteCorpusStatsDeps(
   db: SqliteLike,
   dbPath: string,
   timing?: SyncSliceTimingOptions,
+  readPool?: SqliteReadPool,
 ): CorpusStatsDeps {
   const seg = <R>(label: string, fn: () => R): R => timeSyncSlice("corpus-monitor", label, fn, timing ?? {});
   return {
@@ -99,6 +101,10 @@ export function sqliteCorpusStatsDeps(
       return { bodyBytes, cappedBodies };
     },
     getEntityStats() {
+      if (readPool) return readPool.query<{ entities: number; hapaxEntities: number }>(
+        `SELECT COUNT(*) AS entities, COUNT(CASE WHEN session_count = 1 THEN 1 END) AS hapaxEntities FROM entities`,
+        [], { label: "corpus entities count" },
+      ).then((rows) => rows[0]!);
       return seg("entities-count", () => {
         const row = db
           .prepare(
@@ -112,6 +118,13 @@ export function sqliteCorpusStatsDeps(
       });
     },
     getFactStats() {
+      if (readPool) return readPool.query<{ factsActive: number; factsSuperseded: number; factsRetired: number }>(
+        `SELECT
+           COUNT(CASE WHEN retired_at IS NULL AND superseded_by IS NULL THEN 1 END) AS factsActive,
+           COUNT(CASE WHEN retired_at IS NULL AND superseded_by IS NOT NULL THEN 1 END) AS factsSuperseded,
+           COUNT(CASE WHEN retired_at IS NOT NULL THEN 1 END) AS factsRetired
+         FROM facts`, [], { label: "corpus facts count" },
+      ).then((rows) => rows[0]!);
       return seg("facts-count", () => {
         const row = db
           .prepare(

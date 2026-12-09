@@ -935,7 +935,7 @@ program
         try {
           const sqliteStorage = storage as SqliteStorage;
           const rawDb = sqliteStorage.rawDb();
-          const deps = sqliteCorpusStatsDeps(rawDb, dbPath());
+          const deps = sqliteCorpusStatsDeps(rawDb, dbPath(), undefined, sqliteStorage.facts.readPool);
           const stats = await computeCorpusStats(deps);
           const thresholds = parseCorpusThresholds(process.env);
           const state = thresholdState(stats.dbBytes, thresholds);
