@@ -1,21 +1,19 @@
 # Release and capability status
 
-Status recorded 2026-10-27. The npm version badge and GitHub Releases show the current published stable package; source on main can be newer.
+Status recorded 2026-12-09. The npm version badge and GitHub Releases show the current published stable package; source on main can be newer.
 
 | Channel | Version | Availability |
 |---|---|---|
 | Published stable | 0.21.20 | `npm install -g nlm-memory`; [release](https://github.com/pbmagnet4/nlm-memory/releases/tag/v0.21.20). |
-| Source version | 0.21.21-rc.11 | `npm view nlm-memory dist-tags` lists what is available; `npm install -g nlm-memory@next` opts into the prerelease track. Not a stable-channel upgrade. |
+| Source version | 0.21.21-rc.12 | `npm view nlm-memory dist-tags` lists what is available; `npm install -g nlm-memory@next` opts into the prerelease track. Not a stable-channel upgrade. |
 
 ## Changes in the prerelease
 
-- Tenant-scoped canonical property catalogs; explicit fact corrections and session associations.
-- Session relevance from captured repository origin, including extant Git worktrees. Missing or ambiguous origin evidence abstains.
-- Property filters on session/fact/context/history recall; property-aware lifecycle and corroboration boundaries.
-- Experimental quote/entity matchers behind a separate flag, off by default. Evaluation rejected their ownership/relevance accuracy. Inference backfill refuses to run unless explicitly enabled; do not enable it for production use.
-- Fact-recall BM25 and reciprocal-rank-fusion changes, recency indexes, code-exemplar revert detection and usefulness telemetry. These changes do not establish a new answer-quality score.
-
-`NLM_PROPERTY_ASSOCIATIONS=1` opts into repository association and unresolved-fact isolation. Keep `NLM_PROPERTY_INFERENCE` (fact owners) and `NLM_SESSION_PROPERTY_INFERENCE` (entity-name session references) unset or `0`; only the session lane is under evaluation. Explicit corrections are available independently of those flags. A session's repository indicates relevance; it does not establish ownership of every fact in its transcript.
+- Ingest runs with bounded concurrency and avoids long daemon stalls. A single SQLite writer reduces database lock errors.
+- Recall and health reads run off the main event loop, improving responsiveness during background work.
+- OpenCode ingestion supports the current session schema, and transient source read failures are retried.
+- Backup retention supports off-disk copies with timeouts. Configure ingest and classifier concurrency with `NLM_INGEST_CONCURRENCY` and `NLM_CLASSIFY_MAX_INFLIGHT`; backup settings are documented in the configuration reference.
+- The new `nlm stalls` command helps diagnose responsiveness issues. SQLite uses better-sqlite3 13.2.0, and PostgreSQL migration checks have been repaired in CI.
 
 ## Upgrades and downgrades
 
