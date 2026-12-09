@@ -24,6 +24,8 @@ import { runMigrationsPg } from "../../src/core/storage/pg-migrate.js";
 import { createPgTestSchema, dropPgTestSchema } from "../helpers/pg-test-schema.js";
 import type { PgTestSchema } from "../helpers/pg-test-schema.js";
 
+import { pgMigrationVersions } from "../helpers/pg-migration-versions.js";
+
 const PG_TEST_URL = process.env["NLM_PG_TEST_URL"];
 const MIGRATIONS_DIR = join(
   fileURLToPath(new URL(".", import.meta.url)),
@@ -51,7 +53,7 @@ describe.skipIf(!PG_TEST_URL)("pg migration runner", () => {
     const { rows } = await storage.pgPool().query<{ version: number }>(
       "SELECT version FROM schema_migrations ORDER BY version",
     );
-    expect(rows.map((r) => r.version)).toEqual([1, 19, 25, 26, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49]);
+    expect(rows.map((r) => r.version)).toEqual(pgMigrationVersions(MIGRATIONS_DIR));
 
     await storage.pgPool().query(
       "INSERT INTO workstreams (id, label) VALUES ('ws_test', 'Test WS')",
@@ -90,7 +92,7 @@ describe.skipIf(!PG_TEST_URL)("pg migration runner", () => {
 
     expect(secondRun).toHaveLength(0);
     expect(after.map((r) => r.version)).toEqual(before.map((r) => r.version));
-    expect(before.map((r) => r.version)).toEqual([1, 19, 25, 26, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49]);
+    expect(before.map((r) => r.version)).toEqual(pgMigrationVersions(MIGRATIONS_DIR));
 
     await storage.close();
   });
@@ -117,7 +119,7 @@ describe.skipIf(!PG_TEST_URL)("pg migration runner", () => {
     const { rows } = await storage.pgPool().query<{ version: number }>(
       "SELECT version FROM schema_migrations ORDER BY version",
     );
-    expect(rows.map((r) => r.version)).toEqual([1, 19, 25, 26, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49]);
+    expect(rows.map((r) => r.version)).toEqual(pgMigrationVersions(MIGRATIONS_DIR));
 
     await storage.close();
   });
