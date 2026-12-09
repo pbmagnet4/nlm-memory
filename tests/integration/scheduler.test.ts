@@ -7,7 +7,7 @@
 import { mkdtempSync, rmSync, writeFileSync, utimesSync, mkdirSync, copyFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import Database from "better-sqlite3";
 import * as sqliteVec from "sqlite-vec";
 import type { SqliteSessionStore } from "../../src/core/storage/sqlite-session-store.js";
@@ -59,6 +59,38 @@ describe("ScanScheduler.tick", () => {
   afterEach(async () => {
     await storage.close();
     rmSync(tmp, { recursive: true, force: true });
+  });
+
+  it("logs session stage durations and tick aggregates", async () => {
+    let clock = 0;
+    const clockSpy = vi.spyOn(performance, "now").mockImplementation(() => clock);
+    const adapter = new ClaudeCodeAdapter({ projectsPath: projects, idleMinutes: 15 });
+    const parse = adapter.parseSession.bind(adapter);
+    vi.spyOn(adapter, "parseSession").mockImplementation(async (path) => {
+      const result = await parse(path);
+      clock += 11;
+      return result;
+    });
+    const classifier = new StubClassifier();
+    const classify = classifier.classify.bind(classifier);
+    vi.spyOn(classifier, "classify").mockImplementation(async (...args) => {
+      clock += 23;
+      return classify(...args);
+    });
+    const insert = store.insertSession.bind(store);
+    vi.spyOn(store, "insertSession").mockImplementation(async (...args) => {
+      clock += 37;
+      return insert(...args);
+    });
+    const logs: string[] = [];
+    try {
+      const scheduler = new ScanScheduler({ store, adapters: [adapter], classifier, logger: (line) => logs.push(line) });
+      await scheduler.tick();
+      expect(logs).toContainEqual(expect.stringMatching(/^\[ingest\] session claude-code \S+ read=11 classify=23 facts=0 insert=37 total=71$/));
+      expect(logs).toContain("[ingest] tick count=1 read_sum=11 read_max=11 classify_sum=23 classify_max=23 facts_sum=0 facts_max=0 insert_sum=37 insert_max=37 total_sum=71 total_max=71");
+    } finally {
+      clockSpy.mockRestore();
+    }
   });
 
   it("ingests a discovered chunk: row + markers + entity link + embedding + adapter_state", async () => {

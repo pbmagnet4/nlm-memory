@@ -153,10 +153,10 @@ describe("ScanScheduler integrity cadence and safety", () => {
       });
       await scheduler.tick();
       expect(lines.filter((l) => l.includes("[integrity] FAIL I1"))).toHaveLength(1);
-      const firstRunCount = lines.length;
+      const firstRunCount = lines.filter((line) => line.startsWith("[integrity]")).length;
       // Second tick inside the window: runner must not fire again.
       await scheduler.tick();
-      expect(lines.length).toBe(firstRunCount);
+      expect(lines.filter((line) => line.startsWith("[integrity]")).length).toBe(firstRunCount);
     } finally {
       await storage.close();
     }

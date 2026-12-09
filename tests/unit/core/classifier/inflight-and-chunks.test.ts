@@ -54,11 +54,12 @@ describe("in-flight cap", () => {
     await Promise.all([classifyLarge(BIG, f.client, { limiter: lim }), classifyLarge(BIG, f.client, { limiter: lim })]);
     expect(f.maxInflight()).toBe(1);
   });
-  it("reads NLM_CLASSIFY_MAX_INFLIGHT, default 1, ignores junk", () => {
-    expect(limiterFromEnv({}).max).toBe(1);
-    expect(limiterFromEnv({ NLM_CLASSIFY_MAX_INFLIGHT: "3" }).max).toBe(3);
-    expect(limiterFromEnv({ NLM_CLASSIFY_MAX_INFLIGHT: "0" }).max).toBe(1);
-    expect(limiterFromEnv({ NLM_CLASSIFY_MAX_INFLIGHT: "abc" }).max).toBe(1);
+  it("defaults to ingest concurrency, accepts a classifier override, and ignores junk", () => {
+    expect(limiterFromEnv({}).max).toBe(3);
+    expect(limiterFromEnv({ NLM_INGEST_CONCURRENCY: "5" }).max).toBe(5);
+    expect(limiterFromEnv({ NLM_INGEST_CONCURRENCY: "5", NLM_CLASSIFY_MAX_INFLIGHT: "2" }).max).toBe(2);
+    expect(limiterFromEnv({ NLM_CLASSIFY_MAX_INFLIGHT: "0" }).max).toBe(3);
+    expect(limiterFromEnv({ NLM_INGEST_CONCURRENCY: "5", NLM_CLASSIFY_MAX_INFLIGHT: "abc" }).max).toBe(5);
   });
 });
 
