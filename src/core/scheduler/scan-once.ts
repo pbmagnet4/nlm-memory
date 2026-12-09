@@ -52,6 +52,13 @@ export interface ScanResult {
 }
 
 export const MAX_CLASSIFY_FAILURES = 3;
+export const MAX_PENDING_PATHS = 10_000;
+
+function rememberPending(pending: Set<string> | undefined, path: string): void {
+  if (!pending || pending.has(path)) return;
+  if (pending.size >= MAX_PENDING_PATHS) pending.delete(pending.values().next().value!);
+  pending.add(path);
+}
 
 /**
  * T3331 incremental scan hint. `since` is the scheduler's high-water mark
@@ -211,7 +218,7 @@ export function scanCandidates(
 ): string[] {
   if (!incremental) return [...discovered];
   const seen = new Set(discovered);
-  const extra = [...knownPaths].filter((p) => !seen.has(p)).sort();
+  const extra = [...new Set(knownPaths)].filter((p) => !seen.has(p)).sort();
   return [...discovered, ...extra];
 }
 
@@ -273,6 +280,7 @@ export async function scanOnce(
   // as before — same SQL, same rows either way.
   pool?: SqliteReadPool,
   writer?: SqliteWriteWorker,
+  pending?: Set<string>,
 ): Promise<ReadonlyArray<ScanResult>> {
   const idleMs = idleMinutes * 60 * 1000;
   const yieldFn = pacing.yieldFn ?? yieldToEventLoop;
@@ -298,7 +306,7 @@ export async function scanOnce(
   // hide new files, but appends to known files never bump dir mtime, so those
   // are statted unconditionally). Without a hint the candidate set is exactly
   // the old one.
-  const candidates = scanCandidates(files, byPath.keys(), incremental);
+  const candidates = scanCandidates(files, [...byPath.keys(), ...(pending ?? [])], incremental);
   const statFailures = new StatFailures();
   // T3331: stat everything up front with bounded concurrency. File stat is
   // async I/O now, so this phase never holds the loop; the process loop
@@ -309,7 +317,8 @@ export async function scanOnce(
     if (shouldYield(i, batch)) await yieldFn();
     const path = candidates[i]!;
     const st = stats.get(path);
-    if (!st) continue;
+    if (!st) { pending?.delete(path); continue; }
+    if (!byPath.has(path)) rememberPending(pending, path);
     const age = now - st.mtimeMs;
     if (age < idleMs) continue;
 
@@ -317,6 +326,7 @@ export async function scanOnce(
     if (prior) {
       const sizeUnchanged = (prior.file_size ?? 0) === st.size;
       if (sizeUnchanged) {
+        pending?.delete(path);
         // File hasn't grown — skip whether clean or failed. Failures only
         // retry when the transcript file receives new content.
         continue;
@@ -336,6 +346,7 @@ export async function scanOnce(
     if (!chunk) {
       if (writer) await writer.call<void>("adapterState", "recordSkipped", [adapter.name, path, st.size]);
       else recordSkipped(db, adapter.name, path, st.size);
+      pending?.delete(path);
       recordIngestProgress();
       continue;
     }
@@ -398,6 +409,7 @@ export async function scanOncePg(
   log: (msg: string) => void = console.error,
   pacing: ScanPacing = DEFAULT_SCAN_PACING,
   incremental?: ScanIncremental,
+  pending?: Set<string>,
 ): Promise<ScanResult[]> {
   const idleMs = idleMinutes * 60 * 1000;
   const stateRows = await pool.query<{
@@ -426,7 +438,7 @@ export async function scanOncePg(
   const pgOpts = discoverOptions(incremental);
   const discovered = pgOpts === undefined ? await adapter.discover() : await adapter.discover(pgOpts);
   // T3331: same union as the SQLite path — see scanOnce.
-  const paths = scanCandidates(discovered, stateMap.keys(), incremental);
+  const paths = scanCandidates(discovered, [...stateMap.keys(), ...(pending ?? [])], incremental);
   const results: ScanResult[] = [];
   const statFailures = new StatFailures();
   const yieldFn = pacing.yieldFn ?? yieldToEventLoop;
@@ -438,14 +450,15 @@ export async function scanOncePg(
     // Bug 1 fix: mtime gate — skip files still being written
     const sourcePath = paths[i]!;
     const st = pgStats.get(sourcePath);
-    if (!st) continue;
+    if (!st) { pending?.delete(sourcePath); continue; }
+    if (!stateMap.has(sourcePath)) rememberPending(pending, sourcePath);
     if (now - st.mtimeMs < idleMs) continue;
 
     const state = stateMap.get(sourcePath);
 
     // Bug 2 fix: skip unchanged files for ALL paths, not just failure-ceiling paths
     if (state?.fileSize !== undefined && state.fileSize !== null) {
-      if (st.size === state.fileSize) continue;
+      if (st.size === state.fileSize) { pending?.delete(sourcePath); continue; }
     }
 
     if (state && state.failureCount >= MAX_CLASSIFY_FAILURES) {
@@ -463,6 +476,7 @@ export async function scanOncePg(
     const chunk = parsed.chunk;
     if (!chunk) {
       await recordSkippedPg(pool, adapter.name, sourcePath, st.size);
+      pending?.delete(sourcePath);
       recordIngestProgress();
       continue;
     }

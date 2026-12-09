@@ -268,6 +268,7 @@ export class ScanScheduler {
    * full scan, which also heals anything appended while the daemon was down.
    */
   private readonly scanHighWater = new Map<string, number>();
+  private readonly pendingPaths = new Map<string, Set<string>>();
   /** Ticks completed (drives the periodic full scan). */
   private tickCount = 0;
   private timer: NodeJS.Timeout | null = null;
@@ -520,6 +521,11 @@ export class ScanScheduler {
     const pending: Array<{ adapter: TranscriptAdapter; item: Awaited<ReturnType<typeof scanOnce>>[number] }> = [];
     for (const adapter of this.opts.adapters) {
       let results;
+      let paths = this.pendingPaths.get(adapter.name);
+      if (!paths) {
+        paths = new Set();
+        this.pendingPaths.set(adapter.name, paths);
+      }
       try {
         // T3331: first tick per adapter is a full scan (no watermark yet);
         // later ticks prune untouched directories. The window reaches back
@@ -533,8 +539,8 @@ export class ScanScheduler {
             pruneUnchangedDirs: true,
           };
         results = await this.timed(`scan:${adapter.name}`, () => _pgPool
-          ? scanOncePg(adapter, this.opts.idleMinutes, _pgPool, Date.now(), this.opts.logger, this.scanPacing, incremental)
-          : scanOnce(adapter, this.opts.idleMinutes, sqliteDb!, Date.now(), this.opts.logger, this.scanPacing, incremental, readPool, writer));
+          ? scanOncePg(adapter, this.opts.idleMinutes, _pgPool, Date.now(), this.opts.logger, this.scanPacing, incremental, paths)
+          : scanOnce(adapter, this.opts.idleMinutes, sqliteDb!, Date.now(), this.opts.logger, this.scanPacing, incremental, readPool, writer, paths));
         this.scanHighWater.set(adapter.name, Date.now());
       } catch (e) {
         this.opts.logger(
@@ -569,6 +575,7 @@ export class ScanScheduler {
               else recordClassified(sqliteDb!, adapter.name, chunk.sourcePath, chunk.id, fileSize);
             }
             recordIngestProgress();
+            this.pendingPaths.get(adapter.name)?.delete(chunk.sourcePath);
             deferred += 1;
             return;
           }
@@ -624,6 +631,7 @@ export class ScanScheduler {
                   .get(adapter.name, chunk.sourcePath)?.failure_count ?? 1;
               }
               const ceiling = count >= MAX_CLASSIFY_FAILURES ? ` (failure ${count}/${MAX_CLASSIFY_FAILURES} — will skip until file grows)` : ` (failure ${count}/${MAX_CLASSIFY_FAILURES})`;
+              this.pendingPaths.get(adapter.name)?.delete(chunk.sourcePath);
               this.opts.logger(`[scheduler] classifier ${reason} for ${chunk.id}${ceiling}`);
               return;
             } finally {
@@ -641,6 +649,7 @@ export class ScanScheduler {
               else recordSkipped(sqliteDb!, adapter.name, chunk.sourcePath, fileSize);
             }
             recordIngestProgress();
+            this.pendingPaths.get(adapter.name)?.delete(chunk.sourcePath);
             this.opts.logger(
               `[scheduler] low-confidence (${classification.confidence} < ${this.opts.confidenceFloor}) for ${chunk.id} - skipping until file grows`,
             );
@@ -726,6 +735,7 @@ export class ScanScheduler {
               release();
             }
             recordIngestProgress();
+            this.pendingPaths.get(adapter.name)?.delete(chunk.sourcePath);
             inserted += 1;
             this.deferrals.delete(stateKey);
             if (!gated) this.classifiedHash.set(stateKey, hash);
@@ -778,6 +788,7 @@ export class ScanScheduler {
             this.opts.logger(
               `[scheduler] storage error for ${chunk.id}: ${e instanceof Error ? e.message : String(e)}`,
             );
+            this.pendingPaths.get(adapter.name)?.delete(chunk.sourcePath);
           }
         } catch (e) {
           storageFailures += 1;

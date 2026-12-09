@@ -20,7 +20,9 @@ import {
   recordClassified,
   recordFailed,
   scanOnce,
+  MAX_PENDING_PATHS,
 } from "../../../../src/core/scheduler/scan-once.js";
+import type { TranscriptAdapter } from "../../../../src/ports/transcript-adapter.js";
 
 const MIGRATIONS = resolve(__dirname, "../../../../migrations");
 const FIXTURES = resolve(__dirname, "../../../fixtures/claude_code");
@@ -156,6 +158,76 @@ describe("scanOnce incremental union", () => {
     });
     const key = (r: { chunk: { id: string }; resumed: boolean }) => [r.chunk.id, r.resumed];
     expect(incr.map(key).sort()).toEqual(full.map(key).sort());
+  });
+
+  it("revisits a previously active file in a pruned directory until processed", async () => {
+    const path = join(projects, "oldproj", "active.jsonl");
+    copyFileSync(join(FIXTURES, "short_session.jsonl"), path);
+    age(join(projects, "oldproj"), 2 * 3_600_000);
+    const adapter = new ClaudeCodeAdapter({ projectsPath: projects });
+    const db = storage.sessions.rawDb();
+    const pending = new Set<string>();
+    const now = Date.now();
+    await scanOnce(adapter, IDLE_MINUTES, db, now, () => {}, {}, undefined, undefined, undefined, pending);
+    expect(pending.has(path)).toBe(true);
+    const results = await scanOnce(adapter, IDLE_MINUTES, db, now + 16 * 60_000, () => {}, {}, {
+      since: SINCE(), pruneUnchangedDirs: true,
+    }, undefined, undefined, pending);
+    const result = results.find((r) => r.chunk.sourcePath === path);
+    expect(result).toBeDefined();
+    recordClassified(db, adapter.name, path, result!.chunk.id, result!.fileSize);
+    await scanOnce(adapter, IDLE_MINUTES, db, now + 16 * 60_000, () => {}, {}, {
+      since: SINCE(), pruneUnchangedDirs: true,
+    }, undefined, undefined, pending);
+    expect(pending.has(path)).toBe(false);
+  });
+
+  it.each(["muse", "codex"] as const)("revisits a late-idle %s session in a pruned date directory", async (runtime) => {
+    const sessions = join(tmp, "sessions");
+    const day = join(sessions, "2026", "12", "07");
+    const dir = runtime === "muse" ? join(day, "session-id") : day;
+    mkdirSync(dir, { recursive: true });
+    const path = join(dir, runtime === "muse" ? "session.jsonl" : "rollout-2026-12-07T00-00-00-00000000-0000-0000-0000-000000000000.jsonl");
+    copyFileSync(runtime === "muse" ? resolve(__dirname, "../../../fixtures/muse/short-successful.jsonl") : resolve(__dirname, "../../../fixtures/codex/short.jsonl"), path);
+    for (const p of [join(sessions, "2026"), join(sessions, "2026", "12"), day, dir]) age(p, 2 * 3_600_000);
+    const adapter = runtime === "muse" ? new MuseAdapter({ sessionsPath: sessions }) : new CodexAdapter({ sessionsPath: sessions });
+    const pending = new Set<string>();
+    const now = Date.now();
+    const db = storage.sessions.rawDb();
+    await scanOnce(adapter, IDLE_MINUTES, db, now, () => {}, {}, undefined, undefined, undefined, pending);
+    expect(pending.has(path)).toBe(true);
+    const results = await scanOnce(adapter, IDLE_MINUTES, db, now + 16 * 60_000, () => {}, {}, { since: SINCE(), pruneUnchangedDirs: true }, undefined, undefined, pending);
+    expect(results.map((r) => r.chunk.sourcePath)).toContain(path);
+  });
+
+  it("forgets a deleted pending file without logging errors", async () => {
+    const path = join(projects, "oldproj", "active.jsonl");
+    copyFileSync(join(FIXTURES, "short_session.jsonl"), path);
+    const adapter = new ClaudeCodeAdapter({ projectsPath: projects });
+    const pending = new Set<string>();
+    const logs: string[] = [];
+    const db = storage.sessions.rawDb();
+    await scanOnce(adapter, IDLE_MINUTES, db, Date.now(), (m) => logs.push(m), {}, undefined, undefined, undefined, pending);
+    expect(pending.has(path)).toBe(true);
+    rmSync(path);
+    age(join(projects, "oldproj"), 2 * 3_600_000);
+    await scanOnce(adapter, IDLE_MINUTES, db, Date.now(), (m) => logs.push(m), {}, { since: SINCE(), pruneUnchangedDirs: true }, undefined, undefined, pending);
+    expect(pending.has(path)).toBe(false);
+    expect(logs).toEqual([]);
+  });
+
+  it("evicts the oldest pending path at the bound", async () => {
+    const paths = Array.from({ length: MAX_PENDING_PATHS + 1 }, (_, i) => `source-${i}`);
+    const adapter = {
+      name: "bounded-test",
+      discover: async () => paths,
+      stat: () => ({ mtimeMs: Date.now(), size: 1 }),
+    } as unknown as TranscriptAdapter;
+    const pending = new Set<string>();
+    await scanOnce(adapter, IDLE_MINUTES, storage.sessions.rawDb(), Date.now(), () => {}, {}, undefined, undefined, undefined, pending);
+    expect(pending.size).toBe(MAX_PENDING_PATHS);
+    expect(pending.has(paths[0]!)).toBe(false);
+    expect(pending.has(paths[MAX_PENDING_PATHS]!)).toBe(true);
   });
 });
 
