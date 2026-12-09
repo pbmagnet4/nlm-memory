@@ -231,12 +231,15 @@ function copySettings(s: DreamSettings): DreamSettings {
   };
 }
 
-/** Current values, seeded from the process env at module load. */
-let current: DreamSettings = dreamSettingsFromEnv(process.env);
+let current: DreamSettings | undefined;
+
+function currentSettings(): DreamSettings {
+  return current ??= dreamSettingsFromEnv(process.env);
+}
 
 /** Snapshot of the current settings (mutating the copy changes nothing). */
 export function getDreamSettings(): DreamSettings {
-  return copySettings(current);
+  return copySettings(currentSettings());
 }
 
 /** Re-seed the current values from an env source (default process.env),
@@ -369,6 +372,7 @@ function validatePatch(patch: unknown, gate: ContradictionApplyGate): {
  */
 export function updateDreamSettings(patch: unknown, gate: ContradictionApplyGate = CONTRADICTION_APPLY_GATE): DreamSettings {
   const valid = validatePatch(patch, gate);
+  const current = currentSettings();
   if (valid.model !== undefined) current.model = valid.model;
   if (valid.contradiction) Object.assign(current.contradiction, valid.contradiction);
   if (valid.dedup) Object.assign(current.dedup, valid.dedup);

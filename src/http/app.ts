@@ -159,7 +159,7 @@ import {
 } from "@core/embedding/embedder-settings-service.js";
 import { withActiveJob } from "@core/scheduler/loop-monitor.js";
 
-const HERMES_RELATIVE_FLOOR = parseRelativeFloor(process.env["NLM_RECALL_REL_FLOOR"], 0.9);
+const hermesRelativeFloor = () => parseRelativeFloor(process.env["NLM_RECALL_REL_FLOOR"], 0.9);
 
 export interface HttpDeps {
   readonly nxtosSessionStarts?: NxtosSessionStartStore;
@@ -1272,7 +1272,7 @@ function registerHermesAgentHookRoutes(app: Hono<AppEnv>, deps: HttpDeps): void 
         matchScore: r.matchScore,
       }));
       const surfaced = loadSurfaced(tenantId, sessionId);
-      const selected = selectHits({ hits, surfaced, scoreThreshold: 0, relativeFloor: HERMES_RELATIVE_FLOOR, perFireCap: 3, perConversationCap: 10 });
+      const selected = selectHits({ hits, surfaced, scoreThreshold: 0, relativeFloor: hermesRelativeFloor(), perFireCap: 3, perConversationCap: 10 });
       if (
         selected.length === 0 &&
         (result.relatedFacts ?? []).length === 0 &&
