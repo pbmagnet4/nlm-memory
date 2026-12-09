@@ -11,7 +11,10 @@ import type { RelatedExemplar } from "@shared/types.js";
 import { laneHealth } from "@core/health/embedding-lane-state.js";
 
 const DEFAULT_K = 2;
-const defaultMaxDistance = () => Number(process.env["NLM_EXEMPLAR_RECALL_MAX_DISTANCE"] ?? "1.0");
+const defaultMaxDistance = () => {
+  const value = Number(process.env["NLM_EXEMPLAR_RECALL_MAX_DISTANCE"] ?? "1.0");
+  return Number.isFinite(value) && value >= 0 ? value : 1.0;
+};
 
 export async function pickRelatedExemplars(
   tenantId: string,

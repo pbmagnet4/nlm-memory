@@ -3466,13 +3466,13 @@ program
 program
   .command("digest")
   .description("Compose a daily-activity digest from the running daemon (optionally post to Telegram)")
-  .option("-p, --port <n>", "daemon port", (v) => Number.parseInt(v, 10), Number.parseInt(process.env["NLM_PORT"] ?? DEFAULT_NLM_PORT, 10))
+  .option("-p, --port <n>", "daemon port", (v) => Number.parseInt(v, 10))
   .option("--telegram", "post to Telegram instead of printing to stdout (requires TELEGRAM_BOT_TOKEN + TELEGRAM_CHAT_ID)")
   .action(async (opts) => {
     autoloadEnv();
     try {
       const result = await runDigest({
-        port: opts.port as number,
+        port: (opts.port as number | undefined) ?? Number.parseInt(process.env["NLM_PORT"] ?? DEFAULT_NLM_PORT, 10),
         telegram: opts.telegram === true,
       });
       if (!result.daemonReachable) {

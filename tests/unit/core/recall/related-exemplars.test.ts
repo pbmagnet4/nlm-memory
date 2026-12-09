@@ -61,6 +61,18 @@ describe("pickRelatedExemplars", () => {
     expect(out[0]).toEqual({ id: "a", outcome: "pass", lang: "ts", repo: "/r", taskContext: "throttle helper", distance: 0.2 });
   });
 
+  it.each(["invalid", "Infinity", "-1"])("defaults invalid distance %s to 1.0", async (value) => {
+    const previous = process.env["NLM_EXEMPLAR_RECALL_MAX_DISTANCE"];
+    process.env["NLM_EXEMPLAR_RECALL_MAX_DISTANCE"] = value;
+    try {
+      const out = await pickRelatedExemplars("team_local", "q", storeReturning([hit({ id: "near", distance: 0.5 }), hit({ id: "far", distance: 1.5 })]), embedder, "scope");
+      expect(out.map(e => e.id)).toEqual(["near"]);
+    } finally {
+      if (previous === undefined) delete process.env["NLM_EXEMPLAR_RECALL_MAX_DISTANCE"];
+      else process.env["NLM_EXEMPLAR_RECALL_MAX_DISTANCE"] = previous;
+    }
+  });
+
   it("drops hits beyond maxDistance", async () => {
     const store = storeReturning([
       hit({ id: "near", distance: 0.3 }),
