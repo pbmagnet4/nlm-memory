@@ -113,12 +113,12 @@ class StatFailures {
   private count = 0;
   private first = "";
 
-  stat(adapter: TranscriptAdapter, source: string): SourceStat | null {
+  stat(adapter: TranscriptAdapter, source: string): SourceStat | null | undefined {
     try {
       return statSource(adapter, source);
     } catch (e) {
       if (this.count++ === 0) this.first = e instanceof Error ? e.message : String(e);
-      return null;
+      return undefined;
     }
   }
 
@@ -151,12 +151,12 @@ async function statOne(
   adapter: TranscriptAdapter,
   failures: StatFailures,
   path: string,
-): Promise<SourceStat | null> {
-  if (adapter.stat) return failures.stat(adapter, path);
+): Promise<SourceStat | null | undefined> {
+  if (adapter.stat) return failures.stat(adapter, path) ?? undefined;
   try {
     return await fsPromises.stat(path);
-  } catch {
-    return null;
+  } catch (e) {
+    return (e as NodeJS.ErrnoException).code === "ENOENT" ? null : undefined;
   }
 }
 
@@ -169,7 +169,7 @@ async function statCandidates(
   adapter: TranscriptAdapter,
   failures: StatFailures,
   candidates: ReadonlyArray<string>,
-): Promise<Map<string, SourceStat>> {
+): Promise<Map<string, SourceStat | null>> {
   // T3358: adapters with a batched statMany do one off-loop round-trip for
   // the whole candidate set; a throw skips every candidate this tick (they
   // are retried on the next tick, like a busy-DB skip).
@@ -188,20 +188,20 @@ async function statCandidates(
         return new Map();
       }
     }
-    const out = new Map<string, SourceStat>();
+    const out = new Map<string, SourceStat | null>();
     for (const p of candidates) {
       const st = stats.get(p);
-      if (st) out.set(p, st);
+      if (st !== undefined) out.set(p, st);
     }
     return out;
   }
-  const out = new Map<string, SourceStat>();
+  const out = new Map<string, SourceStat | null>();
   for (let i = 0; i < candidates.length; i += STAT_CONCURRENCY) {
     const slice = candidates.slice(i, i + STAT_CONCURRENCY);
     const stats = await Promise.all(slice.map((p) => statOne(adapter, failures, p)));
     for (let j = 0; j < slice.length; j++) {
       const st = stats[j];
-      if (st) out.set(slice[j]!, st);
+      if (st !== undefined) out.set(slice[j]!, st);
     }
   }
   return out;
@@ -317,7 +317,7 @@ export async function scanOnce(
     if (shouldYield(i, batch)) await yieldFn();
     const path = candidates[i]!;
     const st = stats.get(path);
-    if (!st) { pending?.delete(path); continue; }
+    if (!st) { if (st === null) pending?.delete(path); continue; }
     if (!byPath.has(path)) rememberPending(pending, path);
     const age = now - st.mtimeMs;
     if (age < idleMs) continue;
@@ -450,7 +450,7 @@ export async function scanOncePg(
     // Bug 1 fix: mtime gate — skip files still being written
     const sourcePath = paths[i]!;
     const st = pgStats.get(sourcePath);
-    if (!st) { pending?.delete(sourcePath); continue; }
+    if (!st) { if (st === null) pending?.delete(sourcePath); continue; }
     if (!stateMap.has(sourcePath)) rememberPending(pending, sourcePath);
     if (now - st.mtimeMs < idleMs) continue;
 
