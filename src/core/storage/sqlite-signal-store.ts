@@ -58,6 +58,7 @@ export class SqliteSignalStore implements SignalStore {
 
   async insertMany(tenantId: string, signals: ReadonlyArray<Signal>): Promise<void> {
     if (signals.length === 0) return;
+    if (this.writeWorker) return this.writeWorker.call<void>("signals", "insertMany", [tenantId, signals]);
     const stmt = this.insertStmt();
     const txn = this.db.transaction((rows: ReadonlyArray<SignalRow & { tenant_id: string }>) => {
       for (const row of rows) stmt.run(row);
@@ -102,6 +103,7 @@ export class SqliteSignalStore implements SignalStore {
   }
 
   async pruneOlderThan(tenantId: string, olderThanTs: string): Promise<number> {
+    if (this.writeWorker) return this.writeWorker.call<number>("signals", "pruneOlderThan", [tenantId, olderThanTs]);
     const tc = tenantClause(tenantId);
     const stale = (
       this.db.prepare(`SELECT COUNT(*) AS n FROM signals WHERE ts < ? AND ${tc.sql}`).get(olderThanTs, tc.param) as { n: number }

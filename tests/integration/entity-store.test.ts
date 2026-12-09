@@ -1,3 +1,4 @@
+import { withMainWrites } from "../helpers/with-main-writes.js";
 /**
  * SqliteStorage adapter: EntityStore contract + ingest-side variant lookup.
  */
@@ -40,12 +41,14 @@ const harness: EntityStoreContractHarness = {
   },
 
   async seedSession(storage: Storage, sessionId: string, startedAt: string): Promise<void> {
+    await withMainWrites(storage as SqliteStorage, () => {
     const db = (storage as SqliteStorage).rawDb();
     db.prepare(
       `INSERT OR IGNORE INTO sessions
          (id, runtime, runtime_session_id, started_at, label, summary, body, status, transcript_kind)
        VALUES (?, 'test', ?, ?, 'lbl', 'sum', '', 'closed', 'claude-code-jsonl')`,
     ).run(sessionId, sessionId, startedAt);
+    });
   },
 
   async seedEntity(
@@ -53,6 +56,7 @@ const harness: EntityStoreContractHarness = {
     canonical: string,
     opts: { sessionIds?: string[]; firstSeen?: string; lastSeen?: string; status?: string },
   ): Promise<void> {
+    await withMainWrites(storage as SqliteStorage, () => {
     const db = (storage as SqliteStorage).rawDb();
     const status = opts.status ?? "candidate";
     const firstSeen = opts.firstSeen ?? opts.sessionIds?.[0] ?? null;
@@ -71,13 +75,16 @@ const harness: EntityStoreContractHarness = {
     db.prepare(
       "UPDATE entities SET session_count = ? WHERE canonical = ?",
     ).run(count, canonical);
+    });
   },
 
   async seedVariant(storage: Storage, variant: string, canonical: string): Promise<void> {
+    await withMainWrites(storage as SqliteStorage, () => {
     const db = (storage as SqliteStorage).rawDb();
     db.prepare(
       "INSERT OR IGNORE INTO entity_variants (variant, canonical) VALUES (?, ?)",
     ).run(variant, canonical);
+    });
   },
 
   async getEntityRow(storage: Storage, canonical: string) {

@@ -1,3 +1,4 @@
+import type { SqliteWriteWorker } from "../storage/sqlite-write-worker.js";
 /**
  * ProviderRegistry — CRUD over the `providers` table.
  *
@@ -131,6 +132,7 @@ export interface ProviderRegistryPort {
 }
 
 export class ProviderRegistry implements ProviderRegistryPort {
+  writeWorker?: SqliteWriteWorker | undefined;
   constructor(private readonly db: Database.Database) {}
 
   async list(tenantId: string): Promise<ProviderRow[]> {
@@ -171,6 +173,7 @@ export class ProviderRegistry implements ProviderRegistryPort {
   }
 
   async insert(tenantId: string, input: ProviderInsert): Promise<ProviderRow> {
+    if (this.writeWorker) return this.writeWorker.call<Awaited<ReturnType<ProviderRegistry["insert"]>>>("providers", "insert", [tenantId, input]);
     const baseUrl = input.baseUrl ?? DEFAULT_BASE_URLS[input.kind];
     const defaultModel = input.defaultModel ?? DEFAULT_MODELS[input.kind];
     const result = this.db.prepare(`
@@ -192,6 +195,7 @@ export class ProviderRegistry implements ProviderRegistryPort {
   }
 
   async update(tenantId: string, id: number, patch: ProviderUpdate): Promise<ProviderRow | null> {
+    if (this.writeWorker) return this.writeWorker.call<Awaited<ReturnType<ProviderRegistry["update"]>>>("providers", "update", [tenantId, id, patch]);
     const fields: string[] = [];
     const params: unknown[] = [];
     if (patch.name !== undefined) { fields.push("name = ?"); params.push(patch.name); }
@@ -207,6 +211,7 @@ export class ProviderRegistry implements ProviderRegistryPort {
   }
 
   async delete(tenantId: string, id: number): Promise<boolean> {
+    if (this.writeWorker) return this.writeWorker.call<Awaited<ReturnType<ProviderRegistry["delete"]>>>("providers", "delete", [tenantId, id]);
     const tc = tenantClause(tenantId);
     const result = this.db.prepare(`DELETE FROM providers WHERE id = ? AND ${tc.sql}`).run(id, tc.param);
     return result.changes > 0;
@@ -219,6 +224,7 @@ export class ProviderRegistry implements ProviderRegistryPort {
    * not on ProviderRegistryPort (see the port's doc comment).
    */
   async seedDefaults(tenantId: string): Promise<void> {
+    if (this.writeWorker) return this.writeWorker.call<Awaited<ReturnType<ProviderRegistry["seedDefaults"]>>>("providers", "seedDefaults", [tenantId]);
     const tc = tenantClause(tenantId);
     const count = this.db.prepare<unknown[], { c: number }>(`SELECT COUNT(*) AS c FROM providers WHERE ${tc.sql}`).get(tc.param);
     if ((count?.c ?? 0) > 0) return;

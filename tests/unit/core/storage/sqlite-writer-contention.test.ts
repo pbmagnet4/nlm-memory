@@ -7,7 +7,7 @@
  * Proves: an MCP write tool (supersede_fact -> factStore.retire) issued
  * while a slow writer insert holds the write lock succeeds, the loop stays
  * responsive while both are queued, and an UNWIRED write under the same lock
- * fails fast with SQLITE_BUSY (the before/after of this change).
+ * fails fast under the query-only guard.
  */
 
 import Database from "better-sqlite3";
@@ -56,7 +56,7 @@ describe("T3401 writer contention: user-facing writes route through the writer",
     tmp = mkdtempSync(join(tmpdir(), "nlm-writer-contention-"));
     origSupersedenceLog = process.env["NLM_SUPERSEDENCE_LOG"];
     process.env["NLM_SUPERSEDENCE_LOG"] = join(tmp, "supersedence-log.jsonl");
-    storage = SqliteStorage.create({ dbPath: join(tmp, "c.sqlite"), migrationsDir: MIGRATIONS_DIR });
+    storage = SqliteStorage.create({ dbPath: join(tmp, "c.sqlite"), migrationsDir: MIGRATIONS_DIR, singleWriterGuard: true });
     await storage.init();
   });
 
@@ -70,12 +70,15 @@ describe("T3401 writer contention: user-facing writes route through the writer",
   it("an MCP write issued while the writer holds the lock succeeds without blocking the loop", async () => {
     await storage.sessions.insertSession("team_local", makeRecord("contend_seed"));
     const fact = makeFact({ id: "contend_f1", sourceSessionId: "contend_seed" });
-    await storage.facts.insert("team_local", fact);
+    const fixtureDb = new Database(join(tmp, "c.sqlite"));
+    await new SqliteFactStore(fixtureDb).insert("team_local", fact);
+    fixtureDb.close();
 
-    // Hold the write lock from the test (RESERVED on the main connection).
+    // Hold the write lock from a separate connection.
     // The writer's insert blocks in its busy_timeout; the routed MCP write
     // queues behind it instead of failing with SQLITE_BUSY.
-    storage.sessions.rawDb().exec("BEGIN IMMEDIATE");
+    const holder = new Database(join(tmp, "c.sqlite"));
+    holder.exec("BEGIN IMMEDIATE");
     const insertP = storage.sessions.insertSession("team_local", makeRecord("contend_s"), null, null, {
       factStore: storage.facts,
       facts: [makeFact({ id: "contend_f2", sourceSessionId: "contend_s" })],
@@ -97,25 +100,27 @@ describe("T3401 writer contention: user-facing writes route through the writer",
       });
     });
 
-    storage.sessions.rawDb().exec("ROLLBACK");
+    holder.exec("ROLLBACK");
+    holder.close();
     await insertP;
     const result = await toolP;
     expect(result.isError).toBeFalsy();
     expect((await storage.facts.getById("team_local", fact.id))?.retiredAt).not.toBeNull();
   });
 
-  it("the same lock makes an unwired main-connection write fail fast with SQLITE_BUSY", async () => {
+  it("the guard makes an unwired main-connection write fail fast", async () => {
     await storage.sessions.insertSession("team_local", makeRecord("contend_seed3"));
     const fact = makeFact({ id: "contend_f3", sourceSessionId: "contend_seed3" });
-    await storage.facts.insert("team_local", fact);
+    const fixtureDb = new Database(join(tmp, "c.sqlite"));
+    await new SqliteFactStore(fixtureDb).insert("team_local", fact);
+    fixtureDb.close();
     const unwired = new SqliteFactStore(storage.sessions.rawDb());
 
-    // A second connection holding RESERVED: the main-connection write fails
-    // fast instead of waiting (no busy_timeout on the main connection).
+    // A second connection holds RESERVED; the guard rejects the main write.
     const holder = new Database(join(tmp, "c.sqlite"));
     holder.exec("BEGIN IMMEDIATE");
     try {
-      await expect(unwired.retire("team_local", fact.id)).rejects.toThrow(/database is locked|SQLITE_BUSY/);
+      await expect(unwired.retire("team_local", fact.id)).rejects.toThrow(/readonly database/);
     } finally {
       holder.exec("ROLLBACK");
       holder.close();

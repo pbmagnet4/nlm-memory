@@ -1,3 +1,4 @@
+import { withMainWrites } from "../helpers/with-main-writes.js";
 /**
  * SqliteStorage adapter — WritingSampleStore contract (T2438 piece A).
  *
@@ -41,7 +42,7 @@ const harness: WritingSampleStoreContractHarness = {
     rmSync(dirs.get(storage)!, { recursive: true, force: true });
   },
   async ensureTeam(storage, teamId) {
-    (storage as SqliteStorage).rawDb().prepare("INSERT OR IGNORE INTO teams (id, name) VALUES (?, ?)").run(teamId, teamId);
+    await withMainWrites(storage as SqliteStorage, () => { (storage as SqliteStorage).rawDb().prepare("INSERT OR IGNORE INTO teams (id, name) VALUES (?, ?)").run(teamId, teamId); });
   },
   async rawSample(storage, id) {
     return (storage as SqliteStorage).rawDb()

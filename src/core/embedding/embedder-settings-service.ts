@@ -153,20 +153,20 @@ function tunedJson<T>(t: { value: T; source: string }): { value: T; source: stri
   return { value: t.value, source: t.source };
 }
 
-function describeLane(
+async function describeLane(
   deps: EmbedderSettingsDeps,
   lane: EmbeddingLane,
   s: EmbedderLaneSettings,
   dim: number | null,
-): Record<string, unknown> {
+): Promise<Record<string, unknown>> {
   const stored = deps.config.getLane(lane);
   let reconcile: LaneReconcile = "unknown";
   if (dim !== null) {
-    reconcile = reconcileLane(
+    reconcile = (await reconcileLane(
       deps.config,
       { lane, provider: s.provider.value, model: s.model.value, dim },
       new Date().toISOString(),
-    ).state;
+    )).state;
   }
   return {
     lane,
@@ -282,11 +282,11 @@ export async function saveEmbedderSettings(deps: EmbedderSettingsDeps, p: LanePa
     }
     await persistAndSwap(deps, p.lane, update, values);
     deps.jobs.start(p.lane === "code" ? ["--exemplars"] : [], laneEnv(p.lane, values));
-    return { status: 202, body: { lane: describeLane(deps, p.lane, next, probed.dim), rebuild_job: rebuildJob(deps), ...detail } };
+    return { status: 202, body: { lane: await describeLane(deps, p.lane, next, probed.dim), rebuild_job: rebuildJob(deps), ...detail } };
   }
 
   await persistAndSwap(deps, p.lane, update, values);
-  return { status: 200, body: { lane: describeLane(deps, p.lane, next, probed.dim) } };
+  return { status: 200, body: { lane: await describeLane(deps, p.lane, next, probed.dim) } };
 }
 
 async function persistAndSwap(

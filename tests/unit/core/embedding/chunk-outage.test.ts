@@ -156,3 +156,28 @@ describe("half-open probe on store throw (review T3333-round2-1)", () => {
     expect(breaker.allow()).toBe(true);
   });
 });
+
+describe("chunk sweep contention accounting", () => {
+  it("treats provider lock text as a provider failure", async () => {
+    const store = fakeStore(["s1"], null);
+    const report = await sweepChunkEmbeddings({ store, embedder: { embed: async () => { throw new Error("database is locked"); } } as never, breaker: createChunkOutageBreaker() });
+    expect(report.failed).toBe(1);
+    expect(store.attempts.get("s1")).toBe(1);
+  });
+
+  it("counts a failed persistence as a single deferral", async () => {
+    const store = fakeStore(["s1"], null);
+    store.markChunkEmbedPending = async () => { throw new Error("database is locked"); };
+    const report = await sweepChunkEmbeddings({ store, embedder: { embed: async () => { throw badInput400(); } } as never, breaker: createChunkOutageBreaker() });
+    expect(report.failed).toBe(0);
+    expect(report.deferred).toBe(1);
+  });
+
+  it("does not double count a deferred outage on persistence contention", async () => {
+    const store = fakeStore(["s1"], null);
+    store.deferChunkEmbedPending = async () => { throw new Error("database is locked"); };
+    const report = await sweepChunkEmbeddings({ store, embedder: { embed: async () => { throw outage500(); } } as never, breaker: createChunkOutageBreaker() });
+    expect(report.failed).toBe(0);
+    expect(report.deferred).toBe(1);
+  });
+});

@@ -47,7 +47,7 @@ async function setup(opts: { dim?: number; env?: Record<string, string>; stored?
   await storage.init();
   const env = opts.env ?? PROD_ENV;
   if (opts.stored) {
-    storage.embeddingConfig.upsertLane({ lane: opts.stored.lane, provider: "openai", model: opts.stored.model ?? PROD_MODEL, dim: opts.stored.dim }, "2026-10-27T00:00:00Z");
+    await storage.embeddingConfig.upsertLane({ lane: opts.stored.lane, provider: "openai", model: opts.stored.model ?? PROD_MODEL, dim: opts.stored.dim }, "2026-10-27T00:00:00Z");
   }
   const calls: Call[] = [];
   const fetchImpl = fakeFetch(opts.dim ?? 768, calls);

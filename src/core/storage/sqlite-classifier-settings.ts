@@ -1,3 +1,4 @@
+import type { SqliteWriteWorker } from "./sqlite-write-worker.js";
 import type Database from "better-sqlite3";
 import {
   applySettingsUpdate,
@@ -14,6 +15,7 @@ interface SettingsRow {
 }
 
 export class SqliteClassifierSettingsStore implements ClassifierSettingsStore {
+  writeWorker?: SqliteWriteWorker | undefined;
   constructor(private readonly db: Database.Database) {}
 
   async get(): Promise<StoredClassifierSettings> {
@@ -26,6 +28,7 @@ export class SqliteClassifierSettingsStore implements ClassifierSettingsStore {
   }
 
   async update(patch: ClassifierSettingsUpdate): Promise<StoredClassifierSettings> {
+    if (this.writeWorker) return this.writeWorker.call<Awaited<ReturnType<SqliteClassifierSettingsStore["update"]>>>("classifierSettings", "update", [patch]);
     const next = applySettingsUpdate(await this.get(), patch);
     this.db
       .prepare(

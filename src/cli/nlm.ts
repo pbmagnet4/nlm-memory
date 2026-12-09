@@ -337,7 +337,7 @@ async function reconcileEmbeddingLanes(
     const dim = result.vector.length;
     const info = lanes.prose;
     const runtime: EmbeddingLaneConfig = { lane: "prose", provider: info.provider, model: info.model, dim };
-    const rec = reconcileLane(configStore, runtime, nowIso);
+    const rec = await reconcileLane(configStore, runtime, nowIso);
     if (rec.state === "stale") {
       const stored = rec.stored!;
       console.error(
@@ -358,7 +358,7 @@ async function reconcileEmbeddingLanes(
     const dim = result.dim;
     const { provider, model } = lanes.code;
     const runtime: EmbeddingLaneConfig = { lane: "code", provider, model, dim };
-    const rec = reconcileLane(configStore, runtime, nowIso);
+    const rec = await reconcileLane(configStore, runtime, nowIso);
     if (rec.state === "stale") {
       const stored = rec.stored!;
       console.error(
@@ -394,14 +394,14 @@ async function buildAdapters(sources: SourceRegistryPort, tenantId: string): Pro
   return out;
 }
 
-async function buildStorage(path: string): Promise<SqliteStorage | PgStorage> {
+async function buildStorage(path: string, singleWriterGuard = false): Promise<SqliteStorage | PgStorage> {
   const pgUrl = process.env["NLM_PG_URL"];
   if (pgUrl) {
     const storage = PgStorage.create({ connectionString: pgUrl, migrationsDir: PG_MIGRATIONS_DIR });
     await storage.init();
     return storage;
   }
-  return SqliteStorage.create({ dbPath: path, migrationsDir: MIGRATIONS_DIR });
+  return SqliteStorage.create({ dbPath: path, migrationsDir: MIGRATIONS_DIR, singleWriterGuard });
 }
 
 async function buildStack() {
@@ -416,7 +416,7 @@ async function buildStack() {
     console.error(`nlm-memory: restored database from staged backup`);
     if (restored.archivedTo) console.error(`  previous db archived at ${restored.archivedTo}`);
   }
-  const storage = await buildStorage(dbPath());
+  const storage = await buildStorage(dbPath(), true);
   // T3358: warm the read pool before serving so the first recall never pays
   // worker startup inside its lane budget. SQLite only: Pg init already ran
   // inside buildStorage and must not run twice.

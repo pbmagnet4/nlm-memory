@@ -1,3 +1,14 @@
+import { SqliteCodeExemplarStore } from "./sqlite-code-exemplar-store.js";
+import { SqliteWritingSampleStore } from "./sqlite-writing-sample-store.js";
+import { SqliteEmbeddingConfigStore } from "./sqlite-embedding-config.js";
+import { recordClassified, recordFailed, recordSkipped } from "../scheduler/scan-once.js";
+import { SourceRegistry } from "../sources/source-registry.js";
+import { ProviderRegistry } from "../providers/provider-registry.js";
+import { TeamTokenStore } from "../tenancy/team-token-store.js";
+import { SqlitePropertyStore } from "./sqlite-property-store.js";
+import { SqliteClassifierSettingsStore } from "./sqlite-classifier-settings.js";
+import { SqliteEmbedderSettingsStore } from "./sqlite-embedder-settings.js";
+import { SqliteDreamSettingsStore } from "./sqlite-dream-settings.js";
 import { parentPort, workerData } from "node:worker_threads";
 import { undoAction, writeAction, writeActionsBatch } from "../actions/actions-log.js";
 import { SqliteFactStore } from "./sqlite-fact-store.js";
@@ -36,8 +47,85 @@ const workstreamStore = new SqliteWorkstreamStore(db);
 const learnerStore = new SqliteLearnerStore(db);
 const nxtosStarts = new SqliteNxtosSessionStartStore(db);
 
+const sources = new SourceRegistry(db);
+
+const providers = new ProviderRegistry(db);
+
+const teamTokens = new TeamTokenStore(db);
+
+const properties = new SqlitePropertyStore(db);
+
+const classifierSettings = new SqliteClassifierSettingsStore(db);
+
+const embedderSettings = new SqliteEmbedderSettingsStore(db);
+
+const dreamSettings = new SqliteDreamSettingsStore(db);
+
+const embeddingConfig = new SqliteEmbeddingConfigStore(db);
+
+const exemplars = new SqliteCodeExemplarStore(db);
+const writingSamples = new SqliteWritingSampleStore(db);
+
 const CALL_ALLOWLIST: Readonly<Record<string, Readonly<Record<string, (...args: never[]) => unknown>>>> = {
+  sources: {
+    insert: (...args: Parameters<SourceRegistry["insert"]>) => sources.insert(...args),
+    regenerateToken: (...args: Parameters<SourceRegistry["regenerateToken"]>) => sources.regenerateToken(...args),
+    update: (...args: Parameters<SourceRegistry["update"]>) => sources.update(...args),
+    delete: (...args: Parameters<SourceRegistry["delete"]>) => sources.delete(...args),
+    seedDefaults: (...args: Parameters<SourceRegistry["seedDefaults"]>) => sources.seedDefaults(...args),
+  },
+  providers: {
+    insert: (...args: Parameters<ProviderRegistry["insert"]>) => providers.insert(...args),
+    update: (...args: Parameters<ProviderRegistry["update"]>) => providers.update(...args),
+    delete: (...args: Parameters<ProviderRegistry["delete"]>) => providers.delete(...args),
+    seedDefaults: (...args: Parameters<ProviderRegistry["seedDefaults"]>) => providers.seedDefaults(...args),
+  },
+  teamTokens: {
+    insert: (...args: Parameters<TeamTokenStore["insert"]>) => teamTokens.insert(...args),
+    revoke: (...args: Parameters<TeamTokenStore["revoke"]>) => teamTokens.revoke(...args),
+    ensureActive: (...args: Parameters<TeamTokenStore["ensureActive"]>) => teamTokens.ensureActive(...args),
+  },
+  properties: {
+    import: (...args: Parameters<SqlitePropertyStore["import"]>) => properties.import(...args),
+  },
+  classifierSettings: {
+    update: (...args: Parameters<SqliteClassifierSettingsStore["update"]>) => classifierSettings.update(...args),
+  },
+  embedderSettings: {
+    update: (...args: Parameters<SqliteEmbedderSettingsStore["update"]>) => embedderSettings.update(...args),
+  },
+  dreamSettings: {
+    save: (...args: Parameters<SqliteDreamSettingsStore["save"]>) => dreamSettings.save(...args),
+  },
+  embeddingConfig: { upsertLane: (...args: Parameters<SqliteEmbeddingConfigStore["upsertLane"]>) => embeddingConfig.upsertLane(...args) },
+  adapterState: {
+    recordClassified: (adapter: string, path: string, session: string, size: number) => recordClassified(db, adapter, path, session, size),
+    recordFailed: (adapter: string, path: string, size: number) => recordFailed(db, adapter, path, size),
+    recordSkipped: (adapter: string, path: string, size: number) => recordSkipped(db, adapter, path, size),
+    resetFailures: (adapter: string, path: string) => { db.prepare("UPDATE adapter_state SET failure_count = 0 WHERE adapter_name = ? AND source_path = ?").run(adapter, path); },
+  },
+  exemplars: {
+    insert: (...args: Parameters<SqliteCodeExemplarStore["insert"]>) => exemplars.insert(...args),
+    insertMany: (...args: Parameters<SqliteCodeExemplarStore["insertMany"]>) => exemplars.insertMany(...args),
+    upsertEmbedding: (...args: Parameters<SqliteCodeExemplarStore["upsertEmbedding"]>) => exemplars.upsertEmbedding(...args),
+    applyBucketCap: (...args: Parameters<SqliteCodeExemplarStore["applyBucketCap"]>) => exemplars.applyBucketCap(...args),
+    pruneReverted: (...args: Parameters<SqliteCodeExemplarStore["pruneReverted"]>) => exemplars.pruneReverted(...args),
+    setVerdict: (...args: Parameters<SqliteCodeExemplarStore["setVerdict"]>) => exemplars.setVerdict(...args),
+    pruneOlderThan: (...args: Parameters<SqliteCodeExemplarStore["pruneOlderThan"]>) => exemplars.pruneOlderThan(...args),
+  },
+  writingSamples: {
+    insert: (tenantId: string, input: Parameters<SqliteWritingSampleStore["insert"]>[1], scope: string) =>
+      new SqliteWritingSampleStore(db, undefined, { installScopeProvider: () => scope }).insert(tenantId, input),
+    upsertEmbedding: (...args: Parameters<SqliteWritingSampleStore["upsertEmbedding"]>) => writingSamples.upsertEmbedding(...args),
+    retireByRefs: (...args: Parameters<SqliteWritingSampleStore["retireByRefs"]>) => writingSamples.retireByRefs(...args),
+  },
   sessions: {
+    deleteSessionChunks: (sessionId: string) => store.deleteSessionChunks(sessionId),
+    insertChunkEmbedding: (...args: Parameters<SqliteSessionStore["insertChunkEmbedding"]>) => store.insertChunkEmbedding(...args),
+    markChunkEmbedPending: (...args: Parameters<SqliteSessionStore["markChunkEmbedPending"]>) => store.markChunkEmbedPending(...args),
+    deferChunkEmbedPending: (...args: Parameters<SqliteSessionStore["deferChunkEmbedPending"]>) => store.deferChunkEmbedPending(...args),
+    clearChunkEmbedPending: (...args: Parameters<SqliteSessionStore["clearChunkEmbedPending"]>) => store.clearChunkEmbedPending(...args),
+    insertFactsForSession: (tenantId: string, sessionId: string, facts: Parameters<SqliteSessionStore["insertFactsTransaction"]>[3]) => store.insertFactsTransaction(tenantId, sessionId, factStore, facts),
     markSuperseded: (tenantId: string, sessionId: string, supersededBy: string) =>
       store.markSuperseded(tenantId, sessionId, supersededBy),
     setWorkstreamBinding: (
@@ -49,13 +137,22 @@ const CALL_ALLOWLIST: Readonly<Record<string, Readonly<Record<string, (...args: 
     ) => store.setWorkstreamBinding(tenantId, sessionId, workstreamId, source, confidence),
   },
   facts: {
+    insert: (...args: Parameters<SqliteFactStore["insert"]>) => factStore.insert(...args),
+    insertMany: (...args: Parameters<SqliteFactStore["insertMany"]>) => factStore.insertMany(...args),
+    upsertEmbedding: (...args: Parameters<SqliteFactStore["upsertEmbedding"]>) => factStore.upsertEmbedding(...args),
+    markSuperseded: (...args: Parameters<SqliteFactStore["markSuperseded"]>) => factStore.markSuperseded(...args),
     retire: (tenantId: string, factId: string) => factStore.retire(tenantId, factId),
   },
   signals: {
+    insertMany: (...args: Parameters<SqliteSignalStore["insertMany"]>) => signalStore.insertMany(...args),
+    pruneOlderThan: (...args: Parameters<SqliteSignalStore["pruneOlderThan"]>) => signalStore.pruneOlderThan(...args),
     insert: (tenantId: string, signal: Parameters<SqliteSignalStore["insert"]>[1]) =>
       signalStore.insert(tenantId, signal),
   },
   workstreams: {
+    create: (...args: Parameters<SqliteWorkstreamStore["create"]>) => workstreamStore.create(...args),
+    touchLastSession: (...args: Parameters<SqliteWorkstreamStore["touchLastSession"]>) => workstreamStore.touchLastSession(...args),
+    upsertEntities: (...args: Parameters<SqliteWorkstreamStore["upsertEntities"]>) => workstreamStore.upsertEntities(...args),
     setLabel: (tenantId: string, id: string, label: string) => workstreamStore.setLabel(tenantId, id, label),
     setStatus: (tenantId: string, id: string, status: Parameters<SqliteWorkstreamStore["setStatus"]>[2]) =>
       workstreamStore.setStatus(tenantId, id, status),

@@ -128,12 +128,13 @@ export async function sweepChunkEmbeddings(opts: ChunkSweepOptions): Promise<Chu
    * UPSERT never applied, so the attempt is unspent: count a deferral and
    * leave the row for the next pass instead of aborting the batch.
    */
-  const persistWithoutBurning = async (write: () => void | Promise<void>): Promise<void> => {
+  const persistWithoutBurning = async (write: () => void | Promise<void>): Promise<boolean> => {
     try {
       await write();
+      return true;
     } catch (persistErr) {
       if (!isWriteContentionError(persistErr)) throw persistErr;
-      deferred += 1;
+      return false;
     }
   };
   try {
@@ -159,30 +160,24 @@ export async function sweepChunkEmbeddings(opts: ChunkSweepOptions): Promise<Chu
       try {
         const { vector } = await opts.embedder.embed(text, "document");
         // A dropped write means a re-ingest replaced the chunk meanwhile: not a repair, not a failure.
-        if (await opts.store.insertChunkEmbedding(sessionId, chunkIdx, vector, text)) repaired += 1;
-        outageStreak = 0;
-        breaker.success();
-      } catch (err) {
-        if (isWriteContentionError(err)) {
-          // T3401: the insert worker holds the write lock. Nothing is wrong
-          // with the chunk or the provider — the row is untouched and still
-          // due, so the next pass retries it with no attempt spent. The
-          // outage streak and breaker are untouched: contention says nothing
-          // about provider health.
+        try {
+          if (await opts.store.insertChunkEmbedding(sessionId, chunkIdx, vector, text)) repaired += 1;
+        } catch (err) {
+          if (!isWriteContentionError(err)) throw err;
           deferred += 1;
           continue;
         }
+        outageStreak = 0;
+        breaker.success();
+      } catch (err) {
         const msg = String(err);
         const at = now();
         if (isOutageEmbedError(err)) {
           // Outage: the provider never answered, so the chunk is not at fault.
           // Defer without spending an attempt; the breaker counts the storm.
           breaker.failure(msg);
-          failed += 1;
           deferred += 1;
-          if (opts.store.deferChunkEmbedPending) {
-            await persistWithoutBurning(() => opts.store.deferChunkEmbedPending!(sessionId, chunkIdx, msg, at));
-          }
+          if (opts.store.deferChunkEmbedPending && await persistWithoutBurning(() => opts.store.deferChunkEmbedPending!(sessionId, chunkIdx, msg, at))) failed += 1;
           outageStreak += 1;
           if (outageStreak >= outageStopAfter) {
             // Storm confirmed: leave the rest of this batch untouched for the
@@ -192,10 +187,10 @@ export async function sweepChunkEmbeddings(opts: ChunkSweepOptions): Promise<Chu
           }
         } else {
           // The provider answered (400/401/empty reply): chunk-specific, spend.
-          failed += 1;
           outageStreak = 0;
           breaker.success();
-          await persistWithoutBurning(() => opts.store.markChunkEmbedPending(sessionId, chunkIdx, msg, at));
+          if (await persistWithoutBurning(() => opts.store.markChunkEmbedPending(sessionId, chunkIdx, msg, at))) failed += 1;
+          else deferred += 1;
         }
       } finally {
         release();

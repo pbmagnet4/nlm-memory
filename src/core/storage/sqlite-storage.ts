@@ -37,6 +37,7 @@ import { TeamTokenStore } from "@core/tenancy/team-token-store.js";
 export interface SqliteStorageOptions {
   readonly dbPath: string;
   readonly migrationsDir: string;
+  readonly singleWriterGuard?: boolean;
   /**
    * Overrides `installScope()` for the voice lane, which stamps the scope
    * server-side rather than taking it from a caller. Tests pin it; production
@@ -123,13 +124,16 @@ export class SqliteStorage implements Storage {
     const signals = new SqliteSignalStore(db);
     signals.writeWorker = writeWorker;
     const exemplars = new SqliteCodeExemplarStore(db);
+    exemplars.writeWorker = writeWorker;
     const writingSamples = new SqliteWritingSampleStore(db, reader, { installScopeProvider: opts.installScopeProvider });
+    writingSamples.writeWorker = writeWorker;
     const workstreams = new SqliteWorkstreamStore(db);
     workstreams.writeWorker = writeWorker;
     const entities = new SqliteEntityStore(db);
     const learners = new SqliteLearnerStore(db);
     learners.writeWorker = writeWorker;
     const embeddingConfig = new SqliteEmbeddingConfigStore(db);
+    embeddingConfig.writeWorker = writeWorker;
     const sources = new SourceRegistry(db);
     const providers = new ProviderRegistry(db);
     const classifierSettings = new SqliteClassifierSettingsStore(db);
@@ -138,6 +142,8 @@ export class SqliteStorage implements Storage {
     const storage = new SqliteStorage(sessions, facts, signals, exemplars, writingSamples, workstreams, entities, learners, embeddingConfig, sources, providers, classifierSettings, embedderSettings, teamTokens);
     // T3401 follow-up: route the session-start write through the writer too.
     storage.nxtosSessionStarts.writeWorker = writeWorker;
+    for (const target of [storage.sources, storage.providers, storage.teamTokens, storage.properties, storage.classifierSettings, storage.embedderSettings, storage.dreamSettings]) target.writeWorker = writeWorker;
+    if (writeWorker && opts.singleWriterGuard) db.pragma("query_only = ON");
     return storage;
   }
 

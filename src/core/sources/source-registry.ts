@@ -1,3 +1,4 @@
+import type { SqliteWriteWorker } from "../storage/sqlite-write-worker.js";
 /**
  * SourceRegistry — CRUD over the `sources` table.
  *
@@ -132,6 +133,7 @@ export interface SourceRegistryPort {
 }
 
 export class SourceRegistry implements SourceRegistryPort {
+  writeWorker?: SqliteWriteWorker | undefined;
   constructor(private readonly db: Database.Database) {}
 
   async list(tenantId: string): Promise<SourceRow[]> {
@@ -159,6 +161,7 @@ export class SourceRegistry implements SourceRegistryPort {
   }
 
   async insert(tenantId: string, input: SourceInsert): Promise<SourceRow> {
+    if (this.writeWorker) return this.writeWorker.call<Awaited<ReturnType<SourceRegistry["insert"]>>>("sources", "insert", [tenantId, input]);
     const token = input.kind === "webhook" ? mintToken() : null;
     const stmt = this.db.prepare(`
       INSERT INTO sources (kind, name, path_or_url, runtime_label, parse_config, enabled, token, tenant_id)
@@ -210,6 +213,7 @@ export class SourceRegistry implements SourceRegistryPort {
 
   /** Mint a fresh token, invalidating any previous one. */
   async regenerateToken(tenantId: string, id: number): Promise<string | null> {
+    if (this.writeWorker) return this.writeWorker.call<Awaited<ReturnType<SourceRegistry["regenerateToken"]>>>("sources", "regenerateToken", [tenantId, id]);
     const current = await this.get(tenantId, id);
     if (!current || current.kind !== "webhook") return null;
     const token = mintToken();
@@ -220,6 +224,7 @@ export class SourceRegistry implements SourceRegistryPort {
   }
 
   async update(tenantId: string, id: number, patch: SourceUpdate): Promise<SourceRow | null> {
+    if (this.writeWorker) return this.writeWorker.call<Awaited<ReturnType<SourceRegistry["update"]>>>("sources", "update", [tenantId, id, patch]);
     const fields: string[] = [];
     const params: unknown[] = [];
     if (patch.name !== undefined) { fields.push("name = ?"); params.push(patch.name); }
@@ -235,6 +240,7 @@ export class SourceRegistry implements SourceRegistryPort {
   }
 
   async delete(tenantId: string, id: number): Promise<boolean> {
+    if (this.writeWorker) return this.writeWorker.call<Awaited<ReturnType<SourceRegistry["delete"]>>>("sources", "delete", [tenantId, id]);
     const tc = tenantClause(tenantId);
     const result = this.db.prepare(`DELETE FROM sources WHERE id = ? AND ${tc.sql}`).run(id, tc.param);
     return result.changes > 0;
@@ -246,6 +252,7 @@ export class SourceRegistry implements SourceRegistryPort {
    * overrides so existing installs don't lose their custom paths.
    */
   async seedDefaults(tenantId: string): Promise<void> {
+    if (this.writeWorker) return this.writeWorker.call<Awaited<ReturnType<SourceRegistry["seedDefaults"]>>>("sources", "seedDefaults", [tenantId]);
     const tc = tenantClause(tenantId);
     const count = this.db.prepare<unknown[], { c: number }>(`SELECT COUNT(*) AS c FROM sources WHERE ${tc.sql}`).get(tc.param);
     if ((count?.c ?? 0) > 0) return;

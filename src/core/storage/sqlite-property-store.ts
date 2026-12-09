@@ -1,3 +1,4 @@
+import type { SqliteWriteWorker } from "./sqlite-write-worker.js";
 import { repositoryPropertyAsync, type RepositoryLookupDeps } from "@core/properties/repository.js";
 import { validateSourceAnchor } from "@core/facts/source-anchor.js";
 import { isAbsolute } from "node:path";
@@ -28,6 +29,7 @@ export interface ResolvedRepositoryOrigin {
   readonly catalog: readonly MemoryProperty[] | null;
 }
 export class SqlitePropertyStore implements PropertyStore {
+  writeWorker?: SqliteWriteWorker | undefined;
   constructor(private readonly db: Database.Database) {}
   listSync(tenantId: string): MemoryProperty[] {
     const tc = tenantClause(tenantId);
@@ -36,6 +38,7 @@ export class SqlitePropertyStore implements PropertyStore {
   }
   async list(tenantId: string): Promise<MemoryProperty[]> { return this.listSync(tenantId); }
   async import(tenantId: string, input: unknown): Promise<void> {
+    if (this.writeWorker) return this.writeWorker.call<Awaited<ReturnType<SqlitePropertyStore["import"]>>>("properties", "import", [tenantId, input]);
     const incoming = parseProperties(input);
     this.db.transaction(() => {
       parseProperties([...this.listSync(tenantId).filter((p) => !incoming.some((i) => i.slug === p.slug)), ...incoming]);

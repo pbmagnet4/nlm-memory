@@ -302,7 +302,7 @@ export class SqliteSessionStore implements SessionStore {
    * other callers should reach SessionStore via storage.sessions.
    */
   constructor(opts: SqliteSessionStoreOptions) {
-    const dbPath = resolve(opts.dbPath);
+    const dbPath = opts.dbPath === ":memory:" ? opts.dbPath : resolve(opts.dbPath);
     const parent = dirname(dbPath);
     if (!existsSync(parent)) mkdirSync(parent, { recursive: true });
 
@@ -535,18 +535,18 @@ export class SqliteSessionStore implements SessionStore {
         summary: record.summary,
         body: record.body,
       });
-      this.deleteSessionChunks(record.id);
+      await this.deleteSessionChunks(record.id);
       for (let chunkIdx = 0; chunkIdx < chunks.length; chunkIdx++) {
         const text = chunks[chunkIdx]!;
         if (!text) continue;
         try {
           const { vector } = await embedder.embed(text, "document");
-          seg("embed-chunk-write", () => this.insertChunkEmbedding(record.id, chunkIdx, vector));
+          await seg("embed-chunk-write", () => this.insertChunkEmbedding(record.id, chunkIdx, vector));
         } catch (err) {
           // Per-chunk embedder failure must not roll the ingest back or
           // abort subsequent chunks.
           recordEmbedFailure("chunk");
-          this.markChunkEmbedPending(record.id, chunkIdx, String(err));
+          await this.markChunkEmbedPending(record.id, chunkIdx, String(err));
           process.stderr.write(`[nlm] embedding chunk failed session=${record.id} chunk=${chunkIdx}: ${String(err)}\n`);
         }
       }
@@ -558,7 +558,8 @@ export class SqliteSessionStore implements SessionStore {
     if (factSink !== null) await this.judgeNewFacts(tenantId, factSink.facts);
   }
 
-  private deleteSessionChunks(sessionId: string): void {
+  deleteSessionChunks(sessionId: string): void | Promise<void> {
+    if (this.writeWorker) return this.writeWorker.call<void>("sessions", "deleteSessionChunks", [sessionId]);
     const db = this.db;
     db.transaction(() => {
       const rows = db
@@ -593,7 +594,8 @@ export class SqliteSessionStore implements SessionStore {
     chunkIdx: number,
     vector: Float32Array,
     ifTextIs?: string,
-  ): boolean {
+  ): boolean | Promise<boolean> {
+    if (this.writeWorker) return this.writeWorker.call<boolean>("sessions", "insertChunkEmbedding", [sessionId, chunkIdx, vector, ifTextIs]);
     const db = this.db;
     const blob = Buffer.from(
       vector.buffer,
@@ -638,7 +640,8 @@ export class SqliteSessionStore implements SessionStore {
    * with exponential backoff (1 min doubling to a 6 h cap). A chunk at
    * MAX_CHUNK_EMBED_ATTEMPTS stays here for `nlm doctor` to report.
    */
-  markChunkEmbedPending(sessionId: string, chunkIdx: number, error: string, now: Date = new Date()): void {
+  markChunkEmbedPending(sessionId: string, chunkIdx: number, error: string, now: Date = new Date()): void | Promise<void> {
+    if (this.writeWorker) return this.writeWorker.call<void>("sessions", "markChunkEmbedPending", [sessionId, chunkIdx, error, now]);
     const prior = this.chunkPendingAttempts(sessionId, chunkIdx);
     const attempts = prior + 1;
     const delayMs = Math.min(60_000 * 2 ** (attempts - 1), 6 * 3_600_000);
@@ -669,7 +672,8 @@ export class SqliteSessionStore implements SessionStore {
    * attempt. Same backoff ladder as a failure at the current attempt count,
    * so a long storm still backs off while the budget stands still.
    */
-  deferChunkEmbedPending(sessionId: string, chunkIdx: number, error: string, now: Date = new Date()): void {
+  deferChunkEmbedPending(sessionId: string, chunkIdx: number, error: string, now: Date = new Date()): void | Promise<void> {
+    if (this.writeWorker) return this.writeWorker.call<void>("sessions", "deferChunkEmbedPending", [sessionId, chunkIdx, error, now]);
     const attempts = this.chunkPendingAttempts(sessionId, chunkIdx);
     const delayMs = Math.min(60_000 * 2 ** attempts, 6 * 3_600_000);
     this.db
@@ -768,7 +772,8 @@ export class SqliteSessionStore implements SessionStore {
     return chunkSessionText(row)[chunkIdx] || null;
   }
 
-  clearChunkEmbedPending(sessionId: string, chunkIdx: number): void {
+  clearChunkEmbedPending(sessionId: string, chunkIdx: number): void | Promise<void> {
+    if (this.writeWorker) return this.writeWorker.call<void>("sessions", "clearChunkEmbedPending", [sessionId, chunkIdx]);
     this.db.prepare("DELETE FROM chunk_embed_pending WHERE session_id = ? AND chunk_idx = ?").run(sessionId, chunkIdx);
   }
 
@@ -1013,6 +1018,18 @@ export class SqliteSessionStore implements SessionStore {
     // Delegate to the canonical sync ingest (single source of truth for
     // replace + collapse + embedding cleanup). Sync because better-sqlite3 txn
     // callbacks must be sync; ingestSessionFactsInTxn is the sync core.
+    if (this.writeWorker) {
+      await this.writeWorker.call<void>("sessions", "insertFactsForSession", [tenantId, sessionId, facts]);
+    } else {
+      await this.insertFactsTransaction(tenantId, sessionId, factStore, facts);
+    }
+    if (embedder) {
+      await this.embedFacts(tenantId, factStore, facts, embedder);
+    }
+    await this.judgeNewFacts(tenantId, facts);
+  }
+
+  async insertFactsTransaction(tenantId: string, sessionId: string, factStore: SqliteFactStore, facts: ReadonlyArray<Fact>): Promise<void> {
     const sessionScope = await this.getSessionScopeById(tenantId, sessionId);
     const txn = this.db.transaction(() => {
       const sourceTc = tenantClause(tenantId);
@@ -1024,10 +1041,6 @@ export class SqliteSessionStore implements SessionStore {
       factStore.ingestSessionFactsInTxn(tenantId, sessionId, facts, sessionScope);
     });
     txn();
-    if (embedder) {
-      await this.embedFacts(tenantId, factStore, facts, embedder);
-    }
-    await this.judgeNewFacts(tenantId, facts);
   }
 
   /**
@@ -1633,7 +1646,13 @@ export class SqliteSessionStore implements SessionStore {
     chunkIdx: number,
     vector: Float32Array,
   ): void {
-    this.insertChunkEmbedding(sessionId, chunkIdx, vector);
+    const worker = this.writeWorker;
+    this.writeWorker = undefined;
+    try {
+      this.insertChunkEmbedding(sessionId, chunkIdx, vector);
+    } finally {
+      this.writeWorker = worker;
+    }
   }
 
   // ── internal ──────────────────────────────────────────────────────────

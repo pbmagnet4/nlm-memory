@@ -1,3 +1,4 @@
+import { withMainWrites } from "../helpers/with-main-writes.js";
 import Database from "better-sqlite3";
 import { expect, it, vi } from "vitest";
 import { makeSession } from "../fixtures/sessions.js";
@@ -26,15 +27,21 @@ runScopedSemanticRecallContract({
     rmSync(dirs.get(storage)!, { recursive: true, force: true });
   },
   async foreignTeam(storage) {
+    await withMainWrites(storage as SqliteStorage, () => {
     (storage as SqliteStorage).rawDb().prepare("INSERT INTO teams (id, name) VALUES (?, ?)").run("team_foreign", "Foreign");
+    });
   },
   async seedSession(storage, session, tenantId) {
+    await withMainWrites(storage as SqliteStorage, () => {
     (storage as SqliteStorage).sessions.insertSessionForTest(session, tenantId);
+    });
   },
   async seedChunk(storage, sessionId, chunkIndex, vector, mapped) {
+    await withMainWrites(storage as SqliteStorage, () => {
     const db = (storage as SqliteStorage).rawDb();
     const row = db.prepare("INSERT INTO session_embedding_chunks (session_id, chunk_idx, embedding) VALUES (?, ?, ?)").run(sessionId, BigInt(chunkIndex), Buffer.from(vector.buffer));
     if (mapped) db.prepare("INSERT INTO session_chunk_map (chunk_id, session_id, chunk_idx) VALUES (?, ?, ?)").run(Number(row.lastInsertRowid), sessionId, chunkIndex);
+    });
   },
 });
 
@@ -56,15 +63,21 @@ runScopedSemanticRecallContract({
     rmSync(dirs.get(storage)!, { recursive: true, force: true });
   },
   async foreignTeam(storage) {
+    await withMainWrites(storage as SqliteStorage, () => {
     (storage as SqliteStorage).rawDb().prepare("INSERT INTO teams (id, name) VALUES (?, ?)").run("team_foreign", "Foreign");
+    });
   },
   async seedSession(storage, session, tenantId) {
+    await withMainWrites(storage as SqliteStorage, () => {
     (storage as SqliteStorage).sessions.insertSessionForTest(session, tenantId);
+    });
   },
   async seedChunk(storage, sessionId, chunkIndex, vector, mapped) {
+    await withMainWrites(storage as SqliteStorage, () => {
     const db = (storage as SqliteStorage).rawDb();
     const row = db.prepare("INSERT INTO session_embedding_chunks (session_id, chunk_idx, embedding) VALUES (?, ?, ?)").run(sessionId, BigInt(chunkIndex), Buffer.from(vector.buffer));
     if (mapped) db.prepare("INSERT INTO session_chunk_map (chunk_id, session_id, chunk_idx) VALUES (?, ?, ?)").run(Number(row.lastInsertRowid), sessionId, chunkIndex);
+    });
   },
 });
 

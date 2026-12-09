@@ -1,3 +1,4 @@
+import type { SqliteWriteWorker } from "./sqlite-write-worker.js";
 import type Database from "better-sqlite3";
 import type { EmbeddingConfigStore, EmbeddingLane, EmbeddingLaneConfig } from "@core/embedding/embedding-config.js";
 
@@ -14,6 +15,7 @@ function rowToConfig(r: ConfigRow): EmbeddingLaneConfig {
 }
 
 export class SqliteEmbeddingConfigStore implements EmbeddingConfigStore {
+  writeWorker?: SqliteWriteWorker | undefined;
   private readonly stmtGet: Database.Statement<[string], ConfigRow>;
   private readonly stmtUpsert: Database.Statement<[string, string, string, number, string]>;
 
@@ -37,7 +39,8 @@ export class SqliteEmbeddingConfigStore implements EmbeddingConfigStore {
     return row ? rowToConfig(row) : null;
   }
 
-  upsertLane(cfg: EmbeddingLaneConfig, updatedAtIso: string): void {
+  upsertLane(cfg: EmbeddingLaneConfig, updatedAtIso: string): void | Promise<void> {
+    if (this.writeWorker) return this.writeWorker.call<void>("embeddingConfig", "upsertLane", [cfg, updatedAtIso]);
     this.stmtUpsert.run(cfg.lane, cfg.provider, cfg.model, cfg.dim, updatedAtIso);
   }
 }

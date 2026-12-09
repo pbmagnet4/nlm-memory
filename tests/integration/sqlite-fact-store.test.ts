@@ -1,3 +1,4 @@
+import { withMainWrites } from "../helpers/with-main-writes.js";
 /**
  * SqliteFactStore conformance to the FactStore port contract.
  *
@@ -36,10 +37,10 @@ runFactStoreContract({
     if (tmp) rmSync(tmp, { recursive: true, force: true });
   },
   async seedTenant(storage, tenantId) {
-    (storage as SqliteStorage).rawDb().prepare("INSERT OR IGNORE INTO teams (id, name) VALUES (?, ?)").run(tenantId, tenantId);
+    await withMainWrites(storage as SqliteStorage, () => { (storage as SqliteStorage).rawDb().prepare("INSERT OR IGNORE INTO teams (id, name) VALUES (?, ?)").run(tenantId, tenantId); });
   },
   async seedSession(storage, session) {
     // Cast is safe: setup() returns a SqliteStorage, so the harness owner knows the concrete type.
-    (storage as SqliteStorage).sessions.insertSessionForTest(session);
+    await withMainWrites(storage as SqliteStorage, () => { (storage as SqliteStorage).sessions.insertSessionForTest(session); });
   },
 });
