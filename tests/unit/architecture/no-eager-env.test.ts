@@ -14,13 +14,7 @@ function eagerReads(source: string, filename: string): string[] {
     }
     ts.forEachChild(node, visit);
   }
-  for (const statement of file.statements) {
-    if (ts.isVariableStatement(statement)) {
-      for (const declaration of statement.declarationList.declarations) {
-        if (declaration.initializer) visit(declaration.initializer);
-      }
-    }
-  }
+  for (const statement of file.statements) visit(statement);
   return lines;
 }
 
@@ -32,7 +26,10 @@ function sources(dir: string): string[] {
 }
 
 it('detects eager reads but permits lazy functions', () => {
-  expect(eagerReads('const a = process.env.X; const b = () => process.env.X;', 'sample.ts')).toEqual(['sample.ts:1']);
+  expect(eagerReads(`process.env.X;
+export const a = process.env.X;
+class C { x = process.env.X; static { process.env.X; } method() { return process.env.X; } }
+const b = () => process.env.X;`, 'sample.ts')).toEqual(['sample.ts:1', 'sample.ts:2', 'sample.ts:3', 'sample.ts:3']);
 });
 
 it('does not read process.env in module-level initializers', () => {
