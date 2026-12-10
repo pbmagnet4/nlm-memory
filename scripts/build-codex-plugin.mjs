@@ -35,6 +35,19 @@ const TARGETS = [
   { entry: "src/hook/pi-extension.ts", outDir: "nlm", outName: "index.js", banner: false },
 ];
 
+// Hooks read only `version` from package.json, but esbuild inlines the whole
+// file, so any script or dependency edit used to stale every bundle (T3417:
+// twice in two days). Serve bundled code a package.json holding the version only.
+const PACKAGE_JSON = resolve(REPO_ROOT, "package.json");
+const versionOnlyPackageJson = {
+  name: "version-only-package-json",
+  setup(b) {
+    b.onLoad({ filter: /[\\/]package\.json$/ }, (args) => args.path === PACKAGE_JSON
+      ? { contents: JSON.stringify({ version: JSON.parse(readFileSync(PACKAGE_JSON, "utf8")).version }), loader: "json" }
+      : undefined);
+  },
+};
+
 const check = process.argv.includes("--check");
 const outputRoot = check ? mkdtempSync(resolve(tmpdir(), "nlm-bundles-")) : REPO_ROOT;
 
@@ -57,6 +70,7 @@ const results = await Promise.all(
       logLevel: "warning",
       banner: t.banner ? { js: "#!/usr/bin/env node" } : undefined,
       tsconfig: resolve(REPO_ROOT, "tsconfig.json"),
+      plugins: [versionOnlyPackageJson],
     });
     return { entry: t.entry, outFile, warnings: result.warnings.length };
   }),
