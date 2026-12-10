@@ -1,7 +1,7 @@
 import { describe, it, expect, beforeEach, afterEach } from "vitest";
-import { mkdtempSync, rmSync, writeFileSync, appendFileSync, readFileSync, renameSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync, appendFileSync, readFileSync, renameSync, readdirSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import {
   createSloMetricsStore,
   parseHookRecord,
@@ -325,6 +325,18 @@ describe("createSloMetricsStore — persistence", () => {
     s2.load(); // must not throw
     expect(s2.snapshot().recall).toEqual([]);
     expect(s2.snapshot().stalls).toEqual([]);
+  });
+
+  it("overlapping refreshes keep one write in flight and a failed write is logged (T3546)", async () => {
+    writeFileSync(logPath, hookLine(NOW - HOUR, "ok") + "\n", "utf8");
+    const logs: string[] = [];
+    const s = createSloMetricsStore({ hookLogPath: logPath, statePath, now: () => NOW, log: (m) => logs.push(m) });
+    await Promise.all([s.refresh(), s.refresh()]);
+    expect(JSON.parse(readFileSync(statePath, "utf8")).schemaVersion).toBe(1);
+    expect(readdirSync(dirname(statePath)).filter((f) => f.endsWith(".tmp"))).toEqual([]);
+    const blocked = createSloMetricsStore({ hookLogPath: logPath, statePath: join(statePath, "nested", "x.json"), now: () => NOW, log: (m) => logs.push(m) });
+    await blocked.refresh();
+    expect(logs.some((m) => m.startsWith("[slo-metrics] state write failed"))).toBe(true);
   });
 
   it("refresh() tails, samples the ingest monitor and persists, swallowing sampler failures", async () => {

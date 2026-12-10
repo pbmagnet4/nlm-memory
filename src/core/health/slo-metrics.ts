@@ -39,7 +39,7 @@ import {
   statSync,
   writeFileSync,
 } from "node:fs";
-import { rename, writeFile } from "node:fs/promises";
+import { mkdir, rename, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { timeSyncSlice, type SyncSliceTimingOptions } from "@core/scheduler/loop-monitor.js";
 import { tenantStatePath } from "@core/tenancy/tenant-state-path.js";
@@ -729,6 +729,8 @@ export interface SloMetricsDeps {
   readonly statePath?: string;
   /** Loop-monitor sink/threshold for the `[loop] sync slo-metrics:<phase>` lines. */
   readonly timing?: SyncSliceTimingOptions;
+  /** Sink for slow/failed async state writes (T3546). Defaults to console.error. */
+  readonly log?: (msg: string) => void;
 }
 
 /** Shared SLO surface (T3332): the daemon hands the same store to the MCP
@@ -791,6 +793,7 @@ export function createSloMetricsStore(deps: SloMetricsDeps = {}): SloMetricsStor
   // T3546: the async state write in flight, if any (declared here, not beside
   // writeSnapshot, which sits after the return and would be in its TDZ).
   let writing: Promise<void> | null = null;
+  let writeSeq = 0;
   let hookCursor: HookCursor | null = null;
   // One-shot exact-tuple normalization armed by load() when the persisted
   // file carries no valid cursor (pre-T1769 state, which reread the log from
@@ -956,11 +959,12 @@ export function createSloMetricsStore(deps: SloMetricsDeps = {}): SloMetricsStor
       return state;
     },
 
-    /** Synchronous save, for shutdown and tests; the timer path uses refresh(). */
+    /** Synchronous save for callers that need the file written before they
+     *  return (tests, one-shot CLI paths); the daemon's timer uses refresh(). */
     persist(): void {
       const payload = prepareSnapshot();
-      if (payload === null) return;
       try {
+        mkdirSync(dirname(payload.path), { recursive: true });
         writeFileSync(payload.tmp, payload.text, "utf8");
         renameSync(payload.tmp, payload.path);
       } catch {
@@ -983,41 +987,44 @@ export function createSloMetricsStore(deps: SloMetricsDeps = {}): SloMetricsStor
       // T3546: prune + serialize stay synchronous (cheap, and they must see a
       // consistent state); the write and rename go async, so a busy disk no
       // longer holds the loop (writeFileSync blocked 267ms-1.16s under load).
+      if (writing) return; // the write in flight is superseded by the next refresh
       const payload = timeSyncSlice("slo-metrics", "serialize", () => prepareSnapshot(), timing ?? {});
-      if (payload !== null) await writeSnapshot(payload);
+      await writeSnapshot(payload);
     },
   };
 
-  /** Prunes and serializes the current state; null when the directory can't be made. */
-  function prepareSnapshot(): { path: string; tmp: string; text: string } | null {
+  /** Prunes and serializes the current state. Pure CPU work; no file I/O. Each
+   *  write gets its own temp name, so a sync persist() and an async refresh()
+   *  write can never share (and half-overwrite) one temp file. */
+  function prepareSnapshot(): { path: string; tmp: string; text: string } {
     const snapshot = pruneSloState({ ...state, savedAt: now() }, now());
     state = snapshot;
     const path = statePath();
-    try {
-      mkdirSync(dirname(path), { recursive: true });
-    } catch {
-      return null;
-    }
+    writeSeq += 1;
     // While the one-shot legacy reconciliation is still pending (no complete
     // lines seen since load), persist no cursor: a restart must re-arm
     // normalization rather than trust a bound-but-unreconciled offset.
     return {
       path,
-      tmp: join(dirname(path), `.slo-metrics.${process.pid}.tmp`),
+      tmp: join(dirname(path), `.slo-metrics.${process.pid}.${writeSeq}.tmp`),
       text: serialize(snapshot, legacyNormalize ? null : hookCursor),
     };
   }
 
-  /** One async write in flight; a refresh that finds one running skips its
-   *  write (the next minute's snapshot supersedes it). */
+  /** Async write + rename, one in flight. A slow (>= the loop's 250ms) or
+   *  failed write is logged: this I/O used to show up as a sync slice, and must
+   *  not go silent now that it runs off the loop. */
   async function writeSnapshot(payload: { path: string; tmp: string; text: string }): Promise<void> {
-    if (writing) return;
+    const started = Date.now();
     writing = (async () => {
       try {
+        await mkdir(dirname(payload.path), { recursive: true });
         await writeFile(payload.tmp, payload.text, "utf8");
         await rename(payload.tmp, payload.path);
-      } catch {
-        // telemetry writes never break callers
+        const ms = Date.now() - started;
+        if (ms >= 250) (deps.log ?? console.error)(`[slo-metrics] state write took ${ms}ms`);
+      } catch (e) {
+        (deps.log ?? console.error)(`[slo-metrics] state write failed: ${e instanceof Error ? e.message : String(e)}`);
       }
     })();
     try { await writing; } finally { writing = null; }
