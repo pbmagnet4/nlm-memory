@@ -22,3 +22,4 @@ parentPort!.on("message", (request: SemanticRead) => {
     parentPort!.postMessage({ error: "semantic read failed", sqlMs: performance.now() - start });
   }
 });
+parentPort!.postMessage({ ready: true });

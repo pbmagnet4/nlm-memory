@@ -20,7 +20,14 @@ interface Pending {
   readonly reject: (error: Error) => void;
   readonly cleanup: () => void;
 }
-interface Slot { readonly worker: Worker; pending?: Pending | undefined; stopping?: Promise<number> | undefined }
+interface Slot {
+  readonly worker: Worker;
+  ready: boolean;
+  startupTimer?: ReturnType<typeof setTimeout>;
+  pending?: Pending | undefined;
+  stopping?: Promise<number> | undefined;
+}
+type WorkerReply = { ready: true } | { rows?: SemanticRows; error?: string; sqlMs: number };
 
 /** Only the measured vector reads leave the main connection. No SQL comes from callers. */
 export class SqliteSemanticReader {
@@ -40,7 +47,11 @@ export class SqliteSemanticReader {
         const slot = [...this.slots].find((s) => s.pending === pending);
         pending.cleanup();
         reject(new Error("semantic read cancelled"));
-        if (slot) { slot.pending = undefined; this.stop(slot); }
+        if (slot) {
+          slot.pending = undefined;
+          if (slot.ready) this.stop(slot);
+          this.drain();
+        }
       };
       const pending: Pending = { request, signal, resolve, reject, cleanup: () => signal?.removeEventListener("abort", abort) };
       signal?.addEventListener("abort", abort, { once: true });
@@ -54,11 +65,24 @@ export class SqliteSemanticReader {
     const url = source ? new URL(`data:text/javascript,${encodeURIComponent(
       `import { createRequire } from 'node:module'; const require = createRequire(${JSON.stringify(import.meta.url)}); const { register } = require('tsx/esm/api'); register(); await import(${JSON.stringify(entry.href.replace(/\.js$/, ".ts"))});`,
     )}`) : entry;
-    const slot: Slot = { worker: new Worker(url, { workerData: { dbPath: this.dbPath } }) };
+    const slot: Slot = { worker: new Worker(url, { workerData: { dbPath: this.dbPath } }), ready: false };
     this.slots.add(slot);
-    slot.worker.on("message", (reply: { rows?: SemanticRows; error?: string; sqlMs: number }) => {
+    slot.startupTimer = setTimeout(() => {
+      slot.pending?.cleanup();
+      slot.pending?.reject(new Error("semantic worker startup timed out"));
+      slot.pending = undefined;
+      this.stop(slot);
+    }, 30_000).unref();
+    slot.worker.on("message", (reply: WorkerReply) => {
+      if (slot.stopping) return;
+      if ("ready" in reply) {
+        clearTimeout(slot.startupTimer);
+        slot.ready = true;
+        this.dispatch(slot);
+        return;
+      }
       const pending = slot.pending;
-      if (!pending || slot.stopping) return;
+      if (!pending) return;
       slot.pending = undefined;
       pending.cleanup();
       this.onRead?.(pending.request.lane, reply.sqlMs);
@@ -73,6 +97,7 @@ export class SqliteSemanticReader {
       this.stop(slot);
     });
     slot.worker.on("exit", () => {
+      clearTimeout(slot.startupTimer);
       slot.pending?.cleanup();
       slot.pending?.reject(new Error("semantic read worker exited"));
       slot.pending = undefined;
@@ -82,7 +107,19 @@ export class SqliteSemanticReader {
     return slot;
   }
   private stop(slot: Slot): void {
+    clearTimeout(slot.startupTimer);
     slot.stopping ??= slot.worker.terminate();
+  }
+  private dispatch(slot: Slot): void {
+    const pending = slot.pending;
+    if (!pending || !slot.ready) return;
+    try { slot.worker.postMessage(pending.request); }
+    catch {
+      pending.cleanup();
+      pending.reject(new Error("semantic read dispatch failed"));
+      slot.pending = undefined;
+      this.stop(slot);
+    }
   }
   private drain(): void {
     if (this.closed) return;
@@ -98,15 +135,8 @@ export class SqliteSemanticReader {
         continue;
       }
       if (!slot) return;
-      const pending = this.queue.shift()!;
-      slot.pending = pending;
-      try { slot.worker.postMessage(pending.request); }
-      catch {
-        pending.cleanup();
-        pending.reject(new Error("semantic read dispatch failed"));
-        slot.pending = undefined;
-        this.stop(slot);
-      }
+      slot.pending = this.queue.shift()!;
+      this.dispatch(slot);
     }
   }
   async close(): Promise<void> {

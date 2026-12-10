@@ -418,8 +418,8 @@ export async function buildStack() {
   const storage = await buildStorage(dbPath(), true);
   // T3358: warm the SQLite read pool before serving to reduce cold keyword
   // recall latency. Pg init already ran inside buildStorage.
-  // T3538: semantic workers start on first use. Eager probes only improved
-  // the first recall and introduced worker cancellation and shutdown races.
+  // T3538: semantic workers start on first use and finish booting even if
+  // the request that started them is cancelled.
   if (storage instanceof SqliteStorage) {
     await storage.init();
     const warmStatus = await storage.warmReadPool();

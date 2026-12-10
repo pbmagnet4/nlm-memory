@@ -21,6 +21,7 @@ it("bounds workers and queue, aborts queued/active work, reaps workers on close"
   const controllers = Array.from({ length: 11 }, () => new AbortController());
   const reads = controllers.map((c) => reader.read(request, c.signal).catch((e: unknown) => e));
   expect(state.workers).toHaveLength(2);
+  state.workers.forEach((worker) => worker.emit("message", { ready: true }));
   expect(await reads[10]).toBeInstanceOf(Error);
   controllers[3]!.abort();
   expect(await reads[3]).toBeInstanceOf(Error);
@@ -40,6 +41,7 @@ it("a hanging native worker holds its slot until actual exit, even after respons
   const second = reader.read(request, b.signal).catch((e: unknown) => e);
   let reap!: (code: number) => void;
   const worker = state.workers[0]! as EventEmitter & { terminate: ReturnType<typeof vi.fn> };
+  worker.emit("message", { ready: true });
   worker.terminate.mockImplementation(() => new Promise<number>((resolve) => { reap = resolve; }));
   a.abort(); await first;
   const queued = reader.read(request, c.signal).catch((e: unknown) => e);
@@ -52,6 +54,7 @@ it("cleans listeners on result, worker error, and constructor error", async () =
   const reader = new SqliteSemanticReader("fixture.sqlite");
   const controller = new AbortController();
   const first = reader.read(request, controller.signal);
+  state.workers[0]!.emit("message", { ready: true });
   state.workers[0]!.emit("message", { rows: [], sqlMs: 1 });
   expect(await first).toEqual([]);
   expect(getEventListeners(controller.signal, "abort")).toHaveLength(0);
@@ -61,5 +64,23 @@ it("cleans listeners on result, worker error, and constructor error", async () =
   state.fail = true;
   await expect(reader.read(request, controller.signal)).rejects.toThrow("startup");
   expect(getEventListeners(controller.signal, "abort")).toHaveLength(0);
+  await reader.close();
+});
+
+it("reuses the starting worker when the first request is cancelled", async () => {
+  const reader = new SqliteSemanticReader("fixture.sqlite");
+  const controller = new AbortController();
+  const first = expect(reader.read(request, controller.signal)).rejects.toThrow("cancelled");
+  const worker = state.workers[0]! as EventEmitter & { postMessage: ReturnType<typeof vi.fn>; terminate: ReturnType<typeof vi.fn> };
+  controller.abort();
+  await first;
+  expect(worker.terminate).not.toHaveBeenCalled();
+  const second = reader.read(request);
+  expect(state.workers).toHaveLength(1);
+  expect(worker.postMessage).not.toHaveBeenCalled();
+  worker.emit("message", { ready: true });
+  expect(worker.postMessage).toHaveBeenCalledWith(request);
+  worker.emit("message", { rows: [], sqlMs: 1 });
+  await expect(second).resolves.toEqual([]);
   await reader.close();
 });
