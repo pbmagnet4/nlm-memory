@@ -1,6 +1,6 @@
 import { spawn, execFileSync } from "node:child_process";
-import { chmodSync, constants, copyFileSync, existsSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync, mkdirSync } from "node:fs";
-import { homedir, loadavg, hostname } from "node:os";
+import { chmodSync, constants, copyFileSync, existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync, mkdirSync } from "node:fs";
+import { tmpdir, loadavg, hostname } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { createInterface } from "node:readline";
@@ -136,24 +136,72 @@ try {
 `;
 }
 
+const activeArms = new Set<() => void>();
+
+function cleanupActiveArms(): void {
+  for (const cleanup of activeArms) cleanup();
+}
+
+function handleSignal(signal: "SIGINT" | "SIGTERM"): void {
+  process.removeListener(signal, handleSignal);
+  cleanupActiveArms();
+  process.kill(process.pid, signal);
+}
+
+function registerArm(cleanup: () => void): void {
+  if (activeArms.size === 0) {
+    process.on("exit", cleanupActiveArms);
+    process.on("SIGINT", handleSignal);
+    process.on("SIGTERM", handleSignal);
+  }
+  activeArms.add(cleanup);
+}
+
+function unregisterArm(cleanup: () => void): void {
+  activeArms.delete(cleanup);
+  if (activeArms.size === 0) {
+    process.removeListener("exit", cleanupActiveArms);
+    process.removeListener("SIGINT", handleSignal);
+    process.removeListener("SIGTERM", handleSignal);
+  }
+}
+
+export function sweepPinnedArms(repo: string): void {
+  for (const entry of readdirSync(tmpdir(), { withFileTypes: true })) {
+    const match = /^nlm-context-eval-([1-9]\d*)-[A-Za-z0-9]+$/.exec(entry.name);
+    if (!entry.isDirectory() || !match) continue;
+    try { process.kill(Number(match[1]), 0); continue; }
+    catch (error) { if ((error as NodeJS.ErrnoException).code !== "ESRCH") continue; }
+    const dir = join(tmpdir(), entry.name);
+    try { execFileSync("git", ["worktree", "remove", "--force", join(dir, "code")], { cwd: repo, stdio: "pipe" }); }
+    catch { /* A run can die before registering its worktree. */ }
+    rmSync(dir, { recursive: true, force: true });
+  }
+  execFileSync("git", ["worktree", "prune"], { cwd: repo, stdio: "pipe" });
+}
+
 export async function openPinnedArm(repo: string, revision: string, manifest: ContextManifest, options: PinnedArmOptions = {}): Promise<EvalArm> {
   if (options.queryVectors) loadQueryVectors(options.queryVectors.path, options.queryVectors.sha256, manifest.cases.sha256);
   const commit = execFileSync("git", ["rev-parse", "--verify", `${revision}^{commit}`], { cwd: repo, encoding: "utf8" }).trim();
-  const parent = join(homedir(), ".nxtos", "worktrees");
-  mkdirSync(parent, { recursive: true });
-  const dir = mkdtempSync(join(parent, "nlm-context-eval-"));
-  options.onArmDir?.(dir);
+  sweepPinnedArms(repo);
+  const dir = mkdtempSync(join(tmpdir(), `nlm-context-eval-${process.pid}-`));
   const worktree = join(dir, "code");
   let registered = false;
   let child: ReturnType<typeof spawn> | undefined;
   let exited: Promise<unknown> | undefined;
+  const cleanupSync = (): void => {
+    if (child && child.exitCode === null && child.signalCode === null) child.kill("SIGTERM");
+    try { if (registered) { execFileSync("git", ["worktree", "remove", "--force", worktree], { cwd: repo, stdio: "pipe" }); registered = false; } }
+    finally { rmSync(dir, { recursive: true, force: true }); unregisterArm(cleanupSync); }
+  };
+  registerArm(cleanupSync);
   const cleanup = async (): Promise<void> => {
     if (child && child.exitCode === null && child.signalCode === null) { child.stdin!.end(); child.kill("SIGTERM"); }
     await exited;
-    try { if (registered) execFileSync("git", ["worktree", "remove", "--force", worktree], { cwd: repo, stdio: "pipe" }); }
-    finally { rmSync(dir, { recursive: true, force: true }); }
+    cleanupSync();
   };
   try {
+    options.onArmDir?.(dir);
     execFileSync("git", ["worktree", "add", "--detach", worktree, commit], { cwd: repo, stdio: "pipe" });
     registered = true;
     symlinkSync(join(repo, "node_modules"), join(worktree, "node_modules"));
