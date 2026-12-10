@@ -46,6 +46,8 @@
  * writing to the operator's stderr.
  */
 
+import { loadavg } from "node:os";
+import { isMainThread } from "node:worker_threads";
 import { monitorEventLoopDelay, performance } from "node:perf_hooks";
 
 /** Cap on retained [enter, release] job intervals. Oldest-first eviction keeps
@@ -331,6 +333,7 @@ export interface StallAttributorOptions {
   readonly logger: (msg: string) => void;
   /** Blocks under this length are not attributed. */
   readonly thresholdMs?: number;
+  readonly load?: () => number;
 }
 
 /**
@@ -349,7 +352,7 @@ export function createStallAttributor(opts: StallAttributorOptions): StallAttrib
       if (blockMs < thresholdMs || blockMs <= attributedMs) return false;
       attributedMs = blockMs;
       opts.logger(
-        `[loop] stall ${roundMs(blockMs)}ms during: ${jobs.length > 0 ? jobs.join(", ") : UNTRACKED_JOBS_LABEL}`,
+        `[loop] stall ${roundMs(blockMs)}ms during: ${jobs.length > 0 ? jobs.join(", ") : UNTRACKED_JOBS_LABEL} load=${(opts.load ?? (() => loadavg()[0]!))().toFixed(1)}`,
       );
       return true;
     },
@@ -371,6 +374,10 @@ export interface SyncSliceTimingOptions {
   /** Monotonic clock. Defaults to `performance.now` (fractional ms, immune to
    *  wall-clock jumps — these are short measurements). */
   readonly now?: () => number;
+}
+
+export function syncSlicePrefix(mainThread: boolean): string {
+  return mainThread ? "loop" : "writer";
 }
 
 /** Brackets named synchronous segments inside one job. See `timeSyncSlice`. */
@@ -398,7 +405,7 @@ export function timeSyncSlice<T>(job: string, label: string, fn: () => T, opts: 
     const ms = Math.max(0, now() - startedAt);
     if (ms >= thresholdMs) {
       const logger = opts.logger ?? ((msg: string) => console.error(msg));
-      logger(`[loop] sync ${job}:${label} ${roundMs(ms)}ms`);
+      logger(`[${syncSlicePrefix(isMainThread)}] sync ${job}:${label} ${roundMs(ms)}ms`);
     }
   }
 }

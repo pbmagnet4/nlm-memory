@@ -16,6 +16,7 @@ import { describe, expect, it } from "vitest";
 import {
   createActiveJobSet,
   createStallAttributor,
+  syncSlicePrefix,
   createSyncStopwatch,
   fixedSliceProbe,
   startLoopLagMonitor,
@@ -197,7 +198,7 @@ describe("startLoopLagMonitor", () => {
     blockMs(120);
     await sleep(40);
     expect(lines.filter((l) => l.includes("[loop] stall"))).toEqual([
-      expect.stringMatching(/^\[loop\] stall \d+(\.\d+)?ms during: scheduler-tick, alert-health$/),
+      expect.stringMatching(/^\[loop\] stall \d+(\.\d+)?ms during: scheduler-tick, alert-health load=\d+\.\d$/),
     ]);
     monitor.stop();
   });
@@ -352,7 +353,7 @@ describe("createStallAttributor", () => {
     const { lines, logger } = capture();
     return {
       lines,
-      attributor: createStallAttributor({ logger, thresholdMs }),
+      attributor: createStallAttributor({ logger, thresholdMs, load: () => 12.34 }),
     };
   };
 
@@ -361,14 +362,14 @@ describe("createStallAttributor", () => {
     expect(attributor.observe(499, ["scheduler-tick", "alert-health x2"])).toBe(false);
     expect(lines).toEqual([]);
     expect(attributor.observe(501, ["scheduler-tick", "alert-health x2"])).toBe(true);
-    expect(lines).toEqual(["[loop] stall 501ms during: scheduler-tick, alert-health x2"]);
+    expect(lines).toEqual(["[loop] stall 501ms during: scheduler-tick, alert-health x2 load=12.3"]);
     expect(attributor.attributedMs).toBe(501);
   });
 
   it("says so when no tracked job was on the loop", () => {
     const { lines, attributor } = at();
     expect(attributor.observe(14_046, [])).toBe(true);
-    expect(lines).toEqual(["[loop] stall 14046ms during: no tracked job"]);
+    expect(lines).toEqual(["[loop] stall 14046ms during: no tracked job load=12.3"]);
   });
 
   it("reports only the worst block of a window and re-arms on reset", () => {
@@ -454,4 +455,9 @@ describe("timeSyncSlice", () => {
     expect(lines[0]).toMatch(/^\[loop\] sync alert-health:stat-loop \d+(\.\d+)?ms$/);
     expect(Number(lines[0]!.match(/(\d+(\.\d+)?)ms$/)?.[1])).toBeGreaterThanOrEqual(70);
   });
+});
+
+it("labels synchronous slices by thread", () => {
+  expect(syncSlicePrefix(true)).toBe("loop");
+  expect(syncSlicePrefix(false)).toBe("writer");
 });

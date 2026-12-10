@@ -117,3 +117,13 @@ describe("formatStallReport", () => {
     expect(small).not.toContain("OVER");
   });
 });
+
+  it("parses and filters load-bearing stalls", () => {
+    const stalls = stallsSince([L1, L2 + " load=7.9", L2 + " load=8.0"].join("\n"), 0);
+    expect(stalls[1]?.load).toBe(7.9);
+    expect(stalls[1]?.jobs).toEqual(["scheduler-tick", "http POST /mcp"]);
+    const report = formatStallReport(stalls, 0, 8);
+    expect(report).toContain("load=7.9");
+    expect(report).not.toContain("load=8.0");
+    expect(report).toContain("1 stall(s) excluded for missing load");
+  });

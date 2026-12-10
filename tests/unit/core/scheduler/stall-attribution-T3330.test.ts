@@ -49,7 +49,7 @@ describe("T3330 stall attribution reaches the observer", () => {
     // the two paths cannot disagree.
     const stallLine = lines.find((l) => l.includes("[loop] stall"));
     expect(stallLine).toBeDefined();
-    expect(stallLine!.split("during: ")[1]!.split(", ")).toEqual([...seen[0]!.jobs]);
+    expect(stallLine!.split("during: ")[1]!.replace(/ load=\d+\.\d$/, "").split(", ")).toEqual([...seen[0]!.jobs]);
   });
 });
 
