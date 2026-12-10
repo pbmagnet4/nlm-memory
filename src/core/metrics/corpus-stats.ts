@@ -19,24 +19,24 @@ export interface CorpusStats {
 
 export interface CorpusStatsDeps {
   getDbBytes(): number;
-  getSessions(): number;
+  getSessions(): number | Promise<number>;
   getBodyStats():
     | { bodyBytes: number; cappedBodies: number }
     | Promise<{ bodyBytes: number; cappedBodies: number }>;
   getEntityStats(): { entities: number; hapaxEntities: number } | Promise<{ entities: number; hapaxEntities: number }>;
   getFactStats(): { factsActive: number; factsSuperseded: number; factsRetired: number } | Promise<{ factsActive: number; factsSuperseded: number; factsRetired: number }>;
-  getMarkers(): number;
-  getExemplars(): number;
+  getMarkers(): number | Promise<number>;
+  getExemplars(): number | Promise<number>;
 }
 
 export async function computeCorpusStats(deps: CorpusStatsDeps): Promise<CorpusStats> {
   const dbBytes = deps.getDbBytes();
-  const sessions = deps.getSessions();
+  const sessions = await deps.getSessions();
   const { bodyBytes, cappedBodies } = await deps.getBodyStats();
   const { entities, hapaxEntities } = await deps.getEntityStats();
   const { factsActive, factsSuperseded, factsRetired } = await deps.getFactStats();
-  const markers = deps.getMarkers();
-  const exemplars = deps.getExemplars();
+  const markers = await deps.getMarkers();
+  const exemplars = await deps.getExemplars();
   return {
     dbBytes,
     sessions,
@@ -68,12 +68,16 @@ export function sqliteCorpusStatsDeps(
       return statSync(dbPath).size;
     },
     getSessions() {
+      if (readPool) return readPool.query<{ n: number }>("SELECT COUNT(*) AS n FROM sessions", [], { label: "corpus sessions count" }).then((rows) => rows[0]!.n);
       return seg("sessions-count", () => {
         const row = db.prepare("SELECT COUNT(*) AS n FROM sessions").get() as { n: number };
         return row.n;
       });
     },
     async getBodyStats() {
+      if (readPool) return (await readPool.query<{ bodyBytes: number; cappedBodies: number }>(
+        `SELECT COALESCE(SUM(LENGTH(body)), 0) AS bodyBytes, COUNT(CASE WHEN LENGTH(body) >= 200000 THEN 1 END) AS cappedBodies FROM sessions WHERE body IS NOT NULL`, [], { label: "corpus body stats" },
+      ))[0]!;
       // better-sqlite3 is synchronous, and one SUM(LENGTH(body)) over the whole
       // table scans every overflow page on the serving event loop. Chunk by
       // rowid windows and yield between chunks so each synchronous slice is a
@@ -143,12 +147,14 @@ export function sqliteCorpusStatsDeps(
       });
     },
     getMarkers() {
+      if (readPool) return readPool.query<{ n: number }>("SELECT COUNT(*) AS n FROM markers", [], { label: "corpus markers count" }).then((rows) => rows[0]!.n);
       return seg("markers-count", () => {
         const row = db.prepare("SELECT COUNT(*) AS n FROM markers").get() as { n: number };
         return row.n;
       });
     },
     getExemplars() {
+      if (readPool) return readPool.query<{ n: number }>("SELECT COUNT(*) AS n FROM code_exemplars", [], { label: "corpus code_exemplars count" }).then((rows) => rows[0]!.n);
       return seg("exemplars-count", () => {
         const row = db.prepare("SELECT COUNT(*) AS n FROM code_exemplars").get() as { n: number };
         return row.n;

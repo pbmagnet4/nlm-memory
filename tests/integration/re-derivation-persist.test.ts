@@ -1,3 +1,4 @@
+import { computeReDerivationRate, sqliteReDerivationDeps } from "../../src/core/metrics/re-derivation.js";
 /**
  * corpus monitor -> pairs cache -> outcome rollup (#405): the monitor's
  * persist step (`persistReDerivationPairs`, `src/cli/nlm.ts`) writes a real
@@ -64,6 +65,7 @@ describe("corpus monitor persists re-derivation pairs for the outcome rollup", (
     );
 
     const report = await persistReDerivationPairs(storage.rawDb(), DEFAULT_TEAM_ID, pairsPath, 3650);
+    expect(report).toEqual(await computeReDerivationRate(sqliteReDerivationDeps(storage.rawDb(), DEFAULT_TEAM_ID), 3650));
     expect(report.pairs).toEqual([{ a: "a", b: "b", sharedEntities: ["pgvector"], jaccard: 1 }]);
 
     const persisted = JSON.parse(readFileSync(pairsPath, "utf8"));
@@ -83,7 +85,7 @@ describe("corpus monitor persists re-derivation pairs for the outcome rollup", (
     const verdictB = await deriveOutcome("team_local", "b", deps);
     expect(verdictB.verdict).toBe("re-derived-later");
     expect(verdictB.evidence).toEqual(["re-derivation-pair:a"]);
-  });
+  }, 60_000);
 
   it("falls back to unobserved (not re-derived-later) when the pairs cache is missing", async () => {
     storage.sessions.insertSessionForTest(

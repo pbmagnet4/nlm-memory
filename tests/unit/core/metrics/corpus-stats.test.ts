@@ -334,3 +334,19 @@ describe("T3367 corpus segment naming", () => {
     }
   });
 });
+
+
+it("routes all corpus SQL through the read pool", async () => {
+  const queries: string[] = [];
+  const pool = { query: async (sql: string) => {
+    queries.push(sql);
+    if (sql.includes("bodyBytes")) return [{ bodyBytes: 0, cappedBodies: 0 }];
+    if (sql.includes("hapaxEntities")) return [{ entities: 0, hapaxEntities: 0 }];
+    if (sql.includes("factsActive")) return [{ factsActive: 0, factsSuperseded: 0, factsRetired: 0 }];
+    return [{ n: 0 }];
+  } };
+  const db = { prepare: () => { throw new Error("unexpected main-thread SQL"); } };
+  const deps = sqliteCorpusStatsDeps(db, ":memory:", undefined, pool as never);
+  await Promise.all([deps.getSessions(), deps.getBodyStats(), deps.getEntityStats(), deps.getFactStats(), deps.getMarkers(), deps.getExemplars()]);
+  expect(queries).toHaveLength(6);
+});

@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { computeReDerivationOffLoop } from "../core/metrics/re-derivation-offloop.js";
 import { WorkTracker } from "@core/lifecycle/work-tracker.js";
 import { ManagedTimers } from "@core/lifecycle/timers.js";
 import { createShutdown } from "@core/lifecycle/shutdown.js";
@@ -260,8 +261,7 @@ export async function persistReDerivationPairs(
   pairsPath: string,
   windowDays: number,
 ): Promise<Awaited<ReturnType<typeof computeReDerivationRate>>> {
-  const deps = sqliteReDerivationDeps(rawDb, tenantId);
-  const report = await computeReDerivationRate(deps, windowDays);
+  const report = await computeReDerivationOffLoop(rawDb, tenantId, windowDays);
   // Write-temp-then-rename: the outcome adapters read this file on every
   // get_session, so a crash mid-write must never leave truncated JSON at
   // the final path. rename is atomic within the same directory.
