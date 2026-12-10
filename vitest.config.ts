@@ -1,7 +1,7 @@
 import { defineConfig } from "vitest/config";
 import { fileURLToPath } from "node:url";
 import { mkdtempSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { cpus, loadavg, tmpdir } from "node:os";
 import { join } from "node:path";
 
 // Every tenant state file (query_log, hook-log, memo state, ...) resolves under
@@ -13,8 +13,17 @@ import { join } from "node:path";
 // Individual tests that set NLM_QUERY_LOG still win; this is the floor.
 const TEST_STATE_ROOT = mkdtempSync(join(tmpdir(), "nlm-test-state-"));
 
+// Leave CPU capacity for other work on the shared host so tests do not time out under load.
+function maxTestWorkers(): number {
+  const count = cpus().length;
+  return Math.max(2, Math.min(count - Math.ceil(loadavg()[0]), Math.floor(count / 2)));
+}
+
 export default defineConfig({
   test: {
+    maxWorkers: process.env.VITEST_MAX_WORKERS === undefined
+      ? maxTestWorkers()
+      : Number(process.env.VITEST_MAX_WORKERS),
     globals: false,
     environment: "node",
     include: ["tests/**/*.test.ts"],
