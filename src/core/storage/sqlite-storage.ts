@@ -105,12 +105,12 @@ export class SqliteStorage implements Storage {
   static create(opts: SqliteStorageOptions): SqliteStorage {
     const sessions = new SqliteSessionStore(opts);
     const db = sessions.rawDb();
-    const reader = new SqliteSemanticReader(db.name);
-    sessions.semanticReader = reader;
     // T3358: pooled read-only workers for the recall/health SQL reads. Only
     // file-backed handles get a pool (`:memory:`/anonymous run inline); the
     // pool boots lazily on the first query and is closed with the storage.
     const dbPath = fileBackedDbPath(db);
+    const reader = dbPath === null ? undefined : new SqliteSemanticReader(dbPath);
+    if (reader) sessions.semanticReader = reader;
     const readPool = dbPath === null ? undefined : new SqliteReadPool(dbPath);
     sessions.readPool = readPool;
     // T3401: the insertSession txn runs on a single writer worker thread so

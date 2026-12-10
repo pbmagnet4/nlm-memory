@@ -13,11 +13,18 @@ import { existsSync } from "node:fs";
 import { Worker } from "node:worker_threads";
 import type Database from "better-sqlite3";
 
+export function isMemoryDbPath(path: string): boolean {
+  if (path === ":memory:" || path === "") return true;
+  if (!path.startsWith("file:")) return false;
+  const [name, query = ""] = path.slice(5).split("?", 2);
+  return name === ":memory:" || new URLSearchParams(query).get("mode") === "memory";
+}
+
 /** Absolute path of a file-backed handle, or null when a second connection
  *  cannot see it (`:memory:`, anonymous, or not written to disk yet). */
 export function fileBackedDbPath(db: Database.Database): string | null {
   const name = (db as unknown as { name?: unknown }).name;
-  if (typeof name !== "string" || name === "" || name === ":memory:") return null;
+  if (typeof name !== "string" || isMemoryDbPath(name)) return null;
   if (!existsSync(name)) return null;
   return name;
 }

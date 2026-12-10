@@ -1,3 +1,4 @@
+import { isMemoryDbPath } from "./one-shot-worker.js";
 import { SqlitePropertyStore, type ResolvedRepositoryOrigin } from "./sqlite-property-store.js";
 import { propertyAssociationsEnabled } from "@core/properties/model.js";
 import { isAbsolute } from "node:path";
@@ -304,7 +305,7 @@ export class SqliteSessionStore implements SessionStore {
    * other callers should reach SessionStore via storage.sessions.
    */
   constructor(opts: SqliteSessionStoreOptions) {
-    const dbPath = opts.dbPath === ":memory:" ? opts.dbPath : resolve(opts.dbPath);
+    const dbPath = isMemoryDbPath(opts.dbPath) ? ":memory:" : resolve(opts.dbPath);
     const parent = dirname(dbPath);
     if (!existsSync(parent)) mkdirSync(parent, { recursive: true });
 
