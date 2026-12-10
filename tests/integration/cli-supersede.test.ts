@@ -93,7 +93,11 @@ function makeIO(overrides: Partial<CapturedIO> = {}): CapturedIO {
   return captured;
 }
 
-describe("executeSupersede", () => {
+// File-backed storage: each recall boots the read-pool worker threads (T3358),
+// which compile under tsx in tests. The end-to-end prompt case takes ~8s alone
+// and passed 15s under gate load (12-09, 12-10); same budget as the other
+// worker-spawning tests.
+describe("executeSupersede", { timeout: 60_000 }, () => {
   let tmp: string;
   let storage: SqliteStorage;
   let store: SqliteSessionStore;
