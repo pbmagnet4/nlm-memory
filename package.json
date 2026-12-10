@@ -55,7 +55,7 @@
     "test:watch": "vitest",
     "test:unit": "vitest run tests/unit",
     "test:integration": "vitest run tests/integration",
-    "test:pg": "vitest run .pg.test.ts --test-timeout=20000",
+    "test:pg": "vitest run .pg.test.ts",
     "typecheck": "tsc -p tsconfig.json --noEmit && tsc -p tsconfig.test.json && tsc -p tsconfig.scripts.json",
     "gen:voice-rules-schema": "tsx scripts/gen-voice-rules-schema.ts",
     "bench:longmemeval": "tsx scripts/longmemeval/run-harness.ts",

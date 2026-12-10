@@ -40,7 +40,13 @@ export default defineConfig({
     // T3358, writer T3401) that compile under tsx: milliseconds alone, 2-8s
     // each when the land gate runs the suite on a loaded host. 5s failed on
     // 2026-11-23; 15s failed five lands on different tests 12-09..12-10 (T3552).
+    // One global budget, not per-suite ones: per-suite bumps kept missing the
+    // next suite. Hooks boot and close the same workers (warmReadPool in
+    // beforeEach, storage.close in afterEach), so they get the same budget.
+    // In-code warm-ups keep their own 5s deadlines and fall back to lazy boot.
     testTimeout: 30_000,
+    hookTimeout: 30_000,
+    teardownTimeout: 30_000,
     // Spec C: MCP recall_sessions defaults rewrite=true in production. In
     // tests the LLM stubs throw on rewriteForRecall — disable the default so
     // existing tests don't accidentally trigger the rewrite path. Individual
