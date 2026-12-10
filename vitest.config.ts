@@ -15,15 +15,20 @@ const TEST_STATE_ROOT = mkdtempSync(join(tmpdir(), "nlm-test-state-"));
 
 // Leave CPU capacity for other work on the shared host so tests do not time out under load.
 function maxTestWorkers(): number {
+  const override = process.env.VITEST_MAX_WORKERS;
+  if (override !== undefined) {
+    const n = Number(override);
+    if (!Number.isInteger(n) || n < 1) throw new Error(`VITEST_MAX_WORKERS must be a positive integer, got "${override}"`);
+    return n;
+  }
   const count = cpus().length;
-  return Math.max(2, Math.min(count - Math.ceil(loadavg()[0]), Math.floor(count / 2)));
+  const spare = count - Math.ceil(loadavg()[0]);
+  return Math.min(count, Math.max(1, Math.min(spare, Math.floor(count / 2))));
 }
 
 export default defineConfig({
   test: {
-    maxWorkers: process.env.VITEST_MAX_WORKERS === undefined
-      ? maxTestWorkers()
-      : Number(process.env.VITEST_MAX_WORKERS),
+    maxWorkers: maxTestWorkers(),
     globals: false,
     environment: "node",
     include: ["tests/**/*.test.ts"],
