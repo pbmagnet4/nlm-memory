@@ -13,8 +13,10 @@ import { existsSync } from "node:fs";
 import { Worker } from "node:worker_threads";
 import type Database from "better-sqlite3";
 
+/** True for SQLite in-memory names (`:memory:`, `file::memory:`, `?mode=memory`).
+ *  Not for "": an empty input path is a config error and must fail to open. */
 export function isMemoryDbPath(path: string): boolean {
-  if (path === ":memory:" || path === "") return true;
+  if (path === ":memory:") return true;
   if (!path.startsWith("file:")) return false;
   const [name, query = ""] = path.slice(5).split("?", 2);
   return name === ":memory:" || new URLSearchParams(query).get("mode") === "memory";
@@ -24,7 +26,8 @@ export function isMemoryDbPath(path: string): boolean {
  *  cannot see it (`:memory:`, anonymous, or not written to disk yet). */
 export function fileBackedDbPath(db: Database.Database): string | null {
   const name = (db as unknown as { name?: unknown }).name;
-  if (typeof name !== "string" || isMemoryDbPath(name)) return null;
+  // An anonymous temp handle reports name "": no second connection can see it.
+  if (typeof name !== "string" || name === "" || isMemoryDbPath(name)) return null;
   if (!existsSync(name)) return null;
   return name;
 }

@@ -25,3 +25,7 @@ describe("in-memory database paths", () => {
     }
   });
 });
+
+it("an empty dbPath fails to open instead of silently using an in-memory database", () => {
+  expect(() => SqliteStorage.create({ dbPath: "", migrationsDir })).toThrow(/SQLITE_CANTOPEN|unable to open|directory/i);
+});
