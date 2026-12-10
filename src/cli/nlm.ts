@@ -416,19 +416,15 @@ export async function buildStack() {
     if (restored.archivedTo) console.error(`  previous db archived at ${restored.archivedTo}`);
   }
   const storage = await buildStorage(dbPath(), true);
-  // T3358: warm the read pool before serving so the first recall never pays
-  // worker startup inside its lane budget. SQLite only: Pg init already ran
-  // inside buildStorage and must not run twice.
+  // T3358: warm the SQLite read pool before serving to reduce cold keyword
+  // recall latency. Pg init already ran inside buildStorage.
+  // T3538: semantic workers start on first use and finish booting even if
+  // the request that started them is cancelled.
   if (storage instanceof SqliteStorage) {
     await storage.init();
     const warmStatus = await storage.warmReadPool();
     if (warmStatus !== "warm") {
       console.error(`[nlm] read pool warmup ${warmStatus}, continuing with lazy boot`);
-    }
-    try {
-      await storage.sessions.semanticReader?.warmup();
-    } catch (e) {
-      console.error(`[nlm] semantic reader warmup failed, continuing with lazy boot: ${e instanceof Error ? e.message : String(e)}`);
     }
     // T3401 follow-up: the writer worker is lazy (see SqliteStorage.init),
     // so warm it here — before serving — or the first insert would pay

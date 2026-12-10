@@ -12,16 +12,22 @@ export type SemanticRead = {
   // The voice lane's filter carries the store-resolved install_scope, so the
   // worker never resolves a scope of its own (T2438).
   | { readonly lane: "writing-samples"; readonly options: WritingSampleReadFilter });
-export type SemanticWorkerRequest = SemanticRead | { readonly lane: "warmup" };
 export type SemanticRows = readonly SemanticNeighbor[] | readonly FactSemanticNeighbor[] | readonly WritingSampleHit[];
 interface Pending {
-  readonly request: SemanticWorkerRequest;
+  readonly request: SemanticRead;
   readonly signal: AbortSignal | undefined;
   readonly resolve: (rows: SemanticRows) => void;
   readonly reject: (error: Error) => void;
   readonly cleanup: () => void;
 }
-interface Slot { readonly worker: Worker; pending?: Pending | undefined; stopping?: Promise<number> | undefined }
+interface Slot {
+  readonly worker: Worker;
+  ready: boolean;
+  startupTimer?: ReturnType<typeof setTimeout>;
+  pending?: Pending | undefined;
+  stopping?: Promise<number> | undefined;
+}
+type WorkerReply = { ready: true } | { rows?: SemanticRows; error?: string; sqlMs: number };
 
 /** Only the measured vector reads leave the main connection. No SQL comes from callers. */
 export class SqliteSemanticReader {
@@ -31,32 +37,6 @@ export class SqliteSemanticReader {
   constructor(private readonly dbPath: string, private readonly onRead?: (lane: SemanticRead["lane"], sqlMs: number) => void) {}
 
   read(request: SemanticRead, signal?: AbortSignal): Promise<SemanticRows> {
-    return this.enqueue(request, signal);
-  }
-
-  /** Boots both workers before serving, waiting at most 5s. A probe is never
-   *  aborted: aborting terminates its worker, and a slot whose terminate hangs
-   *  is held until exit (the worker bound), which would leave reads waiting.
-   *  A slow probe keeps booting in the background and then serves reads; the
-   *  timeout only stops the wait. Each probe settles on its own. */
-  async warmup(): Promise<void> {
-    const probes = [this.enqueue({ lane: "warmup" }), this.enqueue({ lane: "warmup" })];
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    const timeout = new Promise<"timeout">((resolve) => { timer = setTimeout(() => resolve("timeout"), 5_000); });
-    try {
-      const outcome = await Promise.race([Promise.allSettled(probes), timeout]);
-      if (outcome === "timeout") {
-        for (const p of probes) p.catch(() => {});
-        throw new Error("semantic reader warmup timed out after 5000ms; workers keep booting");
-      }
-      const failed = outcome.filter((r): r is PromiseRejectedResult => r.status === "rejected");
-      if (failed.length === outcome.length) throw failed[0]!.reason;
-    } finally {
-      clearTimeout(timer);
-    }
-  }
-
-  private enqueue(request: SemanticWorkerRequest, signal?: AbortSignal): Promise<SemanticRows> {
     if (signal?.aborted) return Promise.reject(signal.reason);
     if (this.closed) return Promise.reject(new Error("semantic reader closed"));
     if (this.queue.length >= 8) return Promise.reject(new Error("semantic read queue full"));
@@ -67,7 +47,11 @@ export class SqliteSemanticReader {
         const slot = [...this.slots].find((s) => s.pending === pending);
         pending.cleanup();
         reject(new Error("semantic read cancelled"));
-        if (slot) { slot.pending = undefined; this.stop(slot); }
+        if (slot) {
+          slot.pending = undefined;
+          if (slot.ready) this.stop(slot);
+          this.drain();
+        }
       };
       const pending: Pending = { request, signal, resolve, reject, cleanup: () => signal?.removeEventListener("abort", abort) };
       signal?.addEventListener("abort", abort, { once: true });
@@ -81,14 +65,27 @@ export class SqliteSemanticReader {
     const url = source ? new URL(`data:text/javascript,${encodeURIComponent(
       `import { createRequire } from 'node:module'; const require = createRequire(${JSON.stringify(import.meta.url)}); const { register } = require('tsx/esm/api'); register(); await import(${JSON.stringify(entry.href.replace(/\.js$/, ".ts"))});`,
     )}`) : entry;
-    const slot: Slot = { worker: new Worker(url, { workerData: { dbPath: this.dbPath } }) };
+    const slot: Slot = { worker: new Worker(url, { workerData: { dbPath: this.dbPath } }), ready: false };
     this.slots.add(slot);
-    slot.worker.on("message", (reply: { rows?: SemanticRows; error?: string; sqlMs: number }) => {
+    slot.startupTimer = setTimeout(() => {
+      slot.pending?.cleanup();
+      slot.pending?.reject(new Error("semantic worker startup timed out"));
+      slot.pending = undefined;
+      this.stop(slot);
+    }, 30_000).unref();
+    slot.worker.on("message", (reply: WorkerReply) => {
+      if (slot.stopping) return;
+      if ("ready" in reply) {
+        clearTimeout(slot.startupTimer);
+        slot.ready = true;
+        this.dispatch(slot);
+        return;
+      }
       const pending = slot.pending;
-      if (!pending || slot.stopping) return;
+      if (!pending) return;
       slot.pending = undefined;
       pending.cleanup();
-      if (pending.request.lane !== "warmup") this.onRead?.(pending.request.lane, reply.sqlMs);
+      this.onRead?.(pending.request.lane, reply.sqlMs);
       if (reply.error) pending.reject(new Error(reply.error));
       else pending.resolve(reply.rows!);
       this.drain();
@@ -100,6 +97,7 @@ export class SqliteSemanticReader {
       this.stop(slot);
     });
     slot.worker.on("exit", () => {
+      clearTimeout(slot.startupTimer);
       slot.pending?.cleanup();
       slot.pending?.reject(new Error("semantic read worker exited"));
       slot.pending = undefined;
@@ -109,7 +107,19 @@ export class SqliteSemanticReader {
     return slot;
   }
   private stop(slot: Slot): void {
+    clearTimeout(slot.startupTimer);
     slot.stopping ??= slot.worker.terminate();
+  }
+  private dispatch(slot: Slot): void {
+    const pending = slot.pending;
+    if (!pending || !slot.ready) return;
+    try { slot.worker.postMessage(pending.request); }
+    catch {
+      pending.cleanup();
+      pending.reject(new Error("semantic read dispatch failed"));
+      slot.pending = undefined;
+      this.stop(slot);
+    }
   }
   private drain(): void {
     if (this.closed) return;
@@ -125,15 +135,8 @@ export class SqliteSemanticReader {
         continue;
       }
       if (!slot) return;
-      const pending = this.queue.shift()!;
-      slot.pending = pending;
-      try { slot.worker.postMessage(pending.request); }
-      catch {
-        pending.cleanup();
-        pending.reject(new Error("semantic read dispatch failed"));
-        slot.pending = undefined;
-        this.stop(slot);
-      }
+      slot.pending = this.queue.shift()!;
+      this.dispatch(slot);
     }
   }
   async close(): Promise<void> {
