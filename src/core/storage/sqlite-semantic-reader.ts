@@ -24,6 +24,9 @@ interface Pending {
 interface Slot { readonly worker: Worker; pending?: Pending | undefined; stopping?: Promise<number> | undefined }
 
 /** Only the measured vector reads leave the main connection. No SQL comes from callers. */
+const LIVE_WORKERS = 2;
+const MAX_THREADS = 4;
+
 export class SqliteSemanticReader {
   private readonly slots = new Set<Slot>();
   private readonly queue: Pending[] = [];
@@ -112,6 +115,14 @@ export class SqliteSemanticReader {
     });
     return slot;
   }
+  /** Up to LIVE_WORKERS serving workers. A stopping worker whose terminate
+   *  hangs no longer counts against that (it pinned the pool: T3538 review),
+   *  but every thread, stopping or not, counts against MAX_THREADS, so hung
+   *  native threads stay bounded. */
+  private spawnIfAllowed(): Slot | undefined {
+    const live = [...this.slots].filter((s) => !s.stopping).length;
+    return live < LIVE_WORKERS && this.slots.size < MAX_THREADS ? this.spawn() : undefined;
+  }
   private stop(slot: Slot): void {
     slot.stopping ??= slot.worker.terminate();
   }
@@ -120,8 +131,7 @@ export class SqliteSemanticReader {
     while (this.queue.length) {
       let slot: Slot | undefined;
       try {
-        slot = [...this.slots].find((s) => !s.pending && !s.stopping)
-          ?? (this.slots.size < 2 ? this.spawn() : undefined);
+        slot = [...this.slots].find((s) => !s.pending && !s.stopping) ?? this.spawnIfAllowed();
       } catch {
         const failed = this.queue.shift()!;
         failed.cleanup();

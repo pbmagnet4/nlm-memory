@@ -33,20 +33,55 @@ it("bounds workers and queue, aborts queued/active work, reaps workers on close"
   state.workers.forEach((w) => expect((w as unknown as { terminate: unknown }).terminate).toHaveBeenCalledOnce());
   await expect(reader.read(request, new AbortController().signal)).rejects.toThrow("closed");
 });
-it("a hanging native worker holds its slot until actual exit, even after response cancellation", async () => {
+it("a worker whose terminate hangs is replaced, but threads stay capped at four", async () => {
   const reader = new SqliteSemanticReader("fixture.sqlite");
-  const a = new AbortController(); const b = new AbortController(); const c = new AbortController();
+  const hang = () => new Promise<number>(() => {});
+  const a = new AbortController(); const b = new AbortController();
   const first = reader.read(request, a.signal).catch((e: unknown) => e);
   const second = reader.read(request, b.signal).catch((e: unknown) => e);
-  let reap!: (code: number) => void;
-  const worker = state.workers[0]! as EventEmitter & { terminate: ReturnType<typeof vi.fn> };
-  worker.terminate.mockImplementation(() => new Promise<number>((resolve) => { reap = resolve; }));
-  a.abort(); await first;
-  const queued = reader.read(request, c.signal).catch((e: unknown) => e);
-  expect(state.workers).toHaveLength(2);
-  worker.emit("exit", 0); reap(0);
+  for (const w of state.workers) (w as EventEmitter & { terminate: ReturnType<typeof vi.fn> }).terminate.mockImplementation(hang);
+  a.abort(); b.abort(); await Promise.all([first, second]);
+  // Both serving workers are stuck stopping; a new read still gets a fresh worker.
+  const third = reader.read(request);
   expect(state.workers).toHaveLength(3);
-  await reader.close(); await Promise.all([second, queued]);
+  state.workers[2]!.emit("message", { rows: [], sqlMs: 1 });
+  expect(await third).toEqual([]);
+  // A fourth thread is allowed while two are stuck; a fifth is not.
+  const c = new AbortController(); const d = new AbortController();
+  const fourth = reader.read(request, c.signal).catch((e: unknown) => e);
+  const fifth = reader.read(request, d.signal).catch((e: unknown) => e);
+  expect(state.workers).toHaveLength(4);
+  (state.workers[2] as EventEmitter & { terminate: ReturnType<typeof vi.fn> }).terminate.mockImplementation(hang);
+  (state.workers[3] as EventEmitter & { terminate: ReturnType<typeof vi.fn> }).terminate.mockImplementation(hang);
+  c.abort(); d.abort(); await Promise.all([fourth, fifth]);
+  expect(state.workers).toHaveLength(4);
+  // Once a stuck thread really exits, the queue makes progress again.
+  const sixth = reader.read(request);
+  expect(state.workers).toHaveLength(4);
+  state.workers[0]!.emit("exit", 0);
+  expect(state.workers).toHaveLength(5);
+  state.workers[4]!.emit("message", { rows: [], sqlMs: 1 });
+  expect(await sixth).toEqual([]);
+  for (const w of state.workers.slice(1, 4)) w.emit("exit", 0);
+  await reader.close();
+});
+it("warmup probes that hang with hanging terminates do not starve later reads", async () => {
+  vi.useFakeTimers();
+  const reader = new SqliteSemanticReader("fixture.sqlite");
+  try {
+    const warm = reader.warmup().catch((e: unknown) => e);
+    for (const w of state.workers) (w as EventEmitter & { terminate: ReturnType<typeof vi.fn> }).terminate.mockImplementation(() => new Promise<number>(() => {}));
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect(await warm).toBeInstanceOf(Error);
+    const read = reader.read(request);
+    expect(state.workers).toHaveLength(3);
+    state.workers[2]!.emit("message", { rows: [], sqlMs: 1 });
+    expect(await read).toEqual([]);
+    for (const w of state.workers.slice(0, 2)) w.emit("exit", 0);
+  } finally {
+    await reader.close();
+    vi.useRealTimers();
+  }
 });
 it("cleans listeners on result, worker error, and constructor error", async () => {
   const reader = new SqliteSemanticReader("fixture.sqlite");
