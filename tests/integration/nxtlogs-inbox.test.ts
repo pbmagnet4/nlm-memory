@@ -3,7 +3,6 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { reembedCorpus } from "../../src/core/embedding/embed-backfill.js";
-import { expandMemories } from "../../src/core/health/relevance-judge.js";
 import { RecallService } from "../../src/core/recall/recall-service.js";
 import { scanNxtLogsInbox } from "../../src/core/sources/nxtlogs-inbox.js";
 import { SqliteStorage } from "../../src/core/storage/sqlite-storage.js";
@@ -73,10 +72,6 @@ describe("NxtLogs lesson inbox", () => {
     expect(await storage.sessions.listBackfillCandidates(DEFAULT_TEAM_ID, {
       cutoff: "2027-01-01T00:00:00Z", reprocess: true,
     })).toEqual([]);
-    const recall = await lookup();
-    expect(await expandMemories(storage.sessions, [{
-      ts: 0, conversationId: "example", promptPreview: "example", memoryIds: [recall.results[0]!.id],
-    }])).toEqual(new Map());
   });
 
   it("deduplicates a replay, preserving the original on a conflicting filename", async () => {

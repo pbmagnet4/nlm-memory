@@ -66,7 +66,6 @@ import { deriveScope } from "@core/scope/derive-scope.js";
 import { loadAliasMap } from "@core/scope/alias-map.js";
 import { scopeStampEnabled } from "@core/scope/stamp-flag.js";
 import { DEFAULT_TEAM_ID } from "@core/tenancy/default-team.js";
-import { relevanceStatePath, RELEVANCE_WINDOW_MS } from "@core/health/relevance-judge.js";
 
 function bindWorkstreamsEnabled(): boolean {
   return process.env["NLM_WORKSTREAM_BIND"] === "true";
@@ -199,14 +198,6 @@ export interface SchedulerOptions {
    *  wholesale (it is one write-heavy unit). Narrowed to the one method the
    *  tick needs so tests pass a plain fake. See core/health/disk-guard.ts. */
   readonly diskGuard?: { shouldSkip(job: string): Promise<boolean> } | null;
-  /** T1782 nightly relevance-precision judge (core/health/relevance-judge.ts).
-   *  The daemon owns what it means — the gate's configuration, which store to
-   *  expand ids from, where the sample lands — and the scheduler owns when it
-   *  may run (once per 24 h), that the disk guard gets the first say, and that
-   *  a minutes-long network job never blocks a tick. Absent or `enabled() ===
-   *  false` (the default: NLM_RELEVANCE_JUDGE unset) costs one file read a
-   *  tick and fires nothing. */
-  readonly relevanceNightly?: { readonly enabled: () => boolean; readonly run: () => Promise<unknown> } | null;
   /** T1770 integrity sweep runner. Defaults to the off-loop worker
    *  (`runCheapChecksOffLoop`): file-backed SQLite opens a separate
    *  read-only connection in a worker thread, `:memory:` falls back to the
@@ -233,7 +224,7 @@ export interface TickReport {
 }
 
 export class ScanScheduler {
-  private readonly opts: Required<Omit<SchedulerOptions, "embedder" | "factStore" | "signalStore" | "installScope" | "exemplarStore" | "codeEmbedder" | "workstreams" | "classifierDescriptor" | "tenantId" | "ingestGate" | "diskGuard" | "relevanceNightly" | "integrityRunner">> & {
+  private readonly opts: Required<Omit<SchedulerOptions, "embedder" | "factStore" | "signalStore" | "installScope" | "exemplarStore" | "codeEmbedder" | "workstreams" | "classifierDescriptor" | "tenantId" | "ingestGate" | "diskGuard" | "integrityRunner">> & {
     readonly tenantId: string;
     readonly embedder: LLMClient | null;
     readonly factStore: SqliteFactStore | PgFactStore | null;
@@ -245,16 +236,12 @@ export class ScanScheduler {
     readonly classifierDescriptor: { readonly provider: string; readonly model: string } | undefined;
     readonly ingestGate: IngestGate | null;
     readonly diskGuard: { shouldSkip(job: string): Promise<boolean> } | null;
-    readonly relevanceNightly: { readonly enabled: () => boolean; readonly run: () => Promise<unknown> } | null;
     readonly integrityRunner: ((db: Database.Database) => Promise<ReadonlyArray<Violation>>) | null;
   };
   private readonly aliasToLabel: ReadonlyMap<string, string>;
   /** Periodic background passes (dream lane), run from the tick tail. */
   private readonly dreamPasses: DreamPassSpec[] = [];
   private readonly dreamPassLastRun = new Map<string, number>();
-  /** One nightly relevance judge at a time — it outlives the tick that fired it. */
-  private relevanceRunning = false;
-  private relevanceTask: Promise<void> | null = null;
   private readonly activeTicks = new Set<Promise<TickReport>>();
   private stopped = true;
   /** Hash of the normalized text last classified per source; a touch that adds no content is not re-classified. */
@@ -298,7 +285,6 @@ export class ScanScheduler {
       logger: opts.logger ?? ((msg) => console.error(msg)),
       loopThresholdMs: opts.loopThresholdMs ?? DEFAULT_LOOP_THRESHOLD_MS,
       diskGuard: opts.diskGuard ?? null,
-      relevanceNightly: opts.relevanceNightly ?? null,
       integrityRunner: opts.integrityRunner ?? null,
     };
     this.aliasToLabel = loadAliasToLabel();
@@ -385,8 +371,8 @@ export class ScanScheduler {
   }
 
   async drain(): Promise<void> {
-    while (this.activeTicks.size > 0 || this.relevanceTask) {
-      await Promise.allSettled([...this.activeTicks, ...(this.relevanceTask ? [this.relevanceTask] : [])]);
+    while (this.activeTicks.size > 0) {
+      await Promise.allSettled([...this.activeTicks]);
     }
   }
 
@@ -419,40 +405,6 @@ export class ScanScheduler {
     return withActiveJob(name, () =>
       timeJob(name, fn, { logger: this.opts.logger, thresholdMs: this.opts.loopThresholdMs }),
     );
-  }
-
-  /**
-   * T1782: fire the nightly relevance sample. Deliberately *not* awaited — the
-   * job is minutes of network time (measured p95 20 s per judge call), and a tick
-   * that waits on an inference host is the exact shape the loop monitor exists
-   * to catch; it would also sit inside `withActiveJob("scheduler-tick")` and get
-   * blamed for stalls it does not cause. Gates, cheapest first: the flag, the
-   * once-a-night marker, the disk guard (the job writes, so it asks like every
-   * other job). The marker is written before the run, so a night that fails
-   * against an offline judge costs one WARN a day rather than a retry every tick.
-   */
-  private fireRelevanceNightly(): void {
-    const job = this.opts.relevanceNightly;
-    if (!job || !job.enabled() || this.relevanceRunning) return;
-    const marker = relevanceStatePath();
-    const now = Date.now();
-    const last = lastRanAt(marker, "attemptedAt");
-    if (last !== null && now - last < RELEVANCE_WINDOW_MS) return;
-    this.relevanceRunning = true;
-    markRan(marker, "attemptedAt", now);
-    this.relevanceTask = (async () => {
-      if (this.opts.diskGuard && (await this.opts.diskGuard.shouldSkip("relevance-nightly"))) return;
-      await job.run();
-    })()
-      .catch((e: unknown) => {
-        this.opts.logger(
-          `[relevance] WARN nightly judge failed (${e instanceof Error ? e.message : String(e)}); the last sample stands`,
-        );
-      })
-      .finally(() => {
-        this.relevanceRunning = false;
-        this.relevanceTask = null;
-      });
   }
 
   private async runTick(): Promise<TickReport> {
@@ -514,8 +466,6 @@ export class ScanScheduler {
         this.opts.logger(`[integrity] check error: ${e instanceof Error ? e.message : String(e)}`);
       }
     }
-    // T1782: fired, never awaited — see fireRelevanceNightly.
-    this.fireRelevanceNightly();
 
     let classifierDown = false;
     const pending: Array<{ adapter: TranscriptAdapter; item: Awaited<ReturnType<typeof scanOnce>>[number] }> = [];

@@ -22,6 +22,13 @@ describe("warnOnRetiredEnvKeysOnce", () => {
     expect(logs[0]).toContain("NLM_INGEST_GATE");
   });
 
+  it.each(["NLM_RELEVANCE_JUDGE", "NLM_RELEVANCE_JUDGE_BASE_URL", "NLM_RELEVANCE_JUDGE_MODEL"])("warns for retired %s", (key) => {
+    const logs: string[] = [];
+    expect(warnOnRetiredEnvKeysOnce({ [key]: "on" }, (m) => logs.push(m))).toBe(true);
+    expect(logs[0]).toContain(key);
+    expect(logs[0]).toContain("ignored");
+  });
+
   it("stays silent when no retired key is set", () => {
     const logs: string[] = [];
     expect(warnOnRetiredEnvKeysOnce({}, (m) => logs.push(m))).toBe(false);
