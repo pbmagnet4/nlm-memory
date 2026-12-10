@@ -1,3 +1,5 @@
+**Retired 2026-12-10 (T1785):** The nightly recall-relevance metric was never calibrated, its judge had produced no results since 2026-12-03, and nothing consumed the metric. Data under `<dataDir>/relevance/` is no longer written.
+
 # T1782 step 3 — can Clef judge recall relevance offline? (evaluation only)
 
 Question: the recall hook injects session memories under a prompt and nothing measures

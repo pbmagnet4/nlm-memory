@@ -7,6 +7,9 @@
 
 const RETIRED_KEYS = [
   "NLM_INGEST_GATE",
+  "NLM_RELEVANCE_JUDGE",
+  "NLM_RELEVANCE_JUDGE_BASE_URL",
+  "NLM_RELEVANCE_JUDGE_MODEL",
   "NLM_CLEF_BASE_URL",
   "NLM_CLEF_PATH",
   "NLM_CLEF_MODEL",
@@ -24,7 +27,7 @@ export function warnOnRetiredEnvKeysOnce(
   const set = RETIRED_KEYS.filter((k) => (env[k] ?? "").trim() !== "");
   if (set.length === 0) return false;
   warned = true;
-  log(`[nlm] WARN ${set.join(",")} is set but retired and ignored (Clef was retired fleet-wide)`);
+  log(`[nlm] WARN ${set.join(",")} is set but retired and ignored`);
   return true;
 }
 

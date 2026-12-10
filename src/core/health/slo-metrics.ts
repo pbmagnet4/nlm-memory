@@ -20,12 +20,6 @@
  *   • Ingest/classify lag — the last /api/health/ingest report the daemon
  *     sampled (`recordIngestReport`), reduced to minute gauges. A gauge, not
  *     a counter: a sample older than the queried window reads as missing.
- *   • Relevance precision — the nightly relevance judge (T1782, see
- *     core/health/relevance-judge.ts) records the share of sampled injections
- *     it judged relevant. Also a gauge, and deliberately *not* a target: on the
- *     eval holdout the judge cannot both keep most of the relevant memories and
- *     drop most of the noise, so this number is trend-only and nothing in the
- *     recall path reads it.
  *
  * Persistence: one small JSON file (slo-metrics.json) in the tenant state
  * dir, written atomically by `persist()` on the daemon's refresh timer —
@@ -146,19 +140,6 @@ export interface SloIngestSample {
   readonly summary: string;
 }
 
-/** One night's relevance measurement (T1782). `threshold`/`model`/
- *  `phrasing` travel with the value because the number is only comparable
- *  night to night while they stay fixed. */
-export interface SloRelevanceSample {
-  readonly at: number;
-  /** Share of the sampled (prompt, memory) pairs the judge kept, 0-1. */
-  readonly value: number;
-  readonly pairs: number;
-  readonly threshold: number;
-  readonly model: string;
-  readonly phrasing: string;
-}
-
 export interface SloState {
   readonly savedAt: number;
   readonly recall: readonly SloRecallEvent[];
@@ -169,7 +150,6 @@ export interface SloState {
   /** Per-stage recall timings from the hook-sourced query_log tail (T1770). */
   readonly stageSamples: readonly SloStageSample[];
   readonly ingest: SloIngestSample | null;
-  readonly relevance: SloRelevanceSample | null;
 }
 
 const MAX_WINDOW_MS = SLO_WINDOW_MS["7d"];
@@ -189,7 +169,6 @@ const EMPTY_STATE: SloState = {
   stalls: [],
   stageSamples: [],
   ingest: null,
-  relevance: null,
 };
 
 function round1(v: number): number {
@@ -197,7 +176,7 @@ function round1(v: number): number {
 }
 
 /** Drop events past the largest supported window (clock-skewed future ts kept
- *  — they belong to a window query, not to pruning). Both gauges survive:
+ *  — they belong to a window query, not to pruning). The ingest gauge survives:
  *  window membership is decided at query time, not here. */
 export function pruneSloState(state: SloState, nowMs: number): SloState {
   const cutoff = nowMs - MAX_WINDOW_MS;
@@ -216,7 +195,6 @@ export function pruneSloState(state: SloState, nowMs: number): SloState {
       ? stageSamples.slice(stageSamples.length - MAX_STAGE_SAMPLES)
       : stageSamples,
     ingest: state.ingest,
-    relevance: state.relevance,
   };
 }
 
@@ -290,15 +268,6 @@ export interface SloActual {
     readonly lagging: boolean;
     readonly timeouts1h: number;
     readonly summary: string;
-  } | null;
-  /** Nightly relevance-precision gauge; null when the last sample falls
-   *  outside the queried window (or the job is off). */
-  readonly relevancePrecision: {
-    readonly value: number;
-    readonly pairs: number;
-    readonly threshold: number;
-    readonly model: string;
-    readonly at: string;
   } | null;
 }
 
@@ -423,16 +392,6 @@ export function computeSloActual(
         summary: state.ingest.summary,
       }
     : null;
-  const relevance = state.relevance
-    && state.relevance.at >= from && state.relevance.at <= nowMs
-    ? {
-        value: state.relevance.value,
-        pairs: state.relevance.pairs,
-        threshold: state.relevance.threshold,
-        model: state.relevance.model,
-        at: new Date(state.relevance.at).toISOString(),
-      }
-    : null;
   return {
     outcomes: {
       total: recall.length,
@@ -454,13 +413,11 @@ export function computeSloActual(
     },
     recallStages,
     ingest,
-    relevancePrecision: relevance,
   };
 }
 
 /** Names of the targets the actuals violate. A null/absent measurement is
- *  never a breach — absence is reported by the null in `actual`. Note there is
- *  no relevance target: the nightly judge is a metric, not a gate (T1782). */
+ *  never a breach — absence is reported by the null in `actual`. */
 export function sloBreaches(
   actual: SloActual,
   targets: typeof SLO_TARGETS = SLO_TARGETS,
@@ -559,16 +516,6 @@ interface PersistedState {
     timeouts1h: number;
     summary: string;
   } | null;
-  /** Absent in files written before T1782; read back as null. Additive, so
-   *  schemaVersion stays 1 and an upgrade never discards live counters. */
-  relevance?: {
-    at: string;
-    value: number;
-    pairs: number;
-    threshold: number;
-    model: string;
-    phrasing: string;
-  } | null;
   /** Absent in files written before T3332; read back as empty. Additive, so
    *  schemaVersion stays 1 and an upgrade never discards live counters. */
   mcpRecall?: {
@@ -607,14 +554,6 @@ function serialize(state: SloState, hookCursor: HookCursor | null): string {
       lagging: state.ingest.lagging,
       timeouts1h: state.ingest.timeouts1h,
       summary: state.ingest.summary,
-    },
-    relevance: state.relevance && {
-      at: new Date(state.relevance.at).toISOString(),
-      value: state.relevance.value,
-      pairs: state.relevance.pairs,
-      threshold: state.relevance.threshold,
-      model: state.relevance.model,
-      phrasing: state.relevance.phrasing,
     },
     mcpRecall: (state.mcpRecall ?? []).map((e) => ({
       ts: new Date(e.ts).toISOString(),
@@ -687,20 +626,6 @@ function deserialize(raw: string): { state: SloState; hookCursor: HookCursor | n
     };
   }
   const savedAt = typeof p.savedAt === "string" ? Date.parse(p.savedAt) : Number.NaN;
-  let relevance: SloRelevanceSample | null = null;
-  if (p.relevance && typeof p.relevance === "object") {
-    const at = Date.parse(p.relevance.at);
-    const { value, pairs, threshold } = p.relevance;
-    if (
-      Number.isFinite(at)
-      && typeof value === "number" && Number.isFinite(value) && value >= 0 && value <= 1
-      && typeof pairs === "number" && Number.isInteger(pairs) && pairs > 0
-      && typeof threshold === "number" && Number.isFinite(threshold)
-      && typeof p.relevance.model === "string" && typeof p.relevance.phrasing === "string"
-    ) {
-      relevance = { at, value, pairs, threshold, model: p.relevance.model, phrasing: p.relevance.phrasing };
-    }
-  }
   const mcpRecall: SloMcpRecallEvent[] = [];
   for (const e of p.mcpRecall ?? []) {
     const ts = Date.parse(e?.ts ?? "");
@@ -725,7 +650,6 @@ function deserialize(raw: string): { state: SloState; hookCursor: HookCursor | n
       stalls,
       stageSamples,
       ingest,
-      relevance,
     },
     hookCursor: isValidHookCursor(p.hookCursor) ? { dev: p.hookCursor.dev, ino: p.hookCursor.ino, offset: p.hookCursor.offset } : null,
   };
@@ -829,11 +753,6 @@ export interface SloMetricsStore {
   recordStall(ms: number, ts?: number, jobs?: readonly string[]): void;
   /** Stash the latest /api/health/ingest report as minute gauges. */
   recordIngestReport(report: IngestLagReport): void;
-  /** Stash one nightly relevance sample (T1782). Whole-night only — the
-   *  judge records on success and leaves the previous sample standing when it
-   *  fails. Reported as `actual.relevancePrecision`, never compared to a
-   *  target. */
-  recordRelevance(sample: SloRelevanceSample): void;
   /** One directly-observed recall call (T3332: MCP recall_* tools, HTTP recall
    *  routes), labelled by tool + source. Reported under `actual.mcpRecall`
    *  for source "mcp"; hook stats stay in the hook-log tail. Never throws. */
@@ -1005,11 +924,6 @@ export function createSloMetricsStore(deps: SloMetricsDeps = {}): SloMetricsStor
 
     recordIngestReport(report: IngestLagReport): void {
       state = { ...state, ingest: computeIngestSample(report, now()) };
-    },
-
-    recordRelevance(sample: SloRelevanceSample): void {
-      if (!Number.isFinite(sample.at) || !Number.isFinite(sample.value)) return;
-      state = { ...state, relevance: sample };
     },
 
     recordRecall(

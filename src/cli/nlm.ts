@@ -66,7 +66,6 @@ import { offdiskDir, predeployKeepDays, runPredeployRetention, runWeeklyOffdiskC
 import { createDiskGuard } from "../core/health/disk-guard.js";
 import { fileBackedDbPath } from "../core/storage/one-shot-worker.js";
 import { createWalPredrainer, WAL_PREDRAIN_CHECK_INTERVAL_MS } from "../core/storage/wal-predrain.js";
-import { relevanceJudgeEnabled, runRelevanceNightly } from "../core/health/relevance-judge.js";
 import { createApp } from "../http/app.js";
 import { createMcpServer, listMergeSuggestionsHandler, mergeWorkstreamsHandler, rebindSessionHandler, recallWorkstreamHandler, renameWorkstreamHandler, retireWorkstreamHandler } from "../mcp/server.js";
 import { classifierEgressNotice } from "../llm/classifier-egress.js";
@@ -1289,23 +1288,6 @@ program
             workstreams: storage.workstreams,
             classifierDescriptor: { provider: classifier.provider, model: classifier.model },
             diskGuard,
-            // T1782: the nightly relevance sample lands in the same store
-            // /api/health/slo reads, persisted on record so the number survives a
-            // restart before the next refresh tick. The scheduler owns the flag,
-            // the once-a-night marker, the disk guard and the fact that this
-            // never blocks a tick; everything judge-specific lives here.
-            relevanceNightly: {
-              enabled: () => relevanceJudgeEnabled(),
-              run: () =>
-                runRelevanceNightly({
-                  sessions: store,
-                  logger: (m) => console.error(m),
-                  record: (sample) => {
-                    sloMetrics.recordRelevance(sample);
-                    sloMetrics.persist();
-                  },
-                }),
-            },
           });
           scheduler.start();
           console.error(

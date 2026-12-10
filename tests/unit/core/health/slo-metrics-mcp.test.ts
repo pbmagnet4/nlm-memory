@@ -89,7 +89,6 @@ describe("SloActual.mcpRecall (hook stats stay separate)", () => {
     recall: [{ ts: NOW - HOUR, outcome: "timeout" }],
     stalls: [],
     ingest: null,
-    relevance: null,
     mcpRecall: [
       { ts: NOW - HOUR, tool: "recall_sessions", source: "mcp", outcome: "ok", latencyMs: 100 },
       { ts: NOW - HOUR, tool: "recall_sessions", source: "mcp", outcome: "ok", latencyMs: 300 },
@@ -158,7 +157,6 @@ describe("T3360 judged breaches (hook off -> mcpRecall, hook on -> union)", () =
     mcpRecall: mcpEvents,
     stalls: [],
     ingest: null,
-    relevance: null,
   };
 
   it("hook off judges timeoutRate/recallP95 on mcpRecall only", async () => {
@@ -246,7 +244,6 @@ describe("T3360 judged breaches (hook off -> mcpRecall, hook on -> union)", () =
       mcpRecall: [],
       stalls: [{ ts: NOW - HOUR, ms: 900 }],
       ingest: { sampledAt: NOW - 1000, lagMinutes: 40, classifyLagMinutes: 30, lagging: true, timeouts1h: 2, summary: "s" },
-      relevance: null,
     };
     // Default install: the empty MCP section judges nulls, so only the
     // non-recall breaches fire — identical with or without the flag set.
