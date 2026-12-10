@@ -123,7 +123,10 @@ describe("sampleActiveFactsOffLoop", () => {
     } finally {
       await storage.close();
     }
-  });
+    // Three sequential worker spawns, each compiling the worker under tsx: under
+    // gate load that passed 15s and failed four lands (12-08..12-09). Same budget
+    // as the other worker-spawning tests (scan-read-pool, wal-predrain).
+  }, 60_000);
 
   it("falls back to the direct path for :memory: databases", async () => {
     const db = new Database(":memory:");
