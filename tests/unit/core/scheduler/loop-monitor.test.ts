@@ -125,9 +125,12 @@ describe("timeJob", () => {
 
   it("does not flag an async job that blocks nothing", async () => {
     const { lines, logger } = capture();
+    // Awaits 600ms against a 300ms threshold: counting the await as blocking
+    // would be flagged, while host timer jitter (seen above 40ms at gate load,
+    // T3552) stays well under the margin.
     await timeJob("awaits-only", async () => {
-      await sleep(80);
-    }, { logger, probe: syncSliceProbe(5), thresholdMs: 40 });
+      await sleep(600);
+    }, { logger, probe: syncSliceProbe(5), thresholdMs: 300 });
     expect(lines).toEqual([]);
   });
 
