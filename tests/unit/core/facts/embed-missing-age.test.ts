@@ -72,6 +72,22 @@ describe("oldestFactEmbedPending", () => {
     expect(oldestFactEmbedPending(storage.rawDb())).toEqual({ pending: 0, oldestAt: null });
   });
 
+  it("drives the backlog query from the pending table, not a scan of facts (T3525)", () => {
+    const db = storage.rawDb();
+    let sql = "";
+    const proxy = new Proxy(db, {
+      get(target, prop, receiver) {
+        if (prop === "prepare") return (s: string) => { sql = s; return target.prepare(s); };
+        const v = Reflect.get(target, prop, receiver);
+        return typeof v === "function" ? v.bind(target) : v;
+      },
+    });
+    oldestFactEmbedPending(proxy);
+    const plan = (db.prepare(`EXPLAIN QUERY PLAN ${sql}`).all() as { detail: string }[]).map((r) => r.detail);
+    expect(plan.some((d) => /^SCAN p\b/.test(d))).toBe(true);
+    expect(plan.some((d) => /^SCAN f\b/.test(d))).toBe(false);
+  });
+
   it("returns the oldest first-enqueue time and preserves it across retries", async () => {
     storage.facts.markEmbedPending("f0", "boom");
     storage.facts.markEmbedPending("f1", "boom");
