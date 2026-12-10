@@ -63,3 +63,38 @@ it("cleans listeners on result, worker error, and constructor error", async () =
   expect(getEventListeners(controller.signal, "abort")).toHaveLength(0);
   await reader.close();
 });
+it("warms both workers and reuses them for the first reads", async () => {
+  const reader = new SqliteSemanticReader("fixture.sqlite");
+  try {
+    const warm = reader.warmup();
+    expect(state.workers).toHaveLength(2);
+    for (const worker of state.workers) {
+      expect((worker as EventEmitter & { postMessage: ReturnType<typeof vi.fn> }).postMessage).toHaveBeenCalledWith({ lane: "warmup" });
+      worker.emit("message", { rows: [], sqlMs: 1 });
+    }
+    await warm;
+    const reads = [reader.read(request), reader.read(request)];
+    expect(state.workers).toHaveLength(2);
+    for (const worker of state.workers) worker.emit("message", { rows: [], sqlMs: 1 });
+    expect(await Promise.all(reads)).toEqual([[], []]);
+  } finally {
+    await reader.close();
+  }
+});
+it("bounds a stalled warmup and permits a later lazy boot", async () => {
+  vi.useFakeTimers();
+  const reader = new SqliteSemanticReader("fixture.sqlite");
+  try {
+    const warm = reader.warmup();
+    const failure = expect(warm).rejects.toThrow("cancelled");
+    await vi.advanceTimersByTimeAsync(5_000);
+    await failure;
+    const read = reader.read(request);
+    expect(state.workers).toHaveLength(3);
+    state.workers[2]!.emit("message", { rows: [], sqlMs: 1 });
+    expect(await read).toEqual([]);
+  } finally {
+    await reader.close();
+    vi.useRealTimers();
+  }
+});

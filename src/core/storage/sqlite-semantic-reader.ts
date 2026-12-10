@@ -12,9 +12,10 @@ export type SemanticRead = {
   // The voice lane's filter carries the store-resolved install_scope, so the
   // worker never resolves a scope of its own (T2438).
   | { readonly lane: "writing-samples"; readonly options: WritingSampleReadFilter });
+export type SemanticWorkerRequest = SemanticRead | { readonly lane: "warmup" };
 export type SemanticRows = readonly SemanticNeighbor[] | readonly FactSemanticNeighbor[] | readonly WritingSampleHit[];
 interface Pending {
-  readonly request: SemanticRead;
+  readonly request: SemanticWorkerRequest;
   readonly signal: AbortSignal | undefined;
   readonly resolve: (rows: SemanticRows) => void;
   readonly reject: (error: Error) => void;
@@ -30,6 +31,21 @@ export class SqliteSemanticReader {
   constructor(private readonly dbPath: string, private readonly onRead?: (lane: SemanticRead["lane"], sqlMs: number) => void) {}
 
   read(request: SemanticRead, signal?: AbortSignal): Promise<SemanticRows> {
+    return this.enqueue(request, signal);
+  }
+
+  async warmup(): Promise<void> {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 5_000);
+    try {
+      await Promise.all([this.enqueue({ lane: "warmup" }, controller.signal), this.enqueue({ lane: "warmup" }, controller.signal)]);
+    } finally {
+      clearTimeout(timer);
+      controller.abort();
+    }
+  }
+
+  private enqueue(request: SemanticWorkerRequest, signal?: AbortSignal): Promise<SemanticRows> {
     if (signal?.aborted) return Promise.reject(signal.reason);
     if (this.closed) return Promise.reject(new Error("semantic reader closed"));
     if (this.queue.length >= 8) return Promise.reject(new Error("semantic read queue full"));
@@ -61,7 +77,7 @@ export class SqliteSemanticReader {
       if (!pending || slot.stopping) return;
       slot.pending = undefined;
       pending.cleanup();
-      this.onRead?.(pending.request.lane, reply.sqlMs);
+      if (pending.request.lane !== "warmup") this.onRead?.(pending.request.lane, reply.sqlMs);
       if (reply.error) pending.reject(new Error(reply.error));
       else pending.resolve(reply.rows!);
       this.drain();

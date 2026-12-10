@@ -425,6 +425,11 @@ export async function buildStack() {
     if (warmStatus !== "warm") {
       console.error(`[nlm] read pool warmup ${warmStatus}, continuing with lazy boot`);
     }
+    try {
+      await storage.sessions.semanticReader?.warmup();
+    } catch (e) {
+      console.error(`[nlm] semantic reader warmup failed, continuing with lazy boot: ${e instanceof Error ? e.message : String(e)}`);
+    }
     // T3401 follow-up: the writer worker is lazy (see SqliteStorage.init),
     // so warm it here — before serving — or the first insert would pay
     // thread startup inside its 250ms slice. Best-effort like the pools: a
