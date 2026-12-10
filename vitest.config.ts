@@ -26,6 +26,9 @@ function maxTestWorkers(): number {
   return Math.min(count, Math.max(1, Math.min(spare, Math.floor(count / 2))));
 }
 
+/** Test and hook budget; above the 30s in-code worker deadlines (T3552). */
+const TEST_BUDGET_MS = 60_000;
+
 export default defineConfig({
   test: {
     maxWorkers: maxTestWorkers(),
@@ -36,11 +39,17 @@ export default defineConfig({
     // live deployment config exported (NLM_FORMAT=toon, NLM_PORT, keys) runs the
     // same suite a clean machine does. T1760.
     setupFiles: ["tests/setup/hermetic-env.ts"],
-    // Semantic reads run on a worker thread (T1770), and under vitest each
-    // storage boots that worker through tsx: milliseconds alone, but past the
-    // 5s default when the land gate runs the suite on a loaded host (two
-    // timeouts on 2026-11-23, both under 50ms in isolation).
-    testTimeout: 15_000,
+    // Storage tests boot worker threads (semantic reader T1770, read pool
+    // T3358, writer T3401) that compile under tsx: milliseconds alone, 2-8s
+    // each when the land gate runs the suite on a loaded host. 5s failed on
+    // 2026-11-23; 15s failed five lands on different tests 12-09..12-10 (T3552).
+    // One budget for tests and their hooks (warmReadPool in beforeEach boots
+    // the same workers), set above the code's own 30s worker deadlines so a
+    // stalled worker still fails with its own message, not a test timeout.
+    // Teardown keeps vitest's default: a stuck worker teardown should not
+    // stall the run longer. Override per suite only above this budget.
+    testTimeout: TEST_BUDGET_MS,
+    hookTimeout: TEST_BUDGET_MS,
     // Spec C: MCP recall_sessions defaults rewrite=true in production. In
     // tests the LLM stubs throw on rewriteForRecall — disable the default so
     // existing tests don't accidentally trigger the rewrite path. Individual
