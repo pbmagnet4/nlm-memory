@@ -52,11 +52,11 @@ describe("recordRecall (T3332: MCP recall_* SLO)", () => {
     expect(s.snapshot().mcpRecall).toEqual([]);
   });
 
-  it("persists mcpRecall and loads files written before T3332", () => {
+  it("persists mcpRecall and loads files written before T3332", async () => {
     const s = store();
     s.recordRecall("recall_sessions", "ok", 120, { source: "http" });
     s.recordRecall("recall_context", "error", 45);
-    s.persist();
+    await s.persist();
 
     const s2 = store();
     s2.load();

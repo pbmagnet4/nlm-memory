@@ -283,7 +283,7 @@ describe("createSloMetricsStore — persistence", () => {
     return createSloMetricsStore({ hookLogPath: logPath, statePath, now: () => NOW });
   }
 
-  it("persist -> load round-trips outcomes, stalls, latency and the ingest gauge", () => {
+  it("persist -> load round-trips outcomes, stalls, latency and the ingest gauge", async () => {
     const s = store();
     s.recordStall(410.5, NOW - 2 * HOUR);
     writeFileSync(logPath, hookLine(NOW - HOUR, "ok", { latencyMs: 800 }) + "\n", "utf8");
@@ -297,7 +297,7 @@ describe("createSloMetricsStore — persistence", () => {
       lagging: false,
       summary: "1 pending, 0 ok/1h",
     });
-    s.persist();
+    await s.persist();
 
     const s2 = store();
     s2.load();
@@ -310,12 +310,12 @@ describe("createSloMetricsStore — persistence", () => {
     expect(d7.breaches).toEqual(["maxStallMs", "lagMinutes"]);
   });
 
-  it("persist prunes past-7d events from the file; corrupt files start empty", () => {
+  it("persist prunes past-7d events from the file; corrupt files start empty", async () => {
     const s = store();
     writeFileSync(logPath, hookLine(NOW - 8 * DAY, "ok") + "\n" + hookLine(NOW - HOUR, "ok") + "\n", "utf8");
     s.pollHookLog(); // 8d-old line is dropped at consume time
     s.recordStall(300, NOW - 9 * DAY); // stale stall persists out instead
-    s.persist();
+    await s.persist();
     const raw = JSON.parse(readFileSync(statePath, "utf8")) as { schemaVersion: number; stalls: unknown[] };
     expect(raw.schemaVersion).toBe(1);
     expect(raw.stalls).toHaveLength(0);
@@ -337,6 +337,19 @@ describe("createSloMetricsStore — persistence", () => {
     const blocked = createSloMetricsStore({ hookLogPath: logPath, statePath: join(statePath, "nested", "x.json"), now: () => NOW, log: (m) => logs.push(m) });
     await blocked.refresh();
     expect(logs.some((m) => m.startsWith("[slo-metrics] state write failed"))).toBe(true);
+  });
+
+  it("publishes explicit saves after an in-flight refresh", async () => {
+    const s = store();
+    const refreshing = s.refresh();
+    s.recordStall(310, NOW);
+    const firstSave = s.persist();
+    s.recordStall(410, NOW);
+    const secondSave = s.persist();
+    await Promise.all([refreshing, firstSave, secondSave]);
+    const reloaded = store();
+    reloaded.load();
+    expect(reloaded.snapshot().stalls.map((stall) => stall.ms)).toEqual([310, 410]);
   });
 
   it("refresh() tails, samples the ingest monitor and persists, swallowing sampler failures", async () => {
@@ -480,7 +493,7 @@ describe("createSloMetricsStore — query_log tail (T1770)", () => {
     expect(first + s.pollQueryLog()).toBe(lines);
   });
 
-  it("tails incrementally, counts hook lines only, and survives a persist/load round trip", () => {
+  it("tails incrementally, counts hook lines only, and survives a persist/load round trip", async () => {
     writeFileSync(qLogPath, "", "utf8");
     const s = store();
     s.pollQueryLog(); // prime the tail at the (empty) end
@@ -495,7 +508,7 @@ describe("createSloMetricsStore — query_log tail (T1770)", () => {
 
     appendFileSync(qLogPath, queryLine(NOW - 60_000, "hook", { embed: 700, total: 800 }) + "\n", "utf8");
     expect(s.pollQueryLog()).toBe(1);
-    s.persist();
+    await s.persist();
 
     const s2 = store();
     s2.load();
@@ -571,11 +584,11 @@ describe("createSloMetricsStore — hook cursor (T1769)", () => {
     writeFileSync(statePath, JSON.stringify(raw), "utf8");
   }
 
-  it("a persisted cursor resumes without rereading; new lines still append", () => {
+  it("a persisted cursor resumes without rereading; new lines still append", async () => {
     writeFileSync(logPath, [hookLine(NOW - HOUR, "ok"), hookLine(NOW - HOUR, "timeout")].join("\n") + "\n", "utf8");
     const s = store();
     expect(s.pollHookLog()).toBe(2);
-    s.persist();
+    await s.persist();
 
     const raw = JSON.parse(readFileSync(statePath, "utf8")) as {
       hookCursor?: { dev: number; ino: number; offset: number };
@@ -593,7 +606,7 @@ describe("createSloMetricsStore — hook cursor (T1769)", () => {
     expect(s2.snapshot().recall).toHaveLength(3);
   });
 
-  it("valid-cursor tails preserve identical tuples: two genuinely identical raw lines stay two", () => {
+  it("valid-cursor tails preserve identical tuples: two genuinely identical raw lines stay two", async () => {
     const line = hookLine(NOW - HOUR, "ok");
     writeFileSync(logPath, [line, line].join("\n") + "\n", "utf8");
     const s = store();
@@ -602,7 +615,7 @@ describe("createSloMetricsStore — hook cursor (T1769)", () => {
       { ts: NOW - HOUR, outcome: "ok" },
       { ts: NOW - HOUR, outcome: "ok" },
     ]);
-    s.persist();
+    await s.persist();
     const s2 = store();
     s2.load();
     expect(s2.pollHookLog()).toBe(0);
@@ -631,7 +644,7 @@ describe("createSloMetricsStore — hook cursor (T1769)", () => {
     expect(s.snapshot().recall).toEqual([{ ts: NOW - HOUR, outcome: "ok" }]);
   });
 
-  it("pending legacy reconciliation persists no cursor until complete lines are seen", () => {
+  it("pending legacy reconciliation persists no cursor until complete lines are seen", async () => {
     const line = hookLine(NOW - HOUR, "ok");
     writeFileSync(logPath, line.slice(0, 40), "utf8"); // partial only, no newline
     const a = persistedRecallEvent(NOW - HOUR, "ok");
@@ -640,13 +653,13 @@ describe("createSloMetricsStore — hook cursor (T1769)", () => {
     s.load();
     expect(s.snapshot().recall).toEqual([{ ts: NOW - HOUR, outcome: "ok" }]);
     expect(s.pollHookLog()).toBe(0); // held back: still pending
-    s.persist();
+    await s.persist();
     const raw = JSON.parse(readFileSync(statePath, "utf8")) as { hookCursor?: unknown };
     expect(raw.hookCursor).toBeUndefined(); // a restart must re-arm, not trust offset 0
     appendFileSync(logPath, line.slice(40) + "\n", "utf8");
     expect(s.pollHookLog()).toBe(1);
     expect(s.snapshot().recall).toEqual([{ ts: NOW - HOUR, outcome: "ok" }]);
-    s.persist();
+    await s.persist();
     const raw2 = JSON.parse(readFileSync(statePath, "utf8")) as { hookCursor?: unknown };
     expect(raw2.hookCursor).toBeDefined();
     const s2 = store();
@@ -685,11 +698,11 @@ describe("createSloMetricsStore — hook cursor (T1769)", () => {
     ]);
   });
 
-  it("a garbage hookCursor is treated as legacy, not trusted", () => {
+  it("a garbage hookCursor is treated as legacy, not trusted", async () => {
     writeFileSync(logPath, [hookLine(NOW - HOUR, "ok"), hookLine(NOW - 2 * HOUR, "timeout")].join("\n") + "\n", "utf8");
     const s = store();
     expect(s.pollHookLog()).toBe(2);
-    s.persist();
+    await s.persist();
     const raw = JSON.parse(readFileSync(statePath, "utf8")) as Record<string, unknown>;
     raw.hookCursor = { dev: "x", ino: -1, offset: "y" };
     writeFileSync(statePath, JSON.stringify(raw), "utf8");
@@ -703,11 +716,11 @@ describe("createSloMetricsStore — hook cursor (T1769)", () => {
     ]);
   });
 
-  it("a rotated log (new inode) re-reads from zero and keeps history", () => {
+  it("a rotated log (new inode) re-reads from zero and keeps history", async () => {
     writeFileSync(logPath, hookLine(NOW - HOUR, "timeout") + "\n", "utf8");
     const s = store();
     expect(s.pollHookLog()).toBe(1);
-    s.persist();
+    await s.persist();
 
     const rotated = join(tmp, "hook-log.jsonl.new");
     writeFileSync(rotated, hookLine(NOW - 60_000, "ok") + "\n", "utf8");
@@ -722,11 +735,11 @@ describe("createSloMetricsStore — hook cursor (T1769)", () => {
     ]);
   });
 
-  it("a truncated log (size < cursor) re-reads from the start", () => {
+  it("a truncated log (size < cursor) re-reads from the start", async () => {
     writeFileSync(logPath, [hookLine(NOW - HOUR, "timeout"), hookLine(NOW - 2 * HOUR, "ok")].join("\n") + "\n", "utf8");
     const s = store();
     expect(s.pollHookLog()).toBe(2);
-    s.persist();
+    await s.persist();
 
     writeFileSync(logPath, hookLine(NOW - 60_000, "skipped") + "\n", "utf8"); // shorter: truncation
     const s2 = store();
@@ -739,7 +752,7 @@ describe("createSloMetricsStore — hook cursor (T1769)", () => {
     ]);
   });
 
-  it("malformed bytes do not desync the byte cursor across a restart", () => {
+  it("malformed bytes do not desync the byte cursor across a restart", async () => {
     const bad = Buffer.concat([
       Buffer.from([0xff, 0x0a]), // invalid byte on its own line, then newline
       Buffer.from(hookLine(NOW - HOUR, "ok") + "\n", "utf8"),
@@ -747,7 +760,7 @@ describe("createSloMetricsStore — hook cursor (T1769)", () => {
     writeFileSync(logPath, bad);
     const s = store();
     expect(s.pollHookLog()).toBe(1);
-    s.persist();
+    await s.persist();
 
     const s2 = store();
     s2.load();
@@ -771,12 +784,12 @@ describe("createSloMetricsStore — hook cursor (T1769)", () => {
     ]);
   });
 
-  it("stripCursor helper covers the pre-T1769 envelope: reread normalizes, then resumes", () => {
+  it("stripCursor helper covers the pre-T1769 envelope: reread normalizes, then resumes", async () => {
     const line = hookLine(NOW - HOUR, "ok");
     writeFileSync(logPath, [line, line].join("\n") + "\n", "utf8");
     const s = store();
     expect(s.pollHookLog()).toBe(2);
-    s.persist();
+    await s.persist();
     stripCursor(); // simulate a file written before T1769
 
     const s2 = store();
@@ -784,7 +797,7 @@ describe("createSloMetricsStore — hook cursor (T1769)", () => {
     expect(s2.pollHookLog()).toBe(2);
     expect(s2.snapshot().recall).toHaveLength(2);
     // Migration wrote no cursor yet; persisting now binds one.
-    s2.persist();
+    await s2.persist();
     const raw = JSON.parse(readFileSync(statePath, "utf8")) as { hookCursor?: unknown };
     expect(raw.hookCursor).toBeDefined();
     const s3 = store();

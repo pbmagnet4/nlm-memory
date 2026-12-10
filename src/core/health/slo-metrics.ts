@@ -29,15 +29,12 @@
  */
 
 import {
-  mkdirSync,
   openSync,
   readFileSync,
   readSync,
   closeSync,
   fstatSync,
-  renameSync,
   statSync,
-  writeFileSync,
 } from "node:fs";
 import { mkdir, rename, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
@@ -767,7 +764,7 @@ export interface SloMetricsStore {
   ): void;
   snapshot(): SloState;
   /** Atomic write of the pruned state. Best-effort, never throws. */
-  persist(): void;
+  persist(): Promise<void>;
   /** poll + optional ingest sample + persist — what the daemon's timer calls. */
   refresh(ingestLag?: IngestLagSampler): Promise<void>;
 }
@@ -959,17 +956,12 @@ export function createSloMetricsStore(deps: SloMetricsDeps = {}): SloMetricsStor
       return state;
     },
 
-    /** Synchronous save for callers that need the file written before they
-     *  return (tests, one-shot CLI paths); the daemon's timer uses refresh(). */
-    persist(): void {
-      const payload = prepareSnapshot();
-      try {
-        mkdirSync(dirname(payload.path), { recursive: true });
-        writeFileSync(payload.tmp, payload.text, "utf8");
-        renameSync(payload.tmp, payload.path);
-      } catch {
-        // same contract as appendHookLog: telemetry writes never break callers
-      }
+    async persist(): Promise<void> {
+      // Take the snapshot after the previous write has published. An explicit
+      // save must include any samples recorded while that write was pending.
+      while (writing) await writing;
+      const payload = timeSyncSlice("slo-metrics", "serialize", () => prepareSnapshot(), timing ?? {});
+      await writeSnapshot(payload);
     },
 
     async refresh(ingestLag?: IngestLagSampler): Promise<void> {
@@ -987,15 +979,12 @@ export function createSloMetricsStore(deps: SloMetricsDeps = {}): SloMetricsStor
       // T3546: prune + serialize stay synchronous (cheap, and they must see a
       // consistent state); the write and rename go async, so a busy disk no
       // longer holds the loop (writeFileSync blocked 267ms-1.16s under load).
-      if (writing) return; // the write in flight is superseded by the next refresh
-      const payload = timeSyncSlice("slo-metrics", "serialize", () => prepareSnapshot(), timing ?? {});
-      await writeSnapshot(payload);
+      if (!writing) await this.persist();
     },
   };
 
   /** Prunes and serializes the current state. Pure CPU work; no file I/O. Each
-   *  write gets its own temp name, so a sync persist() and an async refresh()
-   *  write can never share (and half-overwrite) one temp file. */
+   *  write gets its own temp name for atomic replacement. */
   function prepareSnapshot(): { path: string; tmp: string; text: string } {
     const snapshot = pruneSloState({ ...state, savedAt: now() }, now());
     state = snapshot;
