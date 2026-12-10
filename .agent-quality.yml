@@ -12,8 +12,10 @@ ci:
 commands:
   preflight:
   # The landing checkout keeps no node_modules to lend the gate; install from
-  # the lockfile first (8s from the npm cache; `prepare` also builds).
-  - npm ci --prefer-offline --no-audit --no-fund
+  # the lockfile without rebuilding tracked bundles before checking them.
+  - npm ci --ignore-scripts --prefer-offline --no-audit --no-fund
+  - npm --prefix . run check:bundles
+  - npm rebuild
   - npm --prefix . test
   - npm --prefix . run typecheck
   - npm --prefix . run build

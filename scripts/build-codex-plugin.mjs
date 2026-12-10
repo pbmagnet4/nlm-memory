@@ -18,7 +18,8 @@
 import { build } from "esbuild";
 import { resolve, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
-import { mkdirSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = resolve(__dirname, "..");
@@ -34,10 +35,14 @@ const TARGETS = [
   { entry: "src/hook/pi-extension.ts", outDir: "nlm", outName: "index.js", banner: false },
 ];
 
+const check = process.argv.includes("--check");
+const outputRoot = check ? mkdtempSync(resolve(tmpdir(), "nlm-bundles-")) : REPO_ROOT;
+
+try {
 const results = await Promise.all(
   TARGETS.map(async (t) => {
     const entryPath = resolve(REPO_ROOT, t.entry);
-    const outFile = resolve(REPO_ROOT, t.outDir, t.outName);
+    const outFile = resolve(outputRoot, t.outDir, t.outName);
     mkdirSync(dirname(outFile), { recursive: true });
     const result = await build({
       entryPoints: [entryPath],
@@ -57,8 +62,26 @@ const results = await Promise.all(
   }),
 );
 
-for (const r of results) {
+if (check) {
+  const differing = TARGETS.filter((t) => {
+    try {
+      return !readFileSync(resolve(REPO_ROOT, t.outDir, t.outName)).equals(readFileSync(resolve(outputRoot, t.outDir, t.outName)));
+    } catch (error) {
+      if (error.code === "ENOENT") return true;
+      throw error;
+    }
+  });
+  if (differing.length) {
+    for (const t of differing) console.error(`Bundle differs: ${t.outDir}/${t.outName}`);
+    console.error("Fix: npm run build:codex-plugin");
+    process.exitCode = 1;
+  } else console.log("Hook bundles are up to date.");
+} else for (const r of results) {
   process.stdout.write(`bundled ${r.entry} -> ${r.outFile.replace(REPO_ROOT + "/", "")}`);
   if (r.warnings > 0) process.stdout.write(` (${r.warnings} warnings)`);
   process.stdout.write("\n");
+}
+
+} finally {
+  if (check) rmSync(outputRoot, { recursive: true, force: true });
 }

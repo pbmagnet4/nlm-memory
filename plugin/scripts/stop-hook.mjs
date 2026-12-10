@@ -417,7 +417,8 @@ var package_default = {
     "eval:property-holdout-label": "tsx scripts/eval/property-holdout-label.ts",
     "eval:property-holdout-l2": "tsx scripts/eval/property-holdout-l2.ts",
     "eval:property-holdout-score": "tsx scripts/eval/property-holdout-score.ts",
-    "demo:memory": "tsx scripts/demo/project-memory.ts"
+    "demo:memory": "tsx scripts/demo/project-memory.ts",
+    "check:bundles": "node scripts/build-codex-plugin.mjs --check"
   },
   dependencies: {
     "@clack/prompts": "^1.4.0",
