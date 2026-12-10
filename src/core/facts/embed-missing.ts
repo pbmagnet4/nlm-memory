@@ -104,7 +104,7 @@ export function computeFactEmbedStats(db: Database.Database): FactEmbedStats {
   const active = one(`SELECT COUNT(*) AS n FROM facts f WHERE ${ACTIVE}`);
   const missing = one(`SELECT COUNT(*) AS n FROM facts f WHERE ${MISSING}`);
   const pending = one(
-    `SELECT COUNT(*) AS n FROM fact_embed_pending p JOIN facts f ON f.id = p.fact_id WHERE ${MISSING}`,
+    `SELECT COUNT(*) AS n FROM fact_embed_pending p CROSS JOIN facts f ON f.id = p.fact_id WHERE ${MISSING}`,
   );
   return { active, missing, pending, missingShare: active === 0 ? 0 : missing / active };
 }
@@ -181,8 +181,12 @@ const STILL_MISSING_SQLITE =
 export function oldestFactEmbedPending(db: Database.Database): PendingBacklogAge {
   const row = db
     .prepare<[], { n: number; oldest: string | null }>(
+      // CROSS JOIN pins the small pending table as the outer loop. With a plain
+      // JOIN the planner scanned every fact via idx_facts_subject_current to
+      // find ~23 pending rows: 76ms warm, 7.5s on the main thread under IO
+      // contention (T3525).
       `SELECT COUNT(*) AS n, MIN(p.created_at) AS oldest
-       FROM fact_embed_pending p JOIN facts f ON f.id = p.fact_id
+       FROM fact_embed_pending p CROSS JOIN facts f ON f.id = p.fact_id
        WHERE ${ACTIVE} AND ${STILL_MISSING_SQLITE}`,
     )
     .get();
