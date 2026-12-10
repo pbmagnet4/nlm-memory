@@ -1,5 +1,5 @@
 import { spawn, execFileSync } from "node:child_process";
-import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -23,7 +23,8 @@ it("removes the worktree when its owner receives SIGTERM", async () => {
   const dir = mkdtempSync(join(tmpdir(), "nlm-cleanup-test-")); dirs.push(dir);
   const repo = join(dir, "repo");
   execFileSync("git", ["clone", "--quiet", "--shared", resolve("."), repo]);
-  execFileSync("cp", ["-cR", resolve("node_modules"), join(repo, "node_modules")]);
+  // A symlink, not `cp -c` (APFS clonefile; GNU cp has no -c and CI runs Ubuntu).
+  symlinkSync(resolve("node_modules"), join(repo, "node_modules"), "dir");
   const db = join(dir, "snapshot.sqlite");
   const storage = SqliteStorage.create({ dbPath: db, migrationsDir: resolve("migrations") });
   await storage.init(); await storage.close();

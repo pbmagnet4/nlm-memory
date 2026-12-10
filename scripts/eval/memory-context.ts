@@ -139,7 +139,11 @@ try {
 const activeArms = new Set<() => void>();
 
 function cleanupActiveArms(): void {
-  for (const cleanup of activeArms) cleanup();
+  // Each arm is cleaned independently: one failing removal must not leak the
+  // rest or escape into the exit/signal handler (that would skip the re-raise).
+  for (const cleanup of activeArms) {
+    try { cleanup(); } catch { /* best effort; the next run's sweep retries */ }
+  }
 }
 
 function handleSignal(signal: "SIGINT" | "SIGTERM"): void {
@@ -175,9 +179,9 @@ export function sweepPinnedArms(repo: string): void {
     const dir = join(tmpdir(), entry.name);
     try { execFileSync("git", ["worktree", "remove", "--force", join(dir, "code")], { cwd: repo, stdio: "pipe" }); }
     catch { /* A run can die before registering its worktree. */ }
-    rmSync(dir, { recursive: true, force: true });
+    try { rmSync(dir, { recursive: true, force: true }); } catch { /* best effort */ }
   }
-  execFileSync("git", ["worktree", "prune"], { cwd: repo, stdio: "pipe" });
+  try { execFileSync("git", ["worktree", "prune"], { cwd: repo, stdio: "pipe" }); } catch { /* best effort */ }
 }
 
 export async function openPinnedArm(repo: string, revision: string, manifest: ContextManifest, options: PinnedArmOptions = {}): Promise<EvalArm> {
