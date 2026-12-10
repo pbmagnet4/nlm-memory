@@ -41,7 +41,7 @@
 import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = dirname(__filename);
@@ -198,6 +198,20 @@ class CachingEmbedder implements LLMClient {
   }
 }
 
+export function loadDataset(path: string): LongMemEvalInstance[] {
+  return JSON.parse(readFileSync(path, "utf8")) as LongMemEvalInstance[];
+}
+
+export async function openEmbeddingCache(cacheDir: string) {
+  const llm = buildEmbedder();
+  const model = (await llm.embed("longmemeval embed probe", "query")).model;
+  const cache = new EmbeddingCache({
+    dbPath: join(cacheDir, `embeddings.${model.replace(/[^A-Za-z0-9._-]/g, "_")}.sqlite`),
+    llm,
+  });
+  return { model, cache, embedder: new CachingEmbedder(cache, model) };
+}
+
 interface InstanceResult {
   readonly question_id: string;
   readonly question_type: string;
@@ -207,6 +221,113 @@ interface InstanceResult {
   readonly classify_count: number;
 }
 
+export async function withInstanceCorpus<T>(
+  instance: LongMemEvalInstance,
+  options: {
+    needsEmbeddings: boolean;
+    cache: EmbeddingCache;
+    embedder: LLMClient;
+    classifierCache: ClassifierCache | null;
+    migrationsDir?: string;
+    inMemory?: boolean;
+  },
+  evaluate: (corpus: {
+    recall: RecallService;
+    bodyById: ReadonlyMap<string, string>;
+    chunksById: ReadonlyMap<string, readonly string[]>;
+    embedFailures: number;
+    classifyFailures: number;
+    classifyCount: number;
+  }) => Promise<T>,
+): Promise<T> {
+  const { cache, embedder, classifierCache, needsEmbeddings } = options;
+  const tmpDir = options.inMemory ? null : mkdtempSync(join(tmpdir(), "nlm-lmeval-"));
+  try {
+    const store = new SqliteSessionStore({
+      dbPath: tmpDir ? join(tmpDir, "canonical.sqlite") : ":memory:",
+      migrationsDir: options.migrationsDir ?? resolve(__dirname, "../../migrations"),
+    });
+    try {
+      const bodyById = new Map<string, string>();
+      const chunksById = new Map<string, string[]>();
+      let embedFailures = 0;
+      let classifyFailures = 0;
+      let classifyCount = 0;
+      const seen = new Set<string>();
+      for (let i = 0; i < instance.haystack_sessions.length; i++) {
+        const id = instance.haystack_session_ids[i];
+        const date = instance.haystack_dates[i];
+        const turns = instance.haystack_sessions[i];
+        if (!id || !date || !turns) continue;
+        if (seen.has(id)) continue;
+        seen.add(id);
+        const body = turnsToBody(turns);
+        bodyById.set(id, body);
+
+        let label = "";
+        let summary = "";
+        let entities: string[] = [];
+        let decisions: string[] = [];
+        let open: string[] = [];
+        if (classifierCache) {
+          classifyCount++;
+          const entry = await classifierCache.classify(body);
+          if (entry.failed || !entry.result) {
+            classifyFailures++;
+          } else {
+            label = entry.result.label;
+            summary = entry.result.summary;
+            entities = [...entry.result.entities];
+            decisions = [...entry.result.decisions];
+            open = [...entry.result.open];
+          }
+        }
+
+        store.insertSessionForTest({
+          id,
+          runtime: "longmemeval",
+          runtimeSessionId: id,
+          startedAt: date,
+          endedAt: date,
+          durationMin: 0,
+          label,
+          summary,
+          body,
+          status: "closed",
+          transcriptKind: "longmemeval-jsonl",
+          transcriptPath: null,
+          entities,
+          decisions,
+          open,
+        });
+        if (needsEmbeddings) {
+          const chunks = chunkSessionText({ body });
+          if (options.inMemory) chunksById.set(id, chunks);
+          for (let c = 0; c < chunks.length; c++) {
+            try {
+              const vector = await cache.embed(chunks[c]!, "document");
+              store.insertChunkEmbeddingForTest(id, c, vector);
+            } catch {
+              // Per-chunk embed failure is non-fatal — successfully embedded
+              // chunks still contribute via max-pool. Counter tracks attempts.
+              embedFailures++;
+            }
+          }
+        }
+      }
+
+      return await evaluate({
+        recall: new RecallService({ store, llm: embedder }),
+        bodyById, chunksById, embedFailures, classifyFailures, classifyCount,
+      });
+    } finally {
+      store.close();
+    }
+  } finally {
+    if (tmpDir) rmSync(tmpDir, { recursive: true, force: true });
+  }
+}
+
 async function runInstance(
   instance: LongMemEvalInstance,
   args: Args,
@@ -214,82 +335,10 @@ async function runInstance(
   embedder: LLMClient,
   classifierCache: ClassifierCache | null,
 ): Promise<InstanceResult> {
-  const needsEmbeddings = args.modes.some(
-    (m) => m === "semantic" || m === "hybrid",
-  );
-  const tmpDir = mkdtempSync(join(tmpdir(), "nlm-lmeval-"));
-  const store = new SqliteSessionStore({
-    dbPath: join(tmpDir, "canonical.sqlite"),
-    migrationsDir: args.migrationsDir,
-  });
-  const bodyById = new Map<string, string>();
-  let embedFailures = 0;
-  let classifyFailures = 0;
-  let classifyCount = 0;
-  const seen = new Set<string>();
-  try {
-    for (let i = 0; i < instance.haystack_sessions.length; i++) {
-      const id = instance.haystack_session_ids[i];
-      const date = instance.haystack_dates[i];
-      const turns = instance.haystack_sessions[i];
-      if (!id || !date || !turns) continue;
-      if (seen.has(id)) continue;
-      seen.add(id);
-      const body = turnsToBody(turns);
-      bodyById.set(id, body);
-
-      let label = "";
-      let summary = "";
-      let entities: string[] = [];
-      let decisions: string[] = [];
-      let open: string[] = [];
-      if (classifierCache) {
-        classifyCount++;
-        const entry = await classifierCache.classify(body);
-        if (entry.failed || !entry.result) {
-          classifyFailures++;
-        } else {
-          label = entry.result.label;
-          summary = entry.result.summary;
-          entities = [...entry.result.entities];
-          decisions = [...entry.result.decisions];
-          open = [...entry.result.open];
-        }
-      }
-
-      store.insertSessionForTest({
-        id,
-        runtime: "longmemeval",
-        runtimeSessionId: id,
-        startedAt: date,
-        endedAt: date,
-        durationMin: 0,
-        label,
-        summary,
-        body,
-        status: "closed",
-        transcriptKind: "longmemeval-jsonl",
-        transcriptPath: null,
-        entities,
-        decisions,
-        open,
-      });
-      if (needsEmbeddings) {
-        const chunks = chunkSessionText({ body });
-        for (let c = 0; c < chunks.length; c++) {
-          try {
-            const vector = await cache.embed(chunks[c]!, "document");
-            store.insertChunkEmbeddingForTest(id, c, vector);
-          } catch {
-            // Per-chunk embed failure is non-fatal — successfully embedded
-            // chunks still contribute via max-pool. Counter tracks attempts.
-            embedFailures++;
-          }
-        }
-      }
-    }
-
-    const recall = new RecallService({ store, llm: embedder });
+  return withInstanceCorpus(instance, {
+    needsEmbeddings: args.modes.some((m) => m === "semantic" || m === "hybrid"),
+    cache, embedder, classifierCache, migrationsDir: args.migrationsDir,
+  }, async ({ recall, bodyById, embedFailures, classifyFailures, classifyCount }) => {
     const byMode: InstanceResult["by_mode"] = {};
     for (const mode of args.modes) {
       const result = await recall.search(DEFAULT_TEAM_ID, {
@@ -316,10 +365,7 @@ async function runInstance(
       classify_failures: classifyFailures,
       classify_count: classifyCount,
     };
-  } finally {
-    store.close();
-    rmSync(tmpDir, { recursive: true, force: true });
-  }
+  });
 }
 
 async function main(): Promise<void> {
@@ -338,8 +384,7 @@ async function main(): Promise<void> {
   }
 
   console.log(`longmemeval-harness: loading ${args.datasetPath}`);
-  const raw = readFileSync(args.datasetPath, "utf8");
-  const dataset = JSON.parse(raw) as LongMemEvalInstance[];
+  const dataset = loadDataset(args.datasetPath);
   const slice = args.stratify
     ? stratifiedPick(dataset, args.limit)
     : dataset.slice(0, args.limit);
@@ -356,15 +401,8 @@ async function main(): Promise<void> {
     console.log(`longmemeval-harness: question_type distribution: ${JSON.stringify(dist)}`);
   }
 
-  // Warm the embedding cache and the LLM transport.
-  const llm = buildEmbedder();
-  const embedModel = (await llm.embed("longmemeval embed probe", "query")).model;
+  const { model: embedModel, cache, embedder } = await openEmbeddingCache(args.cacheDir);
   console.log(`longmemeval-harness: embedder ${embedModel}`);
-  const cache = new EmbeddingCache({
-    dbPath: join(args.cacheDir, `embeddings.${embedModel.replace(/[^A-Za-z0-9._-]/g, "_")}.sqlite`),
-    llm,
-  });
-  const embedder = new CachingEmbedder(cache, embedModel);
 
   let classifierCache: ClassifierCache | null = null;
   if (resolvedClassifier) {
@@ -514,7 +552,9 @@ function renderSummary(json: {
   return lines.join("\n");
 }
 
-void main().catch((err) => {
-  console.error("longmemeval-harness: fatal", err);
-  process.exit(1);
-});
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  void main().catch((err) => {
+    console.error("longmemeval-harness: fatal", err);
+    process.exit(1);
+  });
+}
