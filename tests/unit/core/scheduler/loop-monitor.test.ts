@@ -198,7 +198,7 @@ describe("startLoopLagMonitor", () => {
     blockMs(120);
     await sleep(40);
     expect(lines.filter((l) => l.includes("[loop] stall"))).toEqual([
-      expect.stringMatching(/^\[loop\] stall \d+(\.\d+)?ms during: scheduler-tick, alert-health$/),
+      expect.stringMatching(/^\[loop\] stall \d+(\.\d+)?ms during: scheduler-tick, alert-health load=\d+\.\d$/),
     ]);
     monitor.stop();
   });
