@@ -34,20 +34,24 @@ export class SqliteSemanticReader {
     return this.enqueue(request, signal);
   }
 
-  /** Boots both workers before serving, waiting at most 5s. A probe is never
-   *  aborted: aborting terminates its worker, and a slot whose terminate hangs
-   *  is held until exit (the worker bound), which would leave reads waiting.
-   *  A slow probe keeps booting in the background and then serves reads; the
-   *  timeout only stops the wait. Each probe settles on its own. */
+  /** Boots both workers before serving, waiting at most 5s for them. Each
+   *  probe has its own 30s abort, independent of the other: a slow boot (load,
+   *  cold page cache) still finishes and then serves reads, while a probe that
+   *  never answers is terminated like any hung read, so it cannot hold a worker
+   *  slot forever. One probe failing never cancels the other. */
   async warmup(): Promise<void> {
-    const probes = [this.enqueue({ lane: "warmup" }), this.enqueue({ lane: "warmup" })];
+    const probes = [0, 1].map(() => {
+      const controller = new AbortController();
+      const bound = setTimeout(() => controller.abort(), 30_000);
+      return this.enqueue({ lane: "warmup" }, controller.signal).finally(() => clearTimeout(bound));
+    });
     let timer: ReturnType<typeof setTimeout> | undefined;
     const timeout = new Promise<"timeout">((resolve) => { timer = setTimeout(() => resolve("timeout"), 5_000); });
     try {
       const outcome = await Promise.race([Promise.allSettled(probes), timeout]);
       if (outcome === "timeout") {
         for (const p of probes) p.catch(() => {});
-        throw new Error("semantic reader warmup timed out after 5000ms; workers keep booting");
+        throw new Error("semantic reader warmup timed out after 5000ms; workers keep booting (30s bound)");
       }
       const failed = outcome.filter((r): r is PromiseRejectedResult => r.status === "rejected");
       if (failed.length === outcome.length) throw failed[0]!.reason;

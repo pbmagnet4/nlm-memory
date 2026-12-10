@@ -100,6 +100,25 @@ it("bounds a stalled warmup without killing its workers; they serve reads once b
     vi.useRealTimers();
   }
 });
+it("a probe that never answers is aborted at 30s so its slot can be replaced", async () => {
+  vi.useFakeTimers();
+  const reader = new SqliteSemanticReader("fixture.sqlite");
+  try {
+    const warm = reader.warmup().catch((e: unknown) => e);
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(await warm).toBeInstanceOf(Error);
+    for (const worker of state.workers) expect((worker as EventEmitter & { terminate: ReturnType<typeof vi.fn> }).terminate).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(25_000);
+    for (const worker of state.workers.slice(0, 2)) expect((worker as EventEmitter & { terminate: ReturnType<typeof vi.fn> }).terminate).toHaveBeenCalled();
+    const read = reader.read(request);
+    expect(state.workers.length).toBeGreaterThan(2);
+    state.workers.at(-1)!.emit("message", { rows: [], sqlMs: 1 });
+    expect(await read).toEqual([]);
+  } finally {
+    await reader.close();
+    vi.useRealTimers();
+  }
+});
 it("one failing warmup probe does not cancel the other", async () => {
   const reader = new SqliteSemanticReader("fixture.sqlite");
   try {
