@@ -7,13 +7,14 @@ import { DEFAULT_TEAM_ID } from "../../src/core/tenancy/default-team.js";
 import { createRerankClient, rerankDocumentText } from "../../src/core/recall/rerank-client.js";
 import type { RecallHit, RecallResult } from "../../src/shared/types.js";
 import { loadDataset, openEmbeddingCache, withInstanceCorpus } from "../longmemeval/run-harness.js";
+import { buildCitedRecallPairs } from "./lib/cited-recall-pairs.js";
 import { pairedRank, recallAtCutoffs, rerankedIds } from "./lib/rerank-ab-scoring.js";
 
 function options() {
   const { values } = parseArgs({
     options: {
       suite: { type: "string", default: "both" },
-      limit: { type: "string", default: "200" },
+      limit: { type: "string" },
       k: { type: "string", default: "10,15,20" },
       "rerank-endpoint": { type: "string", default: "http://127.0.0.1:8349" },
       "rerank-model": { type: "string", default: "Qwen3-Reranker-4B-mxfp8" },
@@ -29,8 +30,8 @@ function options() {
     return n;
   };
   const suite = values.suite;
-  if (suite !== "longmemeval" && suite !== "gold" && suite !== "both") {
-    throw new Error("--suite must be longmemeval, gold, or both");
+  if (suite !== "longmemeval" && suite !== "cited" && suite !== "both") {
+    throw new Error("--suite must be longmemeval, cited, or both");
   }
   const k = [...new Set(values.k.split(",").map((value) => positiveInt(value, "--k", 100)))];
   const endpoint = new URL(values["rerank-endpoint"]);
@@ -40,8 +41,8 @@ function options() {
   }
   return {
     suite, k,
-    limit: positiveInt(values.limit, "--limit"),
-    poolSize: Math.max(5, ...k),
+    limit: values.limit === undefined ? undefined : positiveInt(values.limit, "--limit"),
+    poolSize: Math.max(...k),
     endpoint: endpoint.href.replace(/\/+$/, ""),
     model: values["rerank-model"],
     timeoutMs: positiveInt(values["timeout-ms"], "--timeout-ms", 2_147_483_647),
@@ -116,7 +117,7 @@ function evaluateSuite(opts: Options, modes: readonly DocumentMode[], rerank: Re
 
 async function runLongMemEval(opts: Options, rerank: Rerank) {
   const cacheDir = process.env["LONGMEMEVAL_CACHE_DIR"] ?? join(homedir(), ".cache", "longmemeval");
-  const dataset = loadDataset(join(cacheDir, "longmemeval_s_cleaned.json")).slice(0, opts.limit);
+  const dataset = loadDataset(join(cacheDir, "longmemeval_s_cleaned.json")).slice(0, opts.limit ?? 200);
   if (!dataset.length) throw new Error("LongMemEval dataset is empty");
   const suite = evaluateSuite(opts, ["body", "chunk"], rerank);
   const { model, cache, embedder } = await openEmbeddingCache(cacheDir);
@@ -157,14 +158,18 @@ async function runLongMemEval(opts: Options, rerank: Rerank) {
   };
 }
 
-interface GoldReference {
-  id: string;
-  decisions: string[];
-  open: string[];
-  entities: string[];
+function readJsonLines<T>(path: string): T[] {
+  return readFileSync(path, "utf8").split("\n").flatMap((line) => {
+    if (!line.trim()) return [];
+    try {
+      return [JSON.parse(line) as T];
+    } catch {
+      return [];
+    }
+  });
 }
 
-function goldReader() {
+function daemonReader() {
   const env = parseEnv(readFileSync(join(homedir(), ".nlm", ".env"), "utf8"));
   const token = env["NLM_MCP_TOKEN"];
   if (!token) throw new Error("NLM_MCP_TOKEN is missing from the daemon environment file");
@@ -178,11 +183,14 @@ function goldReader() {
   });
 }
 
-async function runGold(opts: Options, rerank: Rerank) {
-  const entries = JSON.parse(readFileSync(join(homedir(), ".nlm", "eval-gold", "reference.json"), "utf8")) as GoldReference[];
-  const questions = entries.slice(0, opts.limit);
-  if (!questions.length) throw new Error("Gold reference is empty");
-  const get = goldReader();
+async function runCited(opts: Options, rerank: Rerank) {
+  const logDir = join(homedir(), ".nlm");
+  const pairs = buildCitedRecallPairs(
+    readJsonLines(join(logDir, "citation-log.jsonl")),
+    readJsonLines(join(logDir, "query_log.jsonl")),
+  );
+  if (!pairs.length) throw new Error("No cited recall pairs matched the logs");
+  const get = daemonReader();
   const suite = evaluateSuite(opts, ["summary", "body"], rerank);
   const cachedBodies = new Map<string, string>();
   let missingBodies = 0;
@@ -205,24 +213,23 @@ async function runGold(opts: Options, rerank: Rerank) {
     return rerankDocumentText({ ...hit, body }, "body");
   }
 
-  for (const entry of questions) {
-    const query = [...entry.decisions, ...entry.open, ...entry.entities].map((text) => text.trim()).find(Boolean);
-    if (!query) throw new Error(`Gold reference row ${suite.baseline.length + 1} has no query text`);
+  for (const { query, citedId } of pairs.slice(0, opts.limit)) {
     const params = new URLSearchParams({ q: query, limit: String(opts.poolSize) });
     const response = await get(`/api/recall?${params}`);
-    if (!response.ok) throw new Error(`Gold recall returned HTTP ${response.status}`);
+    if (!response.ok) throw new Error(`Cited recall returned HTTP ${response.status}`);
     const { results } = await response.json() as RecallResult & { results: readonly Candidate[] };
     const candidates = results.slice(0, Math.max(...opts.k));
     const summary = candidates.map((hit) => rerankDocumentText(hit, "summary"));
     const body = [];
     for (const hit of candidates) body.push(await candidateBody(hit));
-    await suite.evaluate(query, [entry.id], results, { summary, body });
+    await suite.evaluate(query, [citedId], results, { summary, body });
   }
   return {
-    name: "gold" as const,
+    name: "cited" as const,
     ...suite,
     notes: [
-      "Each reference session contributes one query: its first nonempty decision, then open item, then entity.",
+      `Matched ${pairs.length} distinct query/session pairs. For each non-backfill citation, the join selects the latest nonempty MCP query that returned the cited session in the 30 minutes through the citation time. Pairs are deduplicated and evaluated in citation order.`,
+      "Selection requires the cited session to appear in the historical candidate list. R@1 measures ordering on this selected sample. The suite cannot estimate candidate recall.",
       "Read-only daemon GETs use the default recall mode. Session bodies are fetched only when absent from recall and cached in memory.",
       `Unavailable candidate bodies: ${missingBodies}. A missing body skips the affected body arm for that query.`,
     ],
@@ -301,7 +308,7 @@ function summarizeArm(arm: { k: number; mode: DocumentMode; trials: Trial[] }) {
   };
 }
 
-type Suite = Awaited<ReturnType<typeof runLongMemEval | typeof runGold>>;
+type Suite = Awaited<ReturnType<typeof runLongMemEval | typeof runCited>>;
 
 function summarizeSuite(suite: Suite) {
   return {
@@ -329,18 +336,18 @@ function renderReport(opts: Options, suites: ReturnType<typeof summarizeSuite>[]
   const percentage = (rate: number) => `${(rate * 100).toFixed(1)}%`;
   const milliseconds = (ms: number | null) => ms === null ? "—" : ms.toFixed(1);
   for (const suite of suites) {
-    const gold = suite.name === "gold";
+    const cited = suite.name === "cited";
     const recallCells = ({ r1, r3, r5 }: ReturnType<typeof meanRecall>) =>
-      [r1, ...(gold ? [] : [r3]), r5].map(percentage).join(" | ");
+      [r1, r3, r5].map(percentage).join(" | ");
     lines.push(
       "", `## ${suite.name} (n=${suite.n})`, "", ...suite.notes, "",
-      `| Arm | R@1 | ${gold ? "" : "R@3 | "}R@5 | ${gold ? "Wins / losses / ties | " : ""}p50 ms | p95 ms | Timeouts / attempts | Errors | Skipped |`,
-      `| --- | ---: | ${gold ? "" : "---: | "}---: | ${gold ? "---: | " : ""}---: | ---: | ---: | ---: | ---: |`,
-      `| Baseline | ${recallCells(suite.baseline)} | ${gold ? "— | " : ""}— | — | — | — | — |`,
+      `| Arm | R@1 | R@3 | R@5 | ${cited ? "Wins / losses / ties | " : ""}p50 ms | p95 ms | Timeouts / attempts | Errors | Skipped |`,
+      `| --- | ---: | ---: | ---: | ${cited ? "---: | " : ""}---: | ---: | ---: | ---: | ---: |`,
+      `| Baseline | ${recallCells(suite.baseline)} | ${cited ? "— | " : ""}— | — | — | — | — |`,
     );
     for (const arm of suite.arms) {
       const { counts } = arm;
-      const pairs = gold ? `${counts.win} / ${counts.loss} / ${counts.tie} | ` : "";
+      const pairs = cited ? `${counts.win} / ${counts.loss} / ${counts.tie} | ` : "";
       lines.push(`| K=${arm.k} ${arm.mode} | ${recallCells(arm.recall)} | ${pairs}${milliseconds(arm.p50)} | ${milliseconds(arm.p95)} | ${counts.timeout} / ${arm.attempts} | ${counts.error} | ${counts.skipped} |`);
     }
   }
@@ -360,8 +367,8 @@ async function main() {
   const burst = opts.burst ? startBurst(opts, apiKey) : undefined;
   const suites: Suite[] = [];
   try {
-    if (opts.suite !== "gold") suites.push(await runLongMemEval(opts, rerank));
-    if (opts.suite !== "longmemeval") suites.push(await runGold(opts, rerank));
+    if (opts.suite !== "cited") suites.push(await runLongMemEval(opts, rerank));
+    if (opts.suite !== "longmemeval") suites.push(await runCited(opts, rerank));
   } finally {
     await burst?.stop();
   }
