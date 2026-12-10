@@ -129,10 +129,10 @@ describe("T3330 stall records persist attribution, old records still load", () =
   });
   afterEach(() => rmSync(tmp, { recursive: true, force: true }));
 
-  it("recordStall jobs round-trip through persist/load", () => {
+  it("recordStall jobs round-trip through persist/load", async () => {
     const s = createSloMetricsStore({ hookLogPath: logPath, statePath, now: () => 1_000 });
     s.recordStall(410.5, 900, ["wal-checkpoint"]);
-    s.persist();
+    await s.persist();
     const s2 = createSloMetricsStore({ hookLogPath: logPath, statePath, now: () => 1_000 });
     s2.load();
     expect(s2.snapshot().stalls).toEqual([{ ts: 900, ms: 410.5, jobs: ["wal-checkpoint"] }]);
