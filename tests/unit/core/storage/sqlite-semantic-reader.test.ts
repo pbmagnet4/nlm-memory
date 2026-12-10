@@ -81,20 +81,34 @@ it("warms both workers and reuses them for the first reads", async () => {
     await reader.close();
   }
 });
-it("bounds a stalled warmup and permits a later lazy boot", async () => {
+it("bounds a stalled warmup without killing its workers; they serve reads once booted", async () => {
   vi.useFakeTimers();
   const reader = new SqliteSemanticReader("fixture.sqlite");
   try {
     const warm = reader.warmup();
-    const failure = expect(warm).rejects.toThrow("cancelled");
+    const failure = expect(warm).rejects.toThrow("timed out");
     await vi.advanceTimersByTimeAsync(5_000);
     await failure;
+    for (const worker of state.workers) expect((worker as EventEmitter & { terminate: ReturnType<typeof vi.fn> }).terminate).not.toHaveBeenCalled();
     const read = reader.read(request);
-    expect(state.workers).toHaveLength(3);
-    state.workers[2]!.emit("message", { rows: [], sqlMs: 1 });
+    expect(state.workers).toHaveLength(2);
+    state.workers[0]!.emit("message", { rows: [], sqlMs: 1 }); // probe finishes booting
+    state.workers[0]!.emit("message", { rows: [], sqlMs: 1 }); // then serves the read
     expect(await read).toEqual([]);
   } finally {
     await reader.close();
     vi.useRealTimers();
+  }
+});
+it("one failing warmup probe does not cancel the other", async () => {
+  const reader = new SqliteSemanticReader("fixture.sqlite");
+  try {
+    const warm = reader.warmup();
+    state.workers[0]!.emit("message", { error: "boom", sqlMs: 1 });
+    state.workers[1]!.emit("message", { rows: [], sqlMs: 1 });
+    await expect(warm).resolves.toBeUndefined();
+    expect((state.workers[1] as EventEmitter & { terminate: ReturnType<typeof vi.fn> }).terminate).not.toHaveBeenCalled();
+  } finally {
+    await reader.close();
   }
 });
