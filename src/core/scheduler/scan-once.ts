@@ -147,16 +147,35 @@ class StatFailures {
  * slice. A file that vanished mid-scan reads as null and is skipped, as the
  * old statSync path did.
  */
+const permanentFailures = new WeakMap<Set<string>, Map<string, number>>();
+const permanentErrnos = new Set(["EACCES", "EPERM", "ENOTDIR", "ELOOP", "ENAMETOOLONG"]);
+
 async function statOne(
   adapter: TranscriptAdapter,
   failures: StatFailures,
   path: string,
+  pending: Set<string> | undefined,
+  log: (msg: string) => void,
 ): Promise<SourceStat | null | undefined> {
+  const counts = pending ? permanentFailures.get(pending) ?? new Map<string, number>() : undefined;
+  if (pending && counts) permanentFailures.set(pending, counts);
   if (adapter.stat) return failures.stat(adapter, path);
   try {
-    return await fsPromises.stat(path);
+    const stat = await fsPromises.stat(path);
+    counts?.delete(path);
+    return stat;
   } catch (e) {
-    return (e as NodeJS.ErrnoException).code === "ENOENT" ? null : undefined;
+    const code = (e as NodeJS.ErrnoException).code;
+    if (code && permanentErrnos.has(code) && counts) {
+      const count = (counts.get(path) ?? 0) + 1;
+      if (count >= 3) {
+        counts.delete(path);
+        log(`[scan] ${adapter.name} dropping ${path}: ${code}`);
+        return null;
+      }
+      counts.set(path, count);
+    } else counts?.delete(path);
+    return code === "ENOENT" ? null : undefined;
   }
 }
 
@@ -169,12 +188,15 @@ async function statCandidates(
   adapter: TranscriptAdapter,
   failures: StatFailures,
   candidates: ReadonlyArray<string>,
+  pending: Set<string> | undefined,
+  log: (msg: string) => void,
 ): Promise<Map<string, SourceStat | null>> {
   // T3358: adapters with a batched statMany do one off-loop round-trip for
   // the whole candidate set; a throw skips every candidate this tick (they
   // are retried on the next tick, like a busy-DB skip).
   if (adapter.statMany) {
     let stats: ReadonlyMap<string, SourceStat | null>;
+    let failed = new Set<string>();
     try {
       stats = await adapter.statMany(candidates);
     } catch (e) {
@@ -183,6 +205,7 @@ async function statCandidates(
         // stats stay in play, and the tick log names the failed count.
         failures.recordBatchFailure(e.failedSources.length, e);
         stats = e.partial;
+        failed = new Set(e.failedSources);
       } else {
         failures.recordBatchFailure(candidates.length, e);
         return new Map();
@@ -191,14 +214,14 @@ async function statCandidates(
     const out = new Map<string, SourceStat | null>();
     for (const p of candidates) {
       const st = stats.get(p);
-      if (st !== undefined) out.set(p, st);
+      if (!failed.has(p)) out.set(p, st ?? null);
     }
     return out;
   }
   const out = new Map<string, SourceStat | null>();
   for (let i = 0; i < candidates.length; i += STAT_CONCURRENCY) {
     const slice = candidates.slice(i, i + STAT_CONCURRENCY);
-    const stats = await Promise.all(slice.map((p) => statOne(adapter, failures, p)));
+    const stats = await Promise.all(slice.map((p) => statOne(adapter, failures, p, pending, log)));
     for (let j = 0; j < slice.length; j++) {
       const st = stats[j];
       if (st !== undefined) out.set(slice[j]!, st);
@@ -311,7 +334,7 @@ export async function scanOnce(
   // T3331: stat everything up front with bounded concurrency. File stat is
   // async I/O now, so this phase never holds the loop; the process loop
   // below keeps its yield positions.
-  const stats = await statCandidates(adapter, statFailures, candidates);
+  const stats = await statCandidates(adapter, statFailures, candidates, pending, log);
 
   for (let i = 0; i < candidates.length; i++) {
     if (shouldYield(i, batch)) await yieldFn();
@@ -447,7 +470,7 @@ export async function scanOncePg(
   const statFailures = new StatFailures();
   const yieldFn = pacing.yieldFn ?? yieldToEventLoop;
   const batch = Math.max(1, pacing.yieldEverySources ?? SCAN_BATCH_SOURCES);
-  const pgStats = await statCandidates(adapter, statFailures, paths);
+  const pgStats = await statCandidates(adapter, statFailures, paths, pending, log);
 
   for (let i = 0; i < paths.length; i++) {
     if (shouldYield(i, batch)) await yieldFn();

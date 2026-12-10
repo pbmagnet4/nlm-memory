@@ -114,6 +114,33 @@ describe("pending stat retries", () => {
     }
   });
 
+  it.each([false, true])("drops sparse and permanently failing pending paths (PG: %s)", async (pg) => {
+    const dir = mkdtempSync(join(tmpdir(), "nlm-permanent-"));
+    const storage = SqliteStorage.create({ dbPath: join(dir, "t.db"), migrationsDir: MIGRATIONS_DIR });
+    await storage.init();
+    const pending = new Set(["sparse"]);
+    const logs: string[] = [];
+    const adapter = new BusyStatAdapter([]);
+    const run = () => pg
+      ? scanOncePg(adapter, 15, { query: async () => ({ rows: [] }) } as unknown as Pool, Date.now(), (m) => logs.push(m), {}, { since: new Date() }, pending)
+      : scanOnce(adapter, 15, storage.sessions.rawDb(), Date.now(), (m) => logs.push(m), {}, { since: new Date() }, undefined, undefined, pending);
+    try {
+      Object.assign(adapter, { statMany: async () => new Map() });
+      await run();
+      expect(pending.size).toBe(0);
+      pending.add("denied");
+      Object.assign(adapter, { statMany: undefined, stat: undefined });
+      const spy = vi.spyOn(fsPromises, "stat").mockRejectedValue(Object.assign(new Error("denied"), { code: "EACCES" }));
+      try {
+        await run(); await run();
+        expect(pending.has("denied")).toBe(true);
+        await run();
+        expect(pending.has("denied")).toBe(false);
+        expect(logs.filter((m) => m.includes("denied") && m.includes("EACCES"))).toHaveLength(1);
+      } finally { spy.mockRestore(); }
+    } finally { await storage.close(); rmSync(dir, { recursive: true, force: true }); }
+  });
+
   it.each(["total", "partial", "adapter", "busy", "missing", "explicit missing"])("handles %s on SQLite and PG", async (mode) => {
     const dir = mkdtempSync(join(tmpdir(), "nlm-pending-"));
     const storage = SqliteStorage.create({ dbPath: join(dir, "t.db"), migrationsDir: MIGRATIONS_DIR });
