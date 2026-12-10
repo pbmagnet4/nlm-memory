@@ -812,7 +812,7 @@ describe("T3361 refresh phase instrumentation", () => {
     expect(lines).toEqual([
       expect.stringMatching(/^\[loop\] sync slo-metrics:poll-hook-log \d/),
       expect.stringMatching(/^\[loop\] sync slo-metrics:poll-query-log \d/),
-      expect.stringMatching(/^\[loop\] sync slo-metrics:persist \d/),
+      expect.stringMatching(/^\[loop\] sync slo-metrics:serialize \d/),
     ]);
   });
 
