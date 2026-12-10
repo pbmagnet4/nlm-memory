@@ -3,6 +3,8 @@ import { statSync } from "node:fs";
 import { yieldToEventLoop } from "@core/util/yield-loop.js";
 import { timeSyncSlice, type SyncSliceTimingOptions } from "@core/scheduler/loop-monitor.js";
 
+const CAPPED_BODY_THRESHOLD = 200_000;
+
 export interface CorpusStats {
   readonly dbBytes: number;
   readonly sessions: number;
@@ -76,7 +78,7 @@ export function sqliteCorpusStatsDeps(
     },
     async getBodyStats() {
       if (readPool) return (await readPool.query<{ bodyBytes: number; cappedBodies: number }>(
-        `SELECT COALESCE(SUM(LENGTH(body)), 0) AS bodyBytes, COUNT(CASE WHEN LENGTH(body) >= 200000 THEN 1 END) AS cappedBodies FROM sessions WHERE body IS NOT NULL`, [], { label: "corpus body stats" },
+        `SELECT COALESCE(SUM(LENGTH(body)), 0) AS bodyBytes, COUNT(CASE WHEN LENGTH(body) >= ${CAPPED_BODY_THRESHOLD} THEN 1 END) AS cappedBodies FROM sessions WHERE body IS NOT NULL`, [], { label: "corpus body stats", timeoutMs: 120_000 },
       ))[0]!;
       // better-sqlite3 is synchronous, and one SUM(LENGTH(body)) over the whole
       // table scans every overflow page on the serving event loop. Chunk by
@@ -90,7 +92,7 @@ export function sqliteCorpusStatsDeps(
       const windowStmt = db.prepare(
         `SELECT
            COALESCE(SUM(LENGTH(body)), 0) AS bodyBytes,
-           COUNT(CASE WHEN LENGTH(body) >= 200000 THEN 1 END) AS cappedBodies
+           COUNT(CASE WHEN LENGTH(body) >= ${CAPPED_BODY_THRESHOLD} THEN 1 END) AS cappedBodies
          FROM sessions
          WHERE rowid > ? AND rowid <= ? AND body IS NOT NULL`,
       );

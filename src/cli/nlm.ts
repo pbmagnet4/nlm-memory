@@ -974,7 +974,7 @@ program
           // overwritten file so refreshing it daily costs nothing extra and
           // keeps sqlite-outcome-store.ts's reads within a ~24h staleness
           // bound (see #405).
-          const report = await persistReDerivationPairs(rawDb, DEFAULT_TEAM_ID, rederivPairsPath, 42);
+          const report = await workTracker.track(persistReDerivationPairs(rawDb, DEFAULT_TEAM_ID, rederivPairsPath, 42));
           if (shouldAppendTrend(lastTrendTs, now)) {
             appendFileSync(
               rederivTrendPath,
