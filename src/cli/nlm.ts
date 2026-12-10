@@ -416,9 +416,10 @@ export async function buildStack() {
     if (restored.archivedTo) console.error(`  previous db archived at ${restored.archivedTo}`);
   }
   const storage = await buildStorage(dbPath(), true);
-  // T3358: warm the read pool before serving so the first recall never pays
-  // worker startup inside its lane budget. SQLite only: Pg init already ran
-  // inside buildStorage and must not run twice.
+  // T3358: warm the SQLite read pool before serving to reduce cold keyword
+  // recall latency. Pg init already ran inside buildStorage.
+  // T3538: semantic workers start on first use. Eager probes only improved
+  // the first recall and introduced worker cancellation and shutdown races.
   if (storage instanceof SqliteStorage) {
     await storage.init();
     const warmStatus = await storage.warmReadPool();
