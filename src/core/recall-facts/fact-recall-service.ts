@@ -100,6 +100,14 @@ export interface FactRecallServiceDeps {
   readonly resolveWorkstreamMembers?: (tenantId: string, idOrLabel: string) => Promise<readonly string[]>;
 }
 
+async function timed<T>(stage: string, fn: () => T | Promise<T>): Promise<T> {
+  const start = performance.now();
+  try { return await fn(); } finally {
+    const ms = performance.now() - start;
+    if (ms >= 250) console.error(`[recall-facts] stage=${stage} ms=${Math.round(ms)}`);
+  }
+}
+
 export class FactRecallService {
   constructor(private readonly deps: FactRecallServiceDeps) {}
 
@@ -107,7 +115,7 @@ export class FactRecallService {
 
   async search(tenantId: string, input: FactRecallQuery, options: RecallExecutionOptions = {}): Promise<FactRecallResult> {
     options.signal?.throwIfAborted();
-    await requireProperty(tenantId, input.property, this.deps.properties);
+    await timed("property", () => requireProperty(tenantId, input.property, this.deps.properties));
     const mode: RecallMode = input.mode ?? "hybrid";
     const corroboration = new Map<string, number>();
     const limit = clampLimit(input.limit);
@@ -133,7 +141,7 @@ export class FactRecallService {
       return empty;
     }
 
-    const workstreamIds = await executionWorkstreamIds(tenantId, input.workstream, options, this.deps.resolveWorkstreamMembers);
+    const workstreamIds = await timed("workstream", () => executionWorkstreamIds(tenantId, input.workstream, options, this.deps.resolveWorkstreamMembers));
     options.signal?.throwIfAborted();
     if (workstreamIds?.length === 0) return empty;
     const filter: Parameters<FactStore["listForRecall"]>[1] = {
@@ -148,7 +156,7 @@ export class FactRecallService {
       ...(input.kind !== undefined ? { kind: input.kind } : {}),
     };
 
-    const candidates = await this.deps.factStore.listForRecall(tenantId, filter);
+    const candidates = await timed("keyword_fetch", () => this.deps.factStore.listForRecall(tenantId, filter));
 
     const byId = new Map<string, Fact>(candidates.map((f) => [f.id, f]));
     const queryTokens = queryText ? new Set(tokenSet(queryText)) : new Set<string>();
@@ -160,11 +168,11 @@ export class FactRecallService {
 
     const kwHits =
       mode === "keyword" || mode === "hybrid"
-        ? scoreAll(candidates, queryTokens)
+        ? await timed("keyword_score", () => scoreAll(candidates, queryTokens))
         : [];
 
     if (options.onPartialFacts && mode === "hybrid" && queryText) {
-      const boosted = await this.applyCorroboration(tenantId, mergeHybrid(kwHits, []), corroboration);
+      const boosted = await timed("corroboration", () => this.applyCorroboration(tenantId, mergeHybrid(kwHits, []), corroboration));
       await options.onPartialFacts(finalize(queryText, subject, predicate, kind, mode, limit, boosted));
     }
 
@@ -200,23 +208,23 @@ export class FactRecallService {
       const rows = candidates
         .slice(0, limit)
         .map((f) => factToHit(f, 0, []));
-      const boosted = await this.applyCorroboration(tenantId, rows, corroboration);
+      const boosted = await timed("corroboration", () => this.applyCorroboration(tenantId, rows, corroboration));
       return finalize(queryText, subject, predicate, kind, mode, limit, boosted);
     }
 
     if (mode === "keyword") {
-      const boosted = await this.applyCorroboration(tenantId, kwHits.map(toKeywordHit), corroboration);
+      const boosted = await timed("corroboration", () => this.applyCorroboration(tenantId, kwHits.map(toKeywordHit), corroboration));
       return finalize(queryText, subject, predicate, kind, mode, limit, boosted);
     }
 
     if (mode === "semantic") {
-      const boosted = await this.applyCorroboration(tenantId, semHits.map(toSemanticHit), corroboration);
+      const boosted = await timed("corroboration", () => this.applyCorroboration(tenantId, semHits.map(toSemanticHit), corroboration));
       return finalize(queryText, subject, predicate, kind, mode, limit, boosted);
     }
 
     // hybrid
-    const merged = mergeHybrid(kwHits, semHits);
-    const boosted = await this.applyCorroboration(tenantId, merged, corroboration);
+    const merged = await timed("merge", () => mergeHybrid(kwHits, semHits));
+    const boosted = await timed("corroboration", () => this.applyCorroboration(tenantId, merged, corroboration));
     const result = finalize(queryText, subject, predicate, kind, mode, limit, boosted);
     return semError ? { ...result, modeUnavailable: semError } : result;
   }
@@ -271,14 +279,14 @@ export class FactRecallService {
     eligibility: FactEligibility,
     options: RecallExecutionOptions,
   ): Promise<ReadonlyArray<SemanticHit>> {
-    const embedding = await embedForRecall(this.deps.llm, query, options, 2_000);
+    const embedding = await timed("embed", () => embedForRecall(this.deps.llm, query, options, 2_000));
     options.signal?.throwIfAborted();
-    const neighbors = await this.deps.factStore.semanticSearch(tenantId, embedding.vector, fetchLimit, eligibility, options);
+    const neighbors = await timed("semantic", () => this.deps.factStore.semanticSearch(tenantId, embedding.vector, fetchLimit, eligibility, options));
 
     // Resolve neighbours that fall outside the recency-capped keyword window
     // in one batch, then apply the same filters the SQL pre-filter would have.
     const missingIds = neighbors.filter((n) => !byId.has(n.factId)).map((n) => n.factId);
-    const fetched = missingIds.length > 0 ? await this.deps.factStore.getByIds(tenantId, missingIds) : [];
+    const fetched = missingIds.length > 0 ? await timed("hydrate", () => this.deps.factStore.getByIds(tenantId, missingIds)) : [];
     const fetchedById = new Map<string, Fact>(fetched.map((f) => [f.id, f]));
 
     const hits: SemanticHit[] = [];
