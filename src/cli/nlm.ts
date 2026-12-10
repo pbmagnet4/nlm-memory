@@ -1781,12 +1781,19 @@ program
   .command("stalls")
   .description("Print event-loop stalls since a timestamp with attribution (checks the 250ms target from logs)")
   .requiredOption("--since <ts>", "only stalls at/after this ISO timestamp or epoch ms")
+  .option("--max-load <n>", "only stalls with recorded load below n")
   .option("--log <path>", "daemon log(s) to scan (default: every one that exists of <state root>/logs/daemon-err.log and <state root>/daemon.err)")
   .action(async (opts) => {
     const { formatStallReport, parseSinceMs, resolveStallLogs, stallsSince } = await import("./stalls.js");
     const sinceMs = parseSinceMs(opts.since);
     if (sinceMs === null) {
       console.error(`nlm stalls: cannot parse --since '${opts.since}' (ISO timestamp or epoch ms)`);
+      process.exitCode = 1;
+      return;
+    }
+    const maxLoad = opts.maxLoad === undefined ? undefined : Number(opts.maxLoad);
+    if (maxLoad !== undefined && (opts.maxLoad.trim() === "" || !Number.isFinite(maxLoad) || maxLoad < 0)) {
+      console.error("nlm stalls: --max-load must be a non-negative number");
       process.exitCode = 1;
       return;
     }
@@ -1808,7 +1815,7 @@ program
       }
     }
     console.log(`logs: ${resolved.paths.join(", ")}`);
-    console.log(formatStallReport(stallsSince(parts.join("\n"), sinceMs), sinceMs));
+    console.log(formatStallReport(stallsSince(parts.join("\n"), sinceMs), sinceMs, maxLoad));
   });
 
 program

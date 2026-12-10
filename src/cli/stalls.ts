@@ -53,6 +53,7 @@ export interface StallLine {
   readonly ts: number;
   readonly ms: number;
   readonly jobs: readonly string[];
+  readonly load?: number;
 }
 
 const STALL_RE =
@@ -65,7 +66,9 @@ export function parseStallLine(line: string): StallLine | null {
   const ts = Date.parse(m[1]!);
   const ms = Number.parseFloat(m[2]!);
   if (!Number.isFinite(ts) || !Number.isFinite(ms)) return null;
-  return { ts, ms, jobs: m[3]!.split(",").map((j) => j.trim()).filter((j) => j.length > 0) };
+  const loadMatch = /^(.*) load=(\d+(?:\.\d+)?)$/.exec(m[3]!);
+  const jobs = loadMatch ? loadMatch[1]! : m[3]!;
+  return { ts, ms, ...(loadMatch ? { load: Number(loadMatch[2]) } : {}), jobs: jobs.split(",").map((j) => j.trim()).filter((j) => j.length > 0) };
 }
 
 /** Stall records in `text` at/after `sinceMs`, chronological. Sorting keeps
@@ -83,11 +86,14 @@ export function stallsSince(text: string, sinceMs: number): StallLine[] {
 
 /** Human-readable report: each stall with attribution, then the max and the
  *  target verdict. An empty window reports itself explicitly. */
-export function formatStallReport(stalls: readonly StallLine[], sinceMs: number): string {
+export function formatStallReport(stalls: readonly StallLine[], sinceMs: number, maxLoad?: number): string {
+  const missing = maxLoad === undefined ? 0 : stalls.filter((s) => s.load === undefined).length;
+  if (maxLoad !== undefined) stalls = stalls.filter((s) => s.load !== undefined && s.load < maxLoad);
+  const suffix = maxLoad === undefined ? "" : `\n${missing} stall(s) excluded for missing load`;
   const since = new Date(sinceMs).toISOString();
-  if (stalls.length === 0) return `no stalls since ${since}`;
+  if (stalls.length === 0) return `no stalls since ${since}${suffix}`;
   const lines = stalls.map(
-    (s) => `${new Date(s.ts).toISOString()} ${s.ms}ms during: ${s.jobs.join(", ")}`,
+    (s) => `${new Date(s.ts).toISOString()} ${s.ms}ms during: ${s.jobs.join(", ")}${s.load === undefined ? "" : ` load=${s.load.toFixed(1)}`}`,
   );
   const max = stalls.reduce((a, b) => (b.ms > a.ms ? b : a));
   const verdict = max.ms > STALL_TARGET_MS
@@ -97,5 +103,5 @@ export function formatStallReport(stalls: readonly StallLine[], sinceMs: number)
     `stalls since ${since} (${stalls.length}):`,
     ...lines,
     `max ${max.ms}ms at ${new Date(max.ts).toISOString()} — ${verdict}`,
-  ].join("\n");
+  ].join("\n") + suffix;
 }
