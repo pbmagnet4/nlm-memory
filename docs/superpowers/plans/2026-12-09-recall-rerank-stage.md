@@ -1,5 +1,9 @@
 # Recall rerank stage (T3531)
 
+> **Outcome (12-10): no-go at Phase 0.** On 219 real cited recalls (`reports/recall-experiments/2026-12-10-rerank-ab-cited-idle.md`), `Qwen3-Reranker-4B-mxfp8` on summaries at K=10 raised R@1 10.5% → 13.7% and R@5 32.4% → 38.4% (52 wins, 31 losses) at 415 / 579 ms p50/p95 for the rerank call alone, host load 30. That misses the 300 ms rule; K=20 (R@1 16.0%) costs 1.2 s p95. Body text lost to summaries in every arm, so LongMemEval (body-only, no summaries) cannot test the winning arm and was not run. Edward chose to stop: no recall stage. The client and `scripts/eval/rerank-ab.ts` stay so the eval can be re-run on a faster reranker. NxtOS deletes its duplicate `_reordered`. Phases 1-3 below are not built.
+>
+> Caveat: the cited set's gold drifts as the corpus grows (logged rank-1 was 53%; today's baseline is 10.5%), so read the arm-to-arm deltas, not the absolute levels.
+
 **Goal:** NLM owns the final ranking of recall for every consumer: agents over MCP, the NxtOS Memories view, and NLM's own evals. It does this through an optional stage that sends the top candidates to an external rerank endpoint. NLM ships no model and stays fully usable without NxtOS. NxtOS is one client of NLM's reranker settings, not a requirement.
 
 **Why:**
