@@ -9,7 +9,6 @@
 <p align="center">
   <a href="https://www.npmjs.com/package/nlm-memory"><img src="https://img.shields.io/npm/v/nlm-memory?label=stable%20npm" alt="Stable npm version" /></a>
   <a href="https://github.com/pbmagnet4/nlm-memory/actions/workflows/ci.yml"><img src="https://github.com/pbmagnet4/nlm-memory/actions/workflows/ci.yml/badge.svg?branch=main" alt="CI" /></a>
-  <a href="LICENSE"><img src="https://img.shields.io/github/license/pbmagnet4/nlm-memory" alt="Apache 2.0" /></a>
 </p>
 
 # Memory for agents that work across tools and projects
@@ -107,4 +106,4 @@ npm run verify:codex-release -- --check-packed
 
 Keep examples synthetic and never include a real memory database, provider credentials or private transcripts in an issue or pull request. [Contribution guide](CONTRIBUTING.md).
 
-Apache 2.0 — [LICENSE](LICENSE).
+Proprietary — [LICENSE](LICENSE).
