@@ -106,4 +106,4 @@ npm run verify:codex-release -- --check-packed
 
 Keep examples synthetic and never include a real memory database, provider credentials or private transcripts in an issue or pull request. [Contribution guide](CONTRIBUTING.md).
 
-Proprietary — [LICENSE](LICENSE).
+Proprietary — [LICENSE](LICENSE). Versions up to and including 0.21.21 remain available under the Apache License 2.0 ([LICENSE-APACHE-2.0](LICENSE-APACHE-2.0)).

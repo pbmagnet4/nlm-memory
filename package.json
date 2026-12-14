@@ -3,7 +3,7 @@
   "version": "0.21.21-rc.12",
   "description": "Local-first memory for AI agents across tools, sessions and projects.",
   "type": "module",
-  "license": "Apache-2.0",
+  "license": "SEE LICENSE IN LICENSE",
   "engines": {
     "node": ">=22.0.0"
   },
@@ -27,6 +27,7 @@
     "session-memory"
   ],
   "files": [
+    "LICENSE-APACHE-2.0",
     "dist",
     "migrations",
     "fixtures",
