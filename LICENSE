@@ -4,98 +4,10 @@ NLM Proprietary License
 
 Copyright (c) 2026 Chalupa Productions LLC (d/b/a Whtnxt). All rights reserved.
 
-This software and its accompanying documentation ("the Software") are the
-confidential and proprietary property of Chalupa Productions LLC. They are
-licensed, not sold.
+This software and its documentation are proprietary to Chalupa Productions
+LLC. They are licensed, not sold, and only under the NxtOS License Agreement
+or another written agreement with Chalupa Productions LLC. No other right or
+license is granted, by implication, estoppel or otherwise.
 
-1. Grant. Subject to these terms, Chalupa Productions LLC grants you a
-   non-exclusive, non-transferable, revocable licence to install and run the
-   Software on machines you own or control, for your own use and for your own
-   clients as section 2 allows.
-
-2. Restrictions. You may not redistribute, sublicense, sell, rent, lease or
-   publish the Software or any part of it; remove or alter any proprietary
-   notice in it; or offer the Software, or access to it, to others as a hosted
-   or managed service, without the prior written permission of Chalupa
-   Productions LLC.
-
-   Client engagements. You may operate the Software for your own clients, for
-   example on a consulting or installation engagement, on machines you own or
-   control or on your client's machines, and may use its output in that work.
-   That is use, not redistribution: you may not give or sell copies of the
-   Software to your clients or anyone else. Each person who runs the Software
-   on their own machine needs their own licence from Chalupa Productions LLC.
-   [REVIEW: confirm whether a consultant installing NLM on a client's
-   machine counts as the client's own licence, or needs a separate grant, and
-   how the Install service should paper that.]
-
-3. Reverse engineering. You may not decompile, disassemble or otherwise attempt
-   to derive the source code of any compiled portion of the Software, except to
-   the extent that restriction is unenforceable under applicable law.
-
-4. Third-party components. The Software bundles third-party open-source
-   components which remain governed by their own licences. They are listed in
-   THIRD_PARTY_NOTICES.md, which accompanies the Software, and are unaffected by
-   this licence.
-
-5. No warranty. THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,
-   EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
-   MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.
-
-6. Limitation of liability. IN NO EVENT SHALL CHALUPA PRODUCTIONS LLC BE LIABLE
-   FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT,
-   TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR
-   THE USE OR OTHER DEALINGS IN THE SOFTWARE.
-
-7. Beta builds. A build marked beta is provided as is, for evaluation. It
-   carries an expiry date built into it, after which it stops working and you
-   must install a newer build to keep using the Software. Beta builds may change
-   in ways that break your workflows or stored data between releases, and may
-   be withdrawn. Sections 5 and 6 apply in full.
-
-8. Updates. The app checks a release feed for new versions. A new version is
-   downloaded only as a signed release: the app checks its SHA-256 digest and
-   signature before it installs it. An update is part of the Software and is
-   licensed under these terms unless it ships with its own.
-   By default the app checks when it starts and asks before it installs. In
-   Settings, General, Updates you can turn the automatic check off, or let the
-   app install an update itself once no conversation is running. You can check
-   by hand at any time.
-
-9. Diagnostics. Crash reporting is off by default and sends nothing unless you
-   turn it on in settings; you can turn it off again at any time. Whether it is
-   on or off, the app writes a local, scrubbed crash record on your machine that
-   you can open. When reporting is on, a report contains only: a schema
-   number, a record id, a UTC timestamp, the surface that failed (shell,
-   desktop UI, sidecar or terminal UI), whether it was a crash or an error, the
-   app version, the install shape, operating system name, major operating
-   system version and architecture, the exception type and a message of up to
-   500 characters, stack frames (file, line and function name; no local
-   variables and no source lines), and optionally a subsystem name. File paths,
-   your username, email addresses and secret-like strings are scrubbed from the
-   report before it is sent. The app collects nothing else about you or your
-   use of it. When the app checks the release feed it requests a
-   fixed feed address with the standard Python URL library, which adds no query
-   string, cookie or identifier of its own and sends its default User-Agent
-   header and the usual connection information such as your IP address.
-   [REVIEW: the privacy policy (T1213) must describe this same payload; confirm
-   the retention period and who processes reports, and whether the IP address
-   seen by the collector and the release host needs disclosing. Also verify
-   what the Tauri updater plugin (target "macos-universal") sends on its own
-   check; only the Python feed check was verified in code.]
-
-10. Termination. This licence terminates automatically if you breach any of its
-    terms. Chalupa Productions LLC may also end it on written notice, and a beta
-    licence ends on the build's expiry date. On termination you must stop using
-    the Software and destroy all copies in your possession. Sections 3, 5, 6, 10
-    and 11 survive termination.
-    [REVIEW: whether Chalupa Productions LLC may terminate without cause, and
-    any cure period for a breach.]
-
-11. Governing law. These terms are governed by the laws of the State of Texas,
-    without regard to its conflict-of-laws rules.
-    [REVIEW: venue and jurisdiction (which Texas courts), whether to add a
-    dispute-resolution clause, and the effect on users outside the United
-    States.]
-
-Contact: edward@whtnxt.io
+Third-party components included in this software remain under their own
+licenses, which this notice does not change.
