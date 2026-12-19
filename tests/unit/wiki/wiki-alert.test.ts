@@ -3,7 +3,7 @@ import { buildWikiFailureEvent, buildWikiDriftEvent } from "@core/alerts/wiki-al
 import type { ProjectionResult } from "@core/wiki/types.js";
 
 function result(over: Partial<ProjectionResult> = {}): ProjectionResult {
-  return { written: 0, unchanged: 0, removed: 0, qualifying: 10, onDisk: 10, coverageDrift: 0, ...over };
+  return { written: 0, unchanged: 0, removed: 0, qualifying: 10, onDisk: 10, coverageDrift: 0, skippedReserved: 0, ...over };
 }
 
 describe("buildWikiFailureEvent", () => {
