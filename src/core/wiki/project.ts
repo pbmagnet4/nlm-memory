@@ -3,14 +3,17 @@
  *
  * Reads current content through the writer so reconcile can skip unchanged
  * files. Colliding spellings of one subject merge into a single page rather
- * than throwing (see slug.ts); only a slug that collides with a reserved
- * generated filename still propagates, because the alternative there is one
- * page silently overwriting the index or log.
+ * than throwing (see slug.ts). Subjects slugging to a reserved generated
+ * filename (index/log) are filtered out and counted as skippedReserved: the
+ * alternative (writing them) is a page silently overwriting the index or
+ * log, and the alternative of throwing aborts the whole projection for one
+ * junk classifier subject. buildSlugGroups still throws as a guard for
+ * direct callers.
  */
 import type { FactStore } from "@ports/fact-store.js";
 import type { WikiWriter } from "@ports/wiki-writer.js";
 import type { ProjectionResult, WikiConfig } from "./types.js";
-import { buildSlugGroups } from "./slug.js";
+import { buildSlugGroups, isReservedSlug, slugify } from "./slug.js";
 import { selectSubjects } from "./select.js";
 import { rollupPages } from "./rollup.js";
 import { renderAll } from "./render.js";
@@ -29,8 +32,10 @@ export async function projectWiki(
 ): Promise<ProjectionResult> {
   const stats = await deps.facts.listSubjectStats(tenantId);
   const selected = selectSubjects(stats, config);
-  const groups = buildSlugGroups(selected.map((s) => s.subject));
-  const pages = await rollupPages(deps, tenantId, selected, groups);
+  const kept = selected.filter((s) => !isReservedSlug(slugify(s.subject)));
+  const skippedReserved = selected.length - kept.length;
+  const groups = buildSlugGroups(kept.map((s) => s.subject));
+  const pages = await rollupPages(deps, tenantId, kept, groups);
   const rendered = renderAll(pages, config, today);
 
   const existing = await deps.writer.list();
@@ -54,5 +59,6 @@ export async function projectWiki(
     qualifying: pages.length,
     onDisk,
     coverageDrift: pages.length - onDisk,
+    skippedReserved,
   };
 }
