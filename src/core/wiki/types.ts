@@ -38,4 +38,7 @@ export interface ProjectionResult {
   readonly onDisk: number;
   /** qualifying minus onDisk after the run. Nonzero means a run failed. */
   readonly coverageDrift: number;
+  /** Selected subjects skipped because their slug names a reserved generated
+   *  file (index/log). One junk classifier subject must not abort the run. */
+  readonly skippedReserved: number;
 }

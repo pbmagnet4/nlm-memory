@@ -1014,7 +1014,10 @@ program
             const today = new Date().toISOString().slice(0, 10);
             const result = await projectWiki({ facts, writer }, DEFAULT_TEAM_ID, wikiConfig, today);
             console.error(
-              `[wiki] ${result.written} written, ${result.unchanged} unchanged, ${result.removed} removed`,
+              `[wiki] ${result.written} written, ${result.unchanged} unchanged, ${result.removed} removed` +
+                (result.skippedReserved > 0
+                  ? `, ${result.skippedReserved} skipped_reserved`
+                  : ""),
             );
             const drift = buildWikiDriftEvent(result);
             if (drift) await fireAlert(drift);

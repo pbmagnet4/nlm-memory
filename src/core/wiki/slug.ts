@@ -26,6 +26,13 @@ const EDGES = /^-+|-+$/g;
  */
 export const RESERVED_SLUGS = ["index", "log"] as const;
 
+/** True when a slug names a generated file. Callers that iterate classifier
+ *  subjects (projectWiki) filter these out and count them as skipped; the
+ *  throw in buildSlugGroups remains as a guard for direct callers. */
+export function isReservedSlug(slug: string): boolean {
+  return (RESERVED_SLUGS as ReadonlyArray<string>).includes(slug);
+}
+
 export function slugify(subject: string): string {
   return subject
     .toLowerCase()
@@ -62,7 +69,7 @@ export function buildSlugGroups(
   const bySlug = new Map<string, Set<string>>();
   for (const subject of subjects) {
     const slug = slugify(subject);
-    if ((RESERVED_SLUGS as ReadonlyArray<string>).includes(slug)) {
+    if (isReservedSlug(slug)) {
       throw new SlugCollisionError(slug, [subject, `generated file ${slug}.md`]);
     }
     let members = bySlug.get(slug);

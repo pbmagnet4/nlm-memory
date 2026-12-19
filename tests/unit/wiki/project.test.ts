@@ -110,15 +110,28 @@ describe("projectWiki", () => {
     expect(result.qualifying).toBe(1);
   });
 
-  it("rejects a qualifying subject named log rather than letting the generic log page overwrite it", async () => {
+  it("skips a qualifying subject named log (counted) instead of aborting the whole projection", async () => {
+    // Live-corpus failure 2026-12-18: subject "log" cleared the thresholds
+    // and the reserved-slug throw aborted every run, writing zero pages.
+    // The reserved subject is skipped; the generic log page is untouched
+    // and every other qualifying page still writes.
     const withReservedSubject = [
       fact("f1", "log", "s1"),
       fact("f2", "log", "s2"),
+      fact("f3", "alpha", "s1"),
+      fact("f4", "alpha", "s2"),
     ];
     const writer = new MemoryWikiWriter();
-    await expect(
-      projectWiki({ facts: factsDeps(withReservedSubject), writer }, "team_local", config, TODAY),
-    ).rejects.toThrow(/collision/);
+    const result = await projectWiki(
+      { facts: factsDeps(withReservedSubject), writer },
+      "team_local",
+      config,
+      TODAY,
+    );
+    expect([...(await writer.list())].sort()).toEqual(["alpha.md", "index.md", "log.md"]);
+    expect(result.skippedReserved).toBe(1);
+    expect(result.qualifying).toBe(1);
+    expect(result.coverageDrift).toBe(0);
   });
 
   it("merges two spellings of one subject into one page instead of rejecting", async () => {
@@ -164,11 +177,17 @@ describe("projectWiki", () => {
     expect(result.coverageDrift).toBe(0);
   });
 
-  it("still rejects a subject slugging to a reserved name", async () => {
+  it("skips a subject slugging to index the same way (empty tree, counted)", async () => {
     const withReservedSubject = [fact("f1", "index", "s1"), fact("f2", "index", "s2")];
     const writer = new MemoryWikiWriter();
-    await expect(
-      projectWiki({ facts: factsDeps(withReservedSubject), writer }, "team_local", config, TODAY),
-    ).rejects.toThrow(/collision/);
+    const result = await projectWiki(
+      { facts: factsDeps(withReservedSubject), writer },
+      "team_local",
+      config,
+      TODAY,
+    );
+    expect([...(await writer.list())].sort()).toEqual(["index.md", "log.md"]);
+    expect(result.skippedReserved).toBe(1);
+    expect(result.qualifying).toBe(0);
   });
 });
