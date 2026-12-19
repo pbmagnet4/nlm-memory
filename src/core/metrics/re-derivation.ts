@@ -37,25 +37,18 @@ export interface ReDerivationPair {
 }
 
 export interface ReDerivationReport {
-  readonly rate: number;
   readonly pairs: ReadonlyArray<ReDerivationPair>;
-  /**
-   * Denominator of the legacy pair-space rate: entity-sharing session pairs
-   * where BOTH sides carry at least one decision. A pair with a decisionless
-   * side cannot be a re-derivation by construction, and counting it inflated
-   * this figure roughly 3x - measured 2026-08-04 on the live 90-day window,
-   * 1,266,809 of 1,905,497 eligible pairs (66.5%) had a decisionless side.
-   */
-  readonly eligible: number;
   /** Sessions in the window carrying at least one decision. Linear in corpus size. */
   readonly decisionBearingSessions: number;
   /** Distinct later-side sessions appearing in `pairs`. Counted once each. */
   readonly reDerivingSessions: number;
   /**
-   * reDerivingSessions / decisionBearingSessions. This is the trendable metric:
-   * the pair-space `rate` divides by a denominator that grows quadratically with
-   * the corpus, so it mechanically falls the more the product is used, which is
-   * backwards for a number whose job is to show improvement.
+   * reDerivingSessions / decisionBearingSessions. The trendable metric since
+   * 2026-12-19 (2026-08-03 design, Finding 1): the legacy pair-space rate
+   * divided by entity-sharing pairs, a denominator growing quadratically
+   * with the corpus, so it mechanically fell the more the product was used.
+   * Retired rather than reported alongside, so the old number stops being
+   * quoted. Detector thresholds unchanged pending Stage A calibration.
    */
   readonly sessionRate: number;
 }
@@ -99,6 +92,9 @@ export const RE_DERIVATION_YIELD_EVERY_PAIRS = 100_000;
 export interface ReDerivationPacing {
   readonly yieldEveryPairs?: number;
   readonly yieldFn?: () => Promise<void>;
+  /** Jaccard floor for pair collection. Defaults to JACCARD_FLOOR; the
+   *  Stage A sampler lowers it to gather below-floor labeling candidates. */
+  readonly pairFloor?: number;
 }
 
 export interface SqliteReDerivationDepsOptions extends ReDerivationPacing {
@@ -213,6 +209,7 @@ export async function computeReDerivationRate(
 ): Promise<ReDerivationReport> {
   const yieldFn = opts.yieldFn ?? yieldToEventLoop;
   const yieldEveryPairs = Math.max(1, opts.yieldEveryPairs ?? RE_DERIVATION_YIELD_EVERY_PAIRS);
+  const pairFloor = opts.pairFloor ?? JACCARD_FLOOR;
   const sessions = await deps.listSessionsWithin(windowDays);
   const edges = await deps.listEdges();
   const linked = new Set(
@@ -240,7 +237,6 @@ export async function computeReDerivationRate(
 
   const pairs: ReDerivationPair[] = [];
   const reDeriving = new Set<string>();
-  let eligible = 0;
   let pairsSinceYield = 0;
   for (let a = 0; a < decisionBearing.length; a++) {
     const s = rows[decisionBearing[a]!]!;
@@ -255,13 +251,12 @@ export async function computeReDerivationRate(
       if (!s.entities.some((e) => t.entitySet.has(e))) continue;
       const shared = s.entities.filter((e) => t.entitySet.has(e));
       if (shared.length === 0) continue;
-      eligible++;
       const key = s.id < t.id ? `${s.id}|${t.id}` : `${t.id}|${s.id}`;
       if (linked.has(key)) continue;
       const gap = Math.abs(t.timeMs - s.timeMs) / MS_PER_DAY;
       if (gap <= GAP_DAYS) continue;
       const jac = jaccardSets(tokensOfRow(s), tokensOfRow(t));
-      if (jac >= JACCARD_FLOOR) {
+      if (jac >= pairFloor) {
         pairs.push({ a: s.id, b: t.id, sharedEntities: shared, jaccard: round2(jac) });
         const later = t.timeMs >= s.timeMs ? t.id : s.id;
         reDeriving.add(later);
@@ -270,11 +265,36 @@ export async function computeReDerivationRate(
   }
   const decisionBearingSessions = decisionBearing.length;
   return {
-    rate: eligible ? pairs.length / eligible : 0,
     pairs,
-    eligible,
     decisionBearingSessions,
     reDerivingSessions: reDeriving.size,
     sessionRate: decisionBearingSessions ? reDeriving.size / decisionBearingSessions : 0,
   };
+}
+
+/**
+ * Stage A calibration seed (2026-08-03 design): pairs BELOW the 0.5 floor
+ * that share an entity, pass the gap/edge gates, and overlap at or above
+ * minJaccard — the candidates a human labels genuine-or-not so precision
+ * and recall can be measured instead of assumed. Deterministic: pairs in
+ * scan order, stride-subsampled evenly when more than maxSamples qualify.
+ */
+export async function sampleReDerivationCandidates(
+  deps: ReDerivationDeps,
+  windowDays: number,
+  opts: {
+    readonly minJaccard?: number;
+    readonly maxSamples?: number;
+    readonly pacing?: ReDerivationPacing;
+  } = {},
+): Promise<ReadonlyArray<ReDerivationPair>> {
+  const report = await computeReDerivationRate(deps, windowDays, {
+    ...opts.pacing,
+    pairFloor: opts.minJaccard ?? 0.1,
+  });
+  const below = report.pairs.filter((p) => p.jaccard < JACCARD_FLOOR);
+  const max = Math.max(1, opts.maxSamples ?? 200);
+  if (below.length <= max) return below;
+  const stride = Math.ceil(below.length / max);
+  return below.filter((_, i) => i % stride === 0).slice(0, max);
 }

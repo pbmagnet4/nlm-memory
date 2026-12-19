@@ -49,7 +49,7 @@ export function compareReports(base: HarnessReport, cand: HarnessReport): Compar
     row("hook.p50Tokens", base.hookTokens.p50, cand.hookTokens.p50),
     row("hook.p95Tokens", base.hookTokens.p95, cand.hookTokens.p95),
     row("hook.meanTokens", base.hookTokens.meanPerCall, cand.hookTokens.meanPerCall),
-    row("reDerivation.rate", base.reDerivation.rate, cand.reDerivation.rate),
+    row("reDerivation.sessionRate", base.reDerivation.sessionRate, cand.reDerivation.sessionRate),
     row("citation.blendedHookPrecision", base.citation.blendedHookPrecision, cand.citation.blendedHookPrecision),
   );
   const sources = new Set([...base.citation.perSource, ...cand.citation.perSource].map((p) => p.source));

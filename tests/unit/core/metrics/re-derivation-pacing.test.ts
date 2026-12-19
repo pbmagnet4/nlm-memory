@@ -59,7 +59,6 @@ async function referenceRate(deps: ReDerivationDeps, windowDays: number): Promis
   const round2 = (n: number): number => Math.round(n * 100) / 100;
   const pairs: ReDerivationPair[] = [];
   const reDeriving = new Set<string>();
-  let eligible = 0;
   for (let i = 0; i < sessions.length; i++) {
     for (let j = i + 1; j < sessions.length; j++) {
       const s = sessions[i]!;
@@ -67,7 +66,6 @@ async function referenceRate(deps: ReDerivationDeps, windowDays: number): Promis
       if (s.decisions.length === 0 || t.decisions.length === 0) continue;
       const shared = s.entities.filter((e) => t.entities.includes(e));
       if (shared.length === 0) continue;
-      eligible++;
       const key = [s.id, t.id].sort().join("|");
       if (linked.has(key)) continue;
       const gap = Math.abs(new Date(t.startedAt).getTime() - new Date(s.startedAt).getTime()) / MS_PER_DAY;
@@ -83,9 +81,7 @@ async function referenceRate(deps: ReDerivationDeps, windowDays: number): Promis
   }
   const decisionBearingSessions = sessions.filter((s) => s.decisions.length > 0).length;
   return {
-    rate: eligible ? pairs.length / eligible : 0,
     pairs,
-    eligible,
     decisionBearingSessions,
     reDerivingSessions: reDeriving.size,
     sessionRate: decisionBearingSessions ? reDeriving.size / decisionBearingSessions : 0,
@@ -170,7 +166,7 @@ describe("computeReDerivationRate equivalence with the pre-T679 implementation",
       const mine = await computeReDerivationRate(deps, 90);
       const oracle = await referenceRate(deps, 90);
       expect(mine.pairs.length).toBeGreaterThan(0);
-      expect(mine.eligible).toBeGreaterThan(0);
+      expect(mine.decisionBearingSessions).toBeGreaterThan(0);
       expect(mine).toEqual(oracle);
     });
   }

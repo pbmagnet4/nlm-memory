@@ -37,9 +37,9 @@ describe("computeReDerivationRate", () => {
       ],
       [],
     );
-    const { rate, pairs } = await computeReDerivationRate(deps, 90);
+    const { sessionRate, pairs } = await computeReDerivationRate(deps, 90);
     expect(pairs.length).toBe(1);
-    expect(rate).toBeGreaterThan(0);
+    expect(sessionRate).toBeGreaterThan(0);
   });
 
   it("does NOT count when a continues edge links them", async () => {
@@ -117,9 +117,10 @@ describe("denominator: decisionless sessions can never be a positive", () => {
       ],
       [],
     );
-    const { eligible, pairs } = await computeReDerivationRate(deps, 90);
-    expect(pairs.length).toBe(0);
-    expect(eligible).toBe(0);
+    const r = await computeReDerivationRate(deps, 90);
+    expect(r.pairs.length).toBe(0);
+    expect(r.decisionBearingSessions).toBe(1);
+    expect(r.sessionRate).toBe(0);
   });
 
   it("excludes a pair whose later side carries no decisions", async () => {
@@ -130,10 +131,10 @@ describe("denominator: decisionless sessions can never be a positive", () => {
       ],
       [],
     );
-    expect((await computeReDerivationRate(deps, 90)).eligible).toBe(0);
+    expect((await computeReDerivationRate(deps, 90)).decisionBearingSessions).toBe(1);
   });
 
-  it("still counts a pair when both sides carry decisions, even with no overlap", async () => {
+  it("still scans a pair when both sides carry decisions, even with no overlap", async () => {
     const deps = makeFakeDeps(
       [
         { id: "a", startedAt: "2026-01-01", entities: ["x"], decisions: ["alpha"] },
@@ -141,9 +142,10 @@ describe("denominator: decisionless sessions can never be a positive", () => {
       ],
       [],
     );
-    const { eligible, pairs } = await computeReDerivationRate(deps, 90);
-    expect(eligible).toBe(1);
-    expect(pairs.length).toBe(0);
+    const r = await computeReDerivationRate(deps, 90);
+    expect(r.decisionBearingSessions).toBe(2);
+    expect(r.pairs.length).toBe(0);
+    expect(r.sessionRate).toBe(0);
   });
 });
 
@@ -186,6 +188,23 @@ describe("session-level rate", () => {
     const r = await computeReDerivationRate(deps, 90);
     expect(r.decisionBearingSessions).toBe(0);
     expect(r.sessionRate).toBe(0);
+  });
+});
+
+describe("sampleReDerivationCandidates (Stage A calibration seed)", () => {
+  it("returns below-floor pairs the rate detector excludes", async () => {
+    const deps = makeFakeDeps(
+      [
+        { id: "a", startedAt: "2026-01-01", entities: ["e"], decisions: ["alpha beta gamma delta"] },
+        { id: "b", startedAt: "2026-01-20", entities: ["e"], decisions: ["alpha beta xray yankee"] },
+      ],
+      [],
+    );
+    const { sampleReDerivationCandidates } = await import("@core/metrics/re-derivation.js");
+    const found = await sampleReDerivationCandidates(deps, 90, { maxSamples: 10 });
+    expect(found.length).toBe(1);
+    expect(found[0]!.jaccard).toBeCloseTo(0.33, 1);
+    expect((await computeReDerivationRate(deps, 90)).pairs.length).toBe(0);
   });
 });
 

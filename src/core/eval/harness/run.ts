@@ -150,7 +150,7 @@ export interface HarnessReport {
   readonly store: ReturnType<typeof factHealth> & { readonly dbBytesByTable: Record<string, number> };
   readonly hookTokens: ReturnType<typeof hookTokens>;
   readonly classifyLatency: null;
-  readonly reDerivation: { readonly windowDays: number; readonly rate: number; readonly pairs: number };
+  readonly reDerivation: { readonly windowDays: number; readonly sessionRate: number; readonly pairs: number };
   readonly citation: {
     readonly blendedHookPrecision: number | null;
     readonly perSource: ReadonlyArray<{ source: string; precision: number; conversationCount: number }>;
@@ -205,7 +205,7 @@ export async function runHarness(snapshotDir: string, opts: RunOptions): Promise
       store,
       hookTokens: hookTokens(readText(join(snapshotDir, "hook-log.jsonl"))),
       classifyLatency: null,
-      reDerivation: { windowDays: RE_DERIVATION_WINDOW_DAYS, rate: rd.rate, pairs: rd.pairs.length },
+      reDerivation: { windowDays: RE_DERIVATION_WINDOW_DAYS, sessionRate: rd.sessionRate, pairs: rd.pairs.length },
       citation: {
         blendedHookPrecision: computePrecision(hooks, citations).precisionAtK,
         perSource,
@@ -236,7 +236,7 @@ export function formatReport(r: HarnessReport): string {
     `active facts ${r.store.activeFacts}; conflicting groups ${r.store.conflictingActiveFacts} (+${r.store.multiValuedGroups} exempt multi-valued)`,
     `facts missing embedding ${r.store.activeFactsMissingEmbedding} (${pct(r.store.missingEmbeddingShare)})`,
     `hook tokens/call: n=${r.hookTokens.calls} mean ${r.hookTokens.meanPerCall?.toFixed(1)} p50 ${r.hookTokens.p50} p95 ${r.hookTokens.p95}; injecting calls n=${r.hookTokens.injectingCalls} p50 ${r.hookTokens.p50Injecting} p95 ${r.hookTokens.p95Injecting}`,
-    `re-derivation rate (${r.reDerivation.windowDays}d) ${r.reDerivation.rate} (${r.reDerivation.pairs} pairs)`,
+    `re-derivation session rate (${r.reDerivation.windowDays}d) ${r.reDerivation.sessionRate} (${r.reDerivation.pairs} pairs)`,
     `classify latency: not recorded in snapshot logs`,
     "citation rate per surfaced session, by source:",
     ...r.citation.perSource.map((p) => `  ${p.source.padEnd(20)}${pct(p.precision).padStart(7)}  (${p.conversationCount} conversations)`),

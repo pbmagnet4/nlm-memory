@@ -953,13 +953,20 @@ program
 
           const now = Date.now();
           let lastTrendTs: string | null = null;
+          let lastTrendIsLegacyRate = false;
           try {
             const trendContent = readFileSync(rederivTrendPath, "utf8");
             const lines = trendContent.split("\n").filter(Boolean);
             const lastLine = lines[lines.length - 1];
             if (lastLine) {
-              const parsed = JSON.parse(lastLine) as { ts?: string };
+              const parsed = JSON.parse(lastLine) as {
+                ts?: string;
+                rate?: number;
+                sessionRate?: number;
+              };
               lastTrendTs = typeof parsed.ts === "string" ? parsed.ts : null;
+              lastTrendIsLegacyRate =
+                typeof parsed.rate === "number" && parsed.sessionRate === undefined;
             }
           } catch {
             // file absent or unreadable; treat as no prior entry
@@ -972,9 +979,16 @@ program
           // bound (see #405).
           const report = await workTracker.track(persistReDerivationPairs(rawDb, DEFAULT_TEAM_ID, rederivPairsPath, 42));
           if (shouldAppendTrend(lastTrendTs, now)) {
+            if (lastTrendIsLegacyRate) {
+              appendFileSync(
+                rederivTrendPath,
+                JSON.stringify({ ts, recalibrated: "2026-12-19", note: "sessionRate replaces pair-space rate; earlier rows are pair-space" }) + "\n",
+                "utf8",
+              );
+            }
             appendFileSync(
               rederivTrendPath,
-              JSON.stringify({ ts, windowDays: 42, rate: report.rate, pairCount: report.pairs.length, eligible: report.eligible }) + "\n",
+              JSON.stringify({ ts, windowDays: 42, sessionRate: report.sessionRate, reDerivingSessions: report.reDerivingSessions, decisionBearingSessions: report.decisionBearingSessions, pairCount: report.pairs.length }) + "\n",
               "utf8",
             );
           }
@@ -1722,6 +1736,7 @@ program
   .description("Read-only retrieval-quality metrics")
   .argument("<name>", "metric name: re-derivation")
   .option("--window <days>", "lookback window in days", (v) => Number.parseInt(v, 10), 90)
+  .option("--sample <n>", "emit up to n below-floor candidate pairs for hand labeling (Stage A calibration)", (v) => Number.parseInt(v, 10))
   .option("--json", "emit JSON instead of human-readable output")
   .action(async (name, opts) => {
     if (name !== "re-derivation") {
@@ -1729,7 +1744,7 @@ program
       process.exitCode = 1;
       return;
     }
-    const { computeReDerivationRate, sqliteReDerivationDeps } = await import(
+    const { computeReDerivationRate, sampleReDerivationCandidates, sqliteReDerivationDeps } = await import(
       "../core/metrics/re-derivation.js"
     );
     const { storage, store } = await buildStack();
@@ -1743,15 +1758,30 @@ program
         (store as unknown as { rawDb(): unknown }).rawDb() as never,
         DEFAULT_TEAM_ID,
       );
+      if (opts.sample !== undefined) {
+        if (!Number.isFinite(opts.sample) || opts.sample < 1) {
+          console.error("--sample must be a positive integer");
+          process.exitCode = 1;
+          return;
+        }
+        const candidates = await sampleReDerivationCandidates(deps, opts.window, { maxSamples: opts.sample });
+        if (opts.json) {
+          process.stdout.write(JSON.stringify(candidates, null, 2) + "\n");
+        } else {
+          console.log(`${candidates.length} below-floor candidate pair(s) (jaccard 0.10-0.49); re-run with --json to label`);
+        }
+        return;
+      }
       const report = await computeReDerivationRate(deps, opts.window);
       if (opts.json) {
         process.stdout.write(JSON.stringify(report, null, 2) + "\n");
         return;
       }
-      const pct = (report.rate * 100).toFixed(1);
+      const pct = (report.sessionRate * 100).toFixed(2);
       console.log(
-        `re_derivation_rate (last ${opts.window} day(s)): ${pct}%  ` +
-          `(${report.pairs.length} re-derived pair${report.pairs.length === 1 ? "" : "s"})`,
+        `re_derivation_session_rate (last ${opts.window} day(s)): ${pct}%  ` +
+          `(${report.reDerivingSessions} re-deriving session${report.reDerivingSessions === 1 ? "" : "s"} ` +
+          `of ${report.decisionBearingSessions} decision-bearing, ${report.pairs.length} pairs)`,
       );
       for (const p of report.pairs) {
         console.log(
