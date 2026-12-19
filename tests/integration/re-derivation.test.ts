@@ -58,9 +58,9 @@ describe("computeReDerivationRate (SQLite deps)", () => {
     );
 
     const deps = sqliteReDerivationDeps(store.rawDb(), DEFAULT_TEAM_ID);
-    const { rate, pairs } = await computeReDerivationRate(deps, 3650);
+    const { sessionRate, pairs } = await computeReDerivationRate(deps, 3650);
     expect(pairs.length).toBe(1);
-    expect(rate).toBeGreaterThan(0);
+    expect(sessionRate).toBeGreaterThan(0);
   });
 
   it("does not count when a continues edge links the sessions", async () => {
