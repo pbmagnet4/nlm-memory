@@ -1,5 +1,11 @@
 # nlm-memory CHANGELOG
 
+## 2026-12-20 — Session-level re-derivation rate (Stage B) + reserved-slug wiki skip
+
+**Changes:** `ReDerivationReport` drops pair-space `rate`/`eligible`; `sessionRate` is the only emitted rate across CLI (human + JSON), weekly trend rows (one-time `recalibrated` marker when the previous row is legacy shape), eval harness report/compare, and the WA System Metrics collector (legacy fallback during deploy window). Detector thresholds unchanged. Adds Stage A seed: `sampleReDerivationCandidates` + `nlm metrics re-derivation --sample N` emit deterministic below-floor pairs (Jaccard 0.10-0.49) for hand labeling. Wiki projection: reserved-slug subjects (`index`/`log`) are filtered and counted (`skippedReserved`) instead of throwing and aborting the whole run — live subject `log` had blocked every projection.
+
+**State:** Deployed 0.21.21-session-rate.1 (DB snapshot `canonical.sqlite.bak-20261219-session-rate`); first projection 1,969 pages written, 1 skipped_reserved. Live 42d session rate 4.44% (315/7,098 decision-bearing) — detector output pending Stage A calibration. Typecheck clean; 33 metric tests + 32 wiki tests pass.
+
 ## 2026-11-24 - NLM review push: stalls and recall latency, breaker, fault tests, voice memory phase 1 (T1770, T1774, T1775, T2445, T2438, T1631)
 
 **Changes:** Semantic reads always on the worker; scoped session KNN scores only eligible chunks (650 -> 160 ms); Hermes adapter stats once per DB change (894 -> 104 ms); HTTP routes named in stall attribution; hooks log `latencyMs`, `recallQuery` and per-stage `timings_ms`, surfaced as `/api/health/slo` `recallStages`. Keyword queries over 24 terms keep their 24 rarest (migration 052 `sessions_fts_vocab`): hook recalls 1.7-6.6 s -> 0.32-0.42 s. Recall-embed circuit breaker in `/api/health`. Fault-injection tests and the `eval:load-replay` client. Prompt hook recalls on a Paseo envelope's message and skips agent notifications. Voice memory phase 1: `writing_samples` store, rules reader (`~/Coding/nxtvoice-rules`), `POST /api/voice/sample`, `nlm voice-signal|backfill|retire`, `recall_voice`.
@@ -80,8 +86,4 @@ Fixed pinned current-session lookup for isolated Codex client profiles: use the 
 
 **State:** Local reconciliation retains the five deliberately private operational files; all published product/runtime content matches GitHub. No private ancestry was pushed. Private receipt: ~/.nxtos/state/T1153-publication.json; independent review: ~/.nxtos/logs/landing-reviews/T1153-public.json. Public roadmap issue #57 is linked to internal T1142.
 
-## 2026-10-27 - Bounded property activation build (T1130)
-
-**Changes:** Separated repository/explicit associations from experimental subject/quote/entity inference. Real source evaluation rejected subject-only ownership, name-bearing quotes about dependencies, and entity references copied from evaluation transcripts. The experimental inference flag defaults off and inference backfill refuses to run unless explicitly enabled. Tightened its quote matching to reject path and identifier fragments.
-
-**State:** Live managed prerelease 0.21.21-property.1, schema 45. Imported 67 canonical properties, six reviewed fact corrections, five explicit session references and one captured-repository reference. Property-aware recall/isolation and repository-origin relevance are enabled; automatic fact ownership, entity-name associations and inference backfill stay disabled (T1142). All four independent review findings were fixed; 3,355 tests and 16 live transport checks pass. Provider configuration is unchanged, normal ingestion resumed, and the pre-attribution DB/config/binary rollback set is verified. Evidence and limits: `docs/plans/2026-10-27-property-activation.md`.
+_Older entries archived in CHANGELOG-2026.md._
