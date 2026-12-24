@@ -3187,16 +3187,35 @@ connect
 
 connect
   .command("muse")
-  .description("Register Muse as an nlm source (reads its session store directly — no files installed)")
+  .description("Register Muse as an nlm source and wire MCP + lifecycle hooks in ~/.config/muse/settings.json")
   .option("--sessions-path <path>", "override path to the Muse sessions directory")
+  .option("--no-hooks", "skip SessionStart/UserPromptSubmit/Stop hooks in ~/.config/muse/settings.json")
   .option("--dry-run", "print what would happen without changing files")
   .action(async (opts) => {
+    autoloadEnv();
     await connectLocalSourceCommand({
       kind: "muse",
       name: "Muse",
       runtimeLabel: "muse/1.0",
       path: (opts.sessionsPath as string | undefined) ?? museDefaultSessionsPath(),
     }, Boolean(opts.dryRun));
+    const token = process.env["NLM_MCP_TOKEN"] ?? ensureMcpToken();
+    const pluginScriptsDir = join(REPO_ROOT, "plugin", "scripts");
+    const report = connectMuse({
+      pluginScriptsDir,
+      token,
+      withHooks: Boolean(opts.hooks),
+      dryRun: Boolean(opts.dryRun),
+    });
+    if (opts.dryRun) {
+      console.error(`nlm connect muse (dry run): mcpAdded=${report.mcpAdded} hooksAdded=${report.hooksAdded} → ${report.settingsPath}`);
+      return;
+    }
+    console.error(
+      report.written
+        ? `nlm: Muse connected (mcpAdded=${report.mcpAdded}, hooksAdded=${report.hooksAdded}) → ${report.settingsPath}`
+        : `nlm: Muse already connected → ${report.settingsPath}`,
+    );
   });
 
 async function connectLocalSourceCommand(spec: LocalSourceSpec, dryRun: boolean): Promise<void> {
@@ -3255,32 +3274,6 @@ connect
     }
     console.error("  Restart pi to activate the prompt-recall hook.");
     console.error("  Set NLM_HOOK_MODE=live in ~/.nlm/.env to flip from shadow → live.");
-  });
-
-connect
-  .command("muse")
-  .description("Register nlm-memory MCP server + lifecycle hooks in ~/.config/muse/settings.json")
-  .option("--no-hooks", "only register the MCP server, skip SessionStart/UserPromptSubmit/Stop hooks")
-  .option("--dry-run", "print what would happen without changing files")
-  .action((opts) => {
-    autoloadEnv();
-    const token = process.env["NLM_MCP_TOKEN"] ?? ensureMcpToken();
-    const pluginScriptsDir = join(REPO_ROOT, "plugin", "scripts");
-    const report = connectMuse({
-      pluginScriptsDir,
-      token,
-      withHooks: Boolean(opts.hooks),
-      dryRun: Boolean(opts.dryRun),
-    });
-    if (opts.dryRun) {
-      console.error(`nlm connect muse (dry run): mcpAdded=${report.mcpAdded} hooksAdded=${report.hooksAdded} → ${report.settingsPath}`);
-      return;
-    }
-    console.error(
-      report.written
-        ? `nlm: Muse connected (mcpAdded=${report.mcpAdded}, hooksAdded=${report.hooksAdded}) → ${report.settingsPath}`
-        : `nlm: Muse already connected → ${report.settingsPath}`,
-    );
   });
 
 const disconnect = program
