@@ -41,6 +41,8 @@ export function adapterForCurrentSession(source: SourceRow, env: Env): Transcrip
 }
 
 const RUNTIME_ALIASES: Readonly<Record<string, ReadonlyArray<string>>> = {
+  "ag": ["antigravity"],
+  "antigravity": ["antigravity"],
   "claude": ["claude-code"],
   "claude-code": ["claude-code"],
   "codex": ["codex"],
@@ -59,6 +61,7 @@ const SESSION_ENV: ReadonlyArray<readonly [string, ReadonlyArray<string>, Readon
   ["hermes-agent", ["HERMES_SESSION_ID"], ["hermes-agent", "hermes"]],
   ["pi", ["PI_SESSION_ID"], ["pi"]],
   ["opencode", ["OPENCODE_SESSION_ID"], ["opencode"]],
+  ["antigravity", ["ANTIGRAVITY_SESSION_ID"], ["antigravity"]],
 ];
 
 /** Adapter names for `--runtime`; `auto` reads the runtime from its session env

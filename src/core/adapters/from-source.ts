@@ -10,6 +10,7 @@
 import type { TranscriptAdapter } from "@ports/transcript-adapter.js";
 import type { SourceRow } from "../sources/source-registry.js";
 import { AiderAdapter } from "./aider.js";
+import { AntigravityAdapter } from "./antigravity.js";
 import { ClaudeCodeAdapter } from "./claude-code.js";
 import { CodexAdapter } from "./codex.js";
 import { CursorAdapter } from "./cursor.js";
@@ -27,6 +28,10 @@ export function adapterFromSource(source: SourceRow): TranscriptAdapter | null {
       return source.pathOrUrl
         ? new AiderAdapter({ historyFile: source.pathOrUrl })
         : new AiderAdapter();
+    case "antigravity":
+      return source.pathOrUrl
+        ? new AntigravityAdapter({ sessionsPath: source.pathOrUrl })
+        : new AntigravityAdapter();
     case "claude-code":
       return source.pathOrUrl
         ? new ClaudeCodeAdapter({ projectsPath: source.pathOrUrl })
