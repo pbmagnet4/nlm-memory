@@ -128,6 +128,7 @@ import { connectHermes, disconnectHermes, hermesConfigPath } from "../install/he
 import { connectHermesAgent, disconnectHermesAgent, hermesAgentPluginDir } from "../install/hermes-agent.js";
 import { connectWindsurf, disconnectWindsurf } from "../install/windsurf.js";
 import { connectPi, connectPiMcp, disconnectPi, piSettingsPath } from "../install/pi.js";
+import { connectMuse, disconnectMuse, museSettingsPath } from "../install/muse.js";
 import { formatUpdateNotice } from "../install/update-notice.js";
 import { runSetup } from "../install/setup.js";
 import { runParity } from "./classify-parity.js";
@@ -536,7 +537,7 @@ const transcriptCmd = program
 transcriptCmd
   .command("current")
   .description("Print the current runtime session as normalized JSON (session-close's scanner input)")
-  .option("--runtime <name>", "auto, claude-code, codex, hermes, muse, opencode, or pi", "auto")
+  .option("--runtime <name>", "auto, antigravity, claude-code, codex, hermes, muse, opencode, or pi", "auto")
   .option("--session-id <id>", "exact runtime session ID (default: the runtime's session env var, else newest in --cwd)")
   .option("--cwd <path>", "project directory for the newest-session fallback", process.cwd())
   .option("--since-min <n>", "newest-session lookback in minutes", (v) => Number.parseInt(v, 10), 1440)
@@ -3256,6 +3257,32 @@ connect
     console.error("  Set NLM_HOOK_MODE=live in ~/.nlm/.env to flip from shadow → live.");
   });
 
+connect
+  .command("muse")
+  .description("Register nlm-memory MCP server + lifecycle hooks in ~/.config/muse/settings.json")
+  .option("--no-hooks", "only register the MCP server, skip SessionStart/UserPromptSubmit/Stop hooks")
+  .option("--dry-run", "print what would happen without changing files")
+  .action((opts) => {
+    autoloadEnv();
+    const token = process.env["NLM_MCP_TOKEN"] ?? ensureMcpToken();
+    const pluginScriptsDir = join(REPO_ROOT, "plugin", "scripts");
+    const report = connectMuse({
+      pluginScriptsDir,
+      token,
+      withHooks: Boolean(opts.hooks),
+      dryRun: Boolean(opts.dryRun),
+    });
+    if (opts.dryRun) {
+      console.error(`nlm connect muse (dry run): mcpAdded=${report.mcpAdded} hooksAdded=${report.hooksAdded} → ${report.settingsPath}`);
+      return;
+    }
+    console.error(
+      report.written
+        ? `nlm: Muse connected (mcpAdded=${report.mcpAdded}, hooksAdded=${report.hooksAdded}) → ${report.settingsPath}`
+        : `nlm: Muse already connected → ${report.settingsPath}`,
+    );
+  });
+
 const disconnect = program
   .command("disconnect")
   .description("Disconnect nlm-memory from an AI coding runtime");
@@ -3433,6 +3460,21 @@ disconnect
     console.error(report.removed
       ? `nlm: pi extension removed → ${report.settingsPath}`
       : `nlm: no nlm pi extension found in ${report.settingsPath}`);
+  });
+
+disconnect
+  .command("muse")
+  .description("Remove nlm-memory MCP server and hooks from ~/.config/muse/settings.json")
+  .option("--dry-run", "print what would happen without changing files")
+  .action((opts) => {
+    const report = disconnectMuse({ dryRun: Boolean(opts.dryRun) });
+    if (opts.dryRun) {
+      console.error(`nlm disconnect muse (dry run): remove nlm-memory from ${museSettingsPath()}`);
+      return;
+    }
+    console.error(report.written
+      ? `nlm: Muse disconnected (mcpRemoved=${report.mcpRemoved}, hooksRemoved=${report.hooksRemoved}) → ${report.settingsPath}`
+      : `nlm: no nlm-memory entries found in ${report.settingsPath}`);
   });
 
 program

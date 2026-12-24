@@ -21,6 +21,7 @@ import { connectClaudeCode } from "./claude-code.js";
 import { connectHermes } from "./hermes.js";
 import { codexBinaryAvailable, connectCodex, pluginScriptsDir } from "./codex.js";
 import { connectPi } from "./pi.js";
+import { connectMuse } from "./muse.js";
 import { defaultDbPath as openCodeDefaultDbPath } from "../core/adapters/opencode.js";
 import type { ClaudeHookEvent } from "../core/hook/claude-settings.js";
 import {
@@ -93,7 +94,7 @@ async function fetchOllamaChatModels(timeoutMs = 5000): Promise<string[]> {
   }
 }
 
-type RuntimeId = "claude-code" | "codex" | "opencode" | "hermes" | "pi";
+type RuntimeId = "claude-code" | "codex" | "opencode" | "hermes" | "pi" | "muse";
 
 interface RuntimeOption {
   readonly id: RuntimeId;
@@ -109,6 +110,8 @@ function detectRuntimes(): RuntimeOption[] {
     ?? join(homedir(), ".hermes", "sessions");
   const piPath = process.env["PI_SESSIONS_PATH"]
     ?? join(homedir(), ".pi", "agent", "sessions");
+  const musePath = process.env["NLM_MUSE_SESSIONS_PATH"]
+    ?? join(homedir(), ".local", "share", "muse", "sessions");
   const openCodeDb = openCodeDefaultDbPath();
 
   return [
@@ -141,6 +144,12 @@ function detectRuntimes(): RuntimeOption[] {
       label: "pi.dev",
       hint: existsSync(piPath) ? "detected" : "not found",
       detected: existsSync(piPath),
+    },
+    {
+      id: "muse",
+      label: "Muse",
+      hint: existsSync(musePath) ? "detected" : "not found",
+      detected: existsSync(musePath),
     },
   ];
 }
@@ -539,6 +548,25 @@ export async function runSetup(opts: SetupOptions): Promise<void> {
           ps.stop("pi extension wiring failed");
           log.error(`${e instanceof Error ? e.message : String(e)}`);
           log.warn("Run `nlm connect pi` manually after fixing ~/.pi/agent/settings.json.");
+        }
+        break;
+      }
+
+      case "muse": {
+        const ms = spinner();
+        ms.start("Configuring Muse — MCP + lifecycle hooks");
+        try {
+          const pluginScriptsDir = join(opts.repoRoot, "plugin", "scripts");
+          const report = connectMuse({ pluginScriptsDir });
+          ms.stop(
+            report.written
+              ? `Muse connected (mcpAdded=${report.mcpAdded}, hooksAdded=${report.hooksAdded}) → ${report.settingsPath}`
+              : `Muse already connected → ${report.settingsPath}`,
+          );
+        } catch (e) {
+          ms.stop("Muse wiring failed");
+          log.error(`${e instanceof Error ? e.message : String(e)}`);
+          log.warn("Run `nlm connect muse` manually after fixing ~/.config/muse/settings.json.");
         }
         break;
       }
