@@ -1,5 +1,11 @@
 # nlm-memory CHANGELOG
 
+## 2026-12-24 — `NLM_CLASSIFIER_RESPONSE_FORMAT` (`json_schema`) + `litellm-nlm` (Glimmer 1.5) cutover
+
+**Changes:** Added `NLM_CLASSIFIER_RESPONSE_FORMAT` (`"json_object" | "json_schema" | "none"`) to `DeepSeekClient`, `ClassifierBox`, and `buildClassifier` (`55e8859c`), with unit tests in `deepseek-client.test.ts` and `classifier-box.test.ts`. When set to `json_schema`, `DeepSeekClient` sends `CLASSIFIER_JSON_SCHEMA` instead of omitting `response_format` for the `openai` provider.
+
+**State:** Deployed `0.21.21-glimmer-json-schema.1` (DB snapshot `canonical.sqlite.bak-20261224-glimmer-json-schema`); `~/.nlm/.env` switched to `NLM_CLASSIFIER_MODEL=litellm-nlm` (`Muse-Glimmer-1.5-30B-INT4-Q4_K`, thinking off) and `NLM_CLASSIFIER_RESPONSE_FORMAT=json_schema`. 30-session gold A/B: 30/30 valid (up from 27/30 without `json_schema`), 4.8s vs 6.6s mean latency, 0.894 vs 0.868 decision precision, 0.342 vs 0.348 decision recall, 159 vs 116 valid entities.
+
 ## 2026-12-20 — Session-level re-derivation rate (Stage B) + reserved-slug wiki skip
 
 **Changes:** `ReDerivationReport` drops pair-space `rate`/`eligible`; `sessionRate` is the only emitted rate across CLI (human + JSON), weekly trend rows (one-time `recalibrated` marker when the previous row is legacy shape), eval harness report/compare, and the WA System Metrics collector (legacy fallback during deploy window). Detector thresholds unchanged. Adds Stage A seed: `sampleReDerivationCandidates` + `nlm metrics re-derivation --sample N` emit deterministic below-floor pairs (Jaccard 0.10-0.49) for hand labeling. Wiki projection: reserved-slug subjects (`index`/`log`) are filtered and counted (`skippedReserved`) instead of throwing and aborting the whole run — live subject `log` had blocked every projection.
