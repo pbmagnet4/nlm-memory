@@ -37,6 +37,7 @@ import { DEFAULT_CLASSIFY_MAX_TOKENS } from "@core/classifier/tuning.js";
 import { buildNamingSystemPrompt, parseLongestLabel } from "./naming.js";
 import { classifyWithRetry, parseClassifierContent, rewriteTimeoutMs } from "./client-shared.js";
 import {
+  CLASSIFIER_JSON_SCHEMA,
   CLASSIFIER_SYSTEM_PROMPT,
   buildUserPrompt,
 } from "@core/classifier/prompt.js";
@@ -62,12 +63,14 @@ export interface DeepSeekClientOptions {
   readonly classifyAttempts?: number;
   /**
    * Whether to request structured JSON via `response_format`. DeepSeek and many
-   * cloud OpenAI-compatible APIs accept `json_object`; some local servers reject
-   * it (LM Studio's MLX engine demands `json_schema` or `text`). `"none"` omits
-   * the field entirely — the most portable choice across arbitrary endpoints —
-   * and relies on the system prompt + fence-stripping + schema validation.
+   * cloud OpenAI-compatible APIs accept `json_object`; oMLX / vLLM-style
+   * endpoints also support `json_schema` (enforcing `CLASSIFIER_JSON_SCHEMA`);
+   * some local servers reject `json_object` (LM Studio's MLX engine). `"none"`
+   * omits the field entirely — the most portable choice across arbitrary
+   * endpoints — and relies on the system prompt + fence-stripping + schema
+   * validation.
    */
-  readonly responseFormat?: "json_object" | "none";
+  readonly responseFormat?: "json_object" | "json_schema" | "none";
   /**
    * Output token budget for classify. Must cover the model's hidden reasoning
    * plus the JSON body. Thinking-capable local models (e.g. qwen3.5 over an
@@ -117,7 +120,7 @@ export class DeepSeekClient implements LLMClient {
   private readonly maxTranscriptChars: number;
   private readonly fetchImpl: FetchImpl;
   private readonly classifyAttempts: number;
-  private readonly responseFormat: "json_object" | "none";
+  private readonly responseFormat: "json_object" | "json_schema" | "none";
   private readonly classifyMaxTokens: number;
   private readonly extraBody: Readonly<Record<string, unknown>>;
   private readonly label: string;
@@ -149,11 +152,20 @@ export class DeepSeekClient implements LLMClient {
     return `${this.label}${suffix}`;
   }
 
-  /** Spread into a chat request body: `{type:"json_object"}` or nothing. */
+  /** Spread into a chat request body: `json_object`, `json_schema`, or nothing. */
   private responseFormatField(): Record<string, unknown> {
-    return this.responseFormat === "json_object"
-      ? { response_format: { type: "json_object" } }
-      : {};
+    if (this.responseFormat === "json_object") {
+      return { response_format: { type: "json_object" } };
+    }
+    if (this.responseFormat === "json_schema") {
+      return {
+        response_format: {
+          type: "json_schema",
+          json_schema: { name: "classifier_output", strict: true, schema: CLASSIFIER_JSON_SCHEMA },
+        },
+      };
+    }
+    return {};
   }
 
   async embed(_text: string, _kind: EmbeddingKind): Promise<EmbedResult> {

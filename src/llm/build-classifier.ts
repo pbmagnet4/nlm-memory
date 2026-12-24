@@ -28,7 +28,17 @@
 import { autoloadEnv } from "./env-autoload.js";
 import { NO_STORED_SETTINGS, resolveClassifierTuning } from "@core/classifier/tuning.js";
 import type { StoredClassifierSettings } from "@ports/classifier-settings-store.js";
-import { ClassifierBox, type ClassifierProvider } from "./classifier-box.js";
+import { ClassifierBox, type ClassifierProvider, type ClassifierResponseFormat } from "./classifier-box.js";
+
+const VALID_RESPONSE_FORMATS = new Set<ClassifierResponseFormat>(["json_object", "json_schema", "none"]);
+
+function parseResponseFormat(raw: string | undefined): ClassifierResponseFormat | undefined {
+  if (raw === undefined || raw.trim() === "") return undefined;
+  const norm = raw.trim().toLowerCase() as ClassifierResponseFormat;
+  if (VALID_RESPONSE_FORMATS.has(norm)) return norm;
+  console.error(`nlm: ignoring NLM_CLASSIFIER_RESPONSE_FORMAT=${JSON.stringify(raw)}: expected "json_object", "json_schema", or "none"`);
+  return undefined;
+}
 
 export function buildClassifier(stored: StoredClassifierSettings = NO_STORED_SETTINGS): ClassifierBox {
   autoloadEnv();
@@ -43,6 +53,7 @@ export function buildClassifier(stored: StoredClassifierSettings = NO_STORED_SET
     );
   }
   const tuning = resolveClassifierTuning(stored, process.env, (msg) => console.error(`nlm: ${msg}`));
+  const responseFormat = parseResponseFormat(process.env["NLM_CLASSIFIER_RESPONSE_FORMAT"]);
   return new ClassifierBox({
     provider,
     model,
@@ -50,6 +61,7 @@ export function buildClassifier(stored: StoredClassifierSettings = NO_STORED_SET
     ...(process.env["NLM_CLASSIFIER_BASE_URL"] ? { baseUrl: process.env["NLM_CLASSIFIER_BASE_URL"] } : {}),
     ...(process.env["NLM_CLASSIFIER_FALLBACK_URL"] ? { fallbackBaseUrl: process.env["NLM_CLASSIFIER_FALLBACK_URL"] } : {}),
     ...(process.env["NLM_CLASSIFIER_API_KEY"] ? { apiKey: process.env["NLM_CLASSIFIER_API_KEY"] } : {}),
+    ...(responseFormat ? { responseFormat } : {}),
     tuning,
   });
 }

@@ -21,6 +21,7 @@ import { DeepSeekClient, type FetchImpl } from "./deepseek-client.js";
 import { OllamaClient } from "./ollama-client.js";
 
 export type ClassifierProvider = "deepseek" | "ollama" | "openai";
+export type ClassifierResponseFormat = "json_object" | "json_schema" | "none";
 
 export interface ClassifierBoxOptions {
   readonly provider: ClassifierProvider;
@@ -39,6 +40,9 @@ export interface ClassifierBoxOptions {
   /** Resolved tuning (thinking, timeout, max tokens). Defaults to the built-in
    *  defaults, ignoring env — callers that honor env/settings resolve first. */
   readonly tuning?: ClassifierTuning;
+  /** Optional response_format override for OpenAI-compatible providers
+   *  (`"none"` by default for `openai`, `"json_object"` for `deepseek`). */
+  readonly responseFormat?: ClassifierResponseFormat;
   /** Inject a fake fetch for tests. */
   readonly fetchImpl?: FetchImpl;
 }
@@ -51,6 +55,7 @@ export class ClassifierBox implements LLMClient {
   private readonly baseUrl: string | undefined;
   private readonly fallbackBaseUrl: string | undefined;
   private readonly apiKey: string | undefined;
+  private readonly responseFormat: ClassifierResponseFormat | undefined;
   private readonly fetchImpl: FetchImpl | undefined;
   private tuningState: ClassifierTuning;
 
@@ -61,6 +66,7 @@ export class ClassifierBox implements LLMClient {
     this.baseUrl = opts.baseUrl;
     this.fallbackBaseUrl = opts.fallbackBaseUrl;
     this.apiKey = opts.apiKey;
+    this.responseFormat = opts.responseFormat;
     this.fetchImpl = opts.fetchImpl;
     this.tuningState = opts.tuning ?? resolveClassifierTuning(NO_STORED_SETTINGS, {});
     this.inner = this.construct(opts.provider, opts.model, this.tuningState);
@@ -137,7 +143,7 @@ export class ClassifierBox implements LLMClient {
         ...(this.fallbackBaseUrl ? { fallbackBaseUrl: this.fallbackBaseUrl } : {}),
         apiKey: this.apiKey ?? "local",
         classifyModel: model,
-        responseFormat: "none",
+        responseFormat: this.responseFormat ?? "none",
         classifyTimeoutMs,
         // Name the provider that is actually configured. Without this the
         // openai lane reports "LLM unreachable: deepseek" (its transport class's
@@ -149,6 +155,13 @@ export class ClassifierBox implements LLMClient {
       });
     }
     // deepseek cloud API has no thinking switch: nothing is sent for either mode.
-    return new DeepSeekClient({ classifyModel: model, classifyTimeoutMs, providerLabel: provider, ...maxTokens, ...fetchImpl });
+    return new DeepSeekClient({
+      classifyModel: model,
+      classifyTimeoutMs,
+      ...(this.responseFormat ? { responseFormat: this.responseFormat } : {}),
+      providerLabel: provider,
+      ...maxTokens,
+      ...fetchImpl,
+    });
   }
 }
