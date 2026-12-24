@@ -121,6 +121,7 @@ const CALL_ALLOWLIST: Readonly<Record<string, Readonly<Record<string, (...args: 
   },
   sessions: {
     deleteSessionChunks: (sessionId: string) => store.deleteSessionChunks(sessionId),
+    deleteSession: (tenantId: string, id: string) => store.deleteSession(tenantId, id),
     insertChunkEmbedding: (...args: Parameters<SqliteSessionStore["insertChunkEmbedding"]>) => store.insertChunkEmbedding(...args),
     markChunkEmbedPending: (...args: Parameters<SqliteSessionStore["markChunkEmbedPending"]>) => store.markChunkEmbedPending(...args),
     deferChunkEmbedPending: (...args: Parameters<SqliteSessionStore["deferChunkEmbedPending"]>) => store.deferChunkEmbedPending(...args),

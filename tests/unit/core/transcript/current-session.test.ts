@@ -166,9 +166,18 @@ describe("runtimeAdapterNames", () => {
   });
 });
 
+describe("Nxt chats", () => {
+  it("pins the Nxt chat, unless another runtime runs inside it", () => {
+    expect(runtimeAdapterNames("nxt", {})).toEqual(["nxt"]);
+    expect(runtimeAdapterNames("auto", { NXT_SESSION_ID: "n" })).toEqual(["nxt"]);
+    expect(runtimeAdapterNames("auto", { NXT_SESSION_ID: "n", CODEX_THREAD_ID: "t" })).toEqual(["codex"]);
+  });
+});
+
 describe("sessionIdFromEnvironment", () => {
-  it("prefers NXT_SESSION_ID, then the requested runtime's own var", () => {
-    expect(sessionIdFromEnvironment(["codex"], { NXT_SESSION_ID: "n", CODEX_SESSION_ID: "c" })).toBe("n");
+  it("prefers the requested runtime's own var, then NXT_SESSION_ID", () => {
+    expect(sessionIdFromEnvironment(["codex"], { NXT_SESSION_ID: "n", CODEX_SESSION_ID: "c" })).toBe("c");
+    expect(sessionIdFromEnvironment(["codex"], { NXT_SESSION_ID: "n" })).toBe("n");
     expect(sessionIdFromEnvironment(["codex"], { CLAUDE_SESSION_ID: "cl", CODEX_SESSION_ID: "c" })).toBe("c");
   });
 

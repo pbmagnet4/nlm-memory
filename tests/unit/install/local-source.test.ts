@@ -49,6 +49,13 @@ describe("connectLocalSource", () => {
     expect(report.action).toBe("created");
   });
 
+  it("registers a Nxt source, which the sources CHECK must accept", async () => {
+    const report = await connectLocalSource(storage.sources, DEFAULT_TEAM_ID, {
+      kind: "nxt", name: "Nxt", runtimeLabel: "nxt/1.0", path: dir,
+    });
+    expect(report.action).toBe("created");
+  });
+
   it("writes nothing on dry run", async () => {
     const report = await connectLocalSource(storage.sources, DEFAULT_TEAM_ID, spec(), { dryRun: true });
     expect(report.action).toBe("dry-run");

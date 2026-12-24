@@ -768,6 +768,8 @@ export class ScanScheduler {
       };
       await Promise.all(Array.from({ length: Math.min(ingestConcurrency(), pending.length) }, worker));
     logSummary();
+    // After the inserts, so a session deleted while it was being classified goes too.
+    await this.forgetDeleted();
 
     if (
       process.env["NLM_CODE_EXEMPLARS_ENABLED"] === "1" &&
@@ -810,6 +812,23 @@ export class ScanScheduler {
     }
 
     return { inserted, gatedSkips, skippedLowConfidence, classifyFailures, storageFailures, chunksSeen, deferred };
+  }
+
+  /** Erase the memory of sessions their runtime's user deleted. */
+  private async forgetDeleted(): Promise<void> {
+    const { store, tenantId, logger } = this.opts;
+    for (const adapter of this.opts.adapters) {
+      if (!adapter.sourceDeleted) continue;
+      try {
+        for (const { id, path } of await store.sessionSources(tenantId, adapter.runtimeVersion)) {
+          if (!(await adapter.sourceDeleted(path))) continue;
+          if (await store.deleteSession(tenantId, id)) logger(`[scheduler] ${adapter.name} session ${id} was deleted by its user; memory erased`);
+          this.classifiedHash.delete(`${adapter.name}\0${path}`);
+        }
+      } catch (e) {
+        logger(`[scheduler] ${adapter.name} deleted-session check failed: ${e instanceof Error ? e.message : String(e)}`);
+      }
+    }
   }
 
   /** Pacing for the per-source scan loops (T1757). The yields are always on —

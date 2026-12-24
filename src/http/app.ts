@@ -1234,68 +1234,11 @@ function registerHookRoutes(app: Hono<AppEnv>): void {
 // post_llm_call → POST /api/hook/hermes-agent/post-turn (citation detect)
 // on_session_{start,end,finalize,reset} → POST /api/hook/hermes-agent/session-lifecycle
 function registerHermesAgentHookRoutes(app: Hono<AppEnv>, deps: HttpDeps): void {
-  // pre-turn: run keyword recall against user_message, update the per-session
-  // memo to avoid re-surfacing the same sessions within one conversation, and
-  // return the formatted pointer block as {"context": "..."}.
-  // Returns {"context": null} when there is nothing worth surfacing.
-  app.post("/api/hook/hermes-agent/pre-turn", async (c) => {
-    let body: Record<string, unknown>;
-    try {
-      body = (await c.req.json()) as Record<string, unknown>;
-    } catch {
-      return c.json({ error: "body must be JSON" }, 400);
-    }
-    const sessionId = body["session_id"];
-    const userMessage = body["user_message"];
-    if (typeof sessionId !== "string" || !sessionId) {
-      return c.json({ error: "session_id required" }, 400);
-    }
-    if (typeof userMessage !== "string" || !userMessage.trim()) {
-      return c.json({ context: null });
-    }
-    if (classifyPrompt(userMessage) === "generative") {
-      return c.json({ context: null });
-    }
-    try {
-      const tenantId = c.get("tenantId");
-      const result = await deps.recall.search(tenantId, {
-        query: userMessage,
-        mode: "keyword",
-        limit: 5,
-        withRelatedFacts: true,
-        withRelatedExemplars: true,
-      }, ...(deps.workTracker ? [{ workTracker: deps.workTracker }] as const : []));
-      const hits: ReadonlyArray<RecallHitInput> = result.results.map((r) => ({
-        id: r.id,
-        label: r.label,
-        startedAt: r.startedAt,
-        matchScore: r.matchScore,
-      }));
-      const surfaced = loadSurfaced(tenantId, sessionId);
-      const selected = selectHits({ hits, surfaced, scoreThreshold: 0, relativeFloor: hermesRelativeFloor(), perFireCap: 3, perConversationCap: 10 });
-      if (
-        selected.length === 0 &&
-        (result.relatedFacts ?? []).length === 0 &&
-        (result.relatedExemplars ?? []).length === 0
-      ) {
-        return c.json({ context: null });
-      }
-      if (selected.length > 0) {
-        recordSurfaced(tenantId, sessionId, selected.map((h) => h.id));
-      }
-      return c.json({
-        context: formatPointerBlock(
-          selected,
-          result.relatedFacts ?? [],
-          (result.relatedExemplars ?? []).map((e): PointerExemplar => ({
-            outcome: e.outcome, lang: e.lang, repo: e.repo, taskContext: e.taskContext,
-          })),
-        ),
-      });
-    } catch {
-      return c.json({ context: null });
-    }
-  });
+  registerPreTurnRoute(app, deps, "/api/hook/hermes-agent/pre-turn", () => true);
+  // Nxt's host calls this before a native turn. The operator's one switch for
+  // ambient recall (NLM_HOOK_PROMPT_RECALL, off by default) decides whether it
+  // answers; Nxt still has the recall tools either way.
+  registerPreTurnRoute(app, deps, "/api/hook/nxt/pre-turn", promptRecallEnabled);
 
   // post-turn: scan assistant_response for session IDs that were surfaced in
   // this conversation and log prose citation events.
@@ -1353,6 +1296,71 @@ function registerHermesAgentHookRoutes(app: Hono<AppEnv>, deps: HttpDeps): void 
       }
     }
     return c.json({ ok: true, event });
+  });
+}
+
+function registerPreTurnRoute(app: Hono<AppEnv>, deps: HttpDeps, path: string, enabled: () => boolean): void {
+  // pre-turn: run keyword recall against user_message, update the per-session
+  // memo to avoid re-surfacing the same sessions within one conversation, and
+  // return the formatted pointer block as {"context": "..."}.
+  // Returns {"context": null} when there is nothing worth surfacing.
+  app.post(path, async (c) => {
+    let body: Record<string, unknown>;
+    try {
+      body = (await c.req.json()) as Record<string, unknown>;
+    } catch {
+      return c.json({ error: "body must be JSON" }, 400);
+    }
+    const sessionId = body["session_id"];
+    const userMessage = body["user_message"];
+    if (typeof sessionId !== "string" || !sessionId) {
+      return c.json({ error: "session_id required" }, 400);
+    }
+    if (typeof userMessage !== "string" || !userMessage.trim()) {
+      return c.json({ context: null });
+    }
+    if (!enabled() || classifyPrompt(userMessage) === "generative") {
+      return c.json({ context: null });
+    }
+    try {
+      const tenantId = c.get("tenantId");
+      const result = await deps.recall.search(tenantId, {
+        query: userMessage,
+        mode: "keyword",
+        limit: 5,
+        withRelatedFacts: true,
+        withRelatedExemplars: true,
+      }, ...(deps.workTracker ? [{ workTracker: deps.workTracker }] as const : []));
+      const hits: ReadonlyArray<RecallHitInput> = result.results.map((r) => ({
+        id: r.id,
+        label: r.label,
+        startedAt: r.startedAt,
+        matchScore: r.matchScore,
+      }));
+      const surfaced = loadSurfaced(tenantId, sessionId);
+      const selected = selectHits({ hits, surfaced, scoreThreshold: 0, relativeFloor: hermesRelativeFloor(), perFireCap: 3, perConversationCap: 10 });
+      if (
+        selected.length === 0 &&
+        (result.relatedFacts ?? []).length === 0 &&
+        (result.relatedExemplars ?? []).length === 0
+      ) {
+        return c.json({ context: null });
+      }
+      if (selected.length > 0) {
+        recordSurfaced(tenantId, sessionId, selected.map((h) => h.id));
+      }
+      return c.json({
+        context: formatPointerBlock(
+          selected,
+          result.relatedFacts ?? [],
+          (result.relatedExemplars ?? []).map((e): PointerExemplar => ({
+            outcome: e.outcome, lang: e.lang, repo: e.repo, taskContext: e.taskContext,
+          })),
+        ),
+      });
+    } catch {
+      return c.json({ context: null });
+    }
   });
 }
 
@@ -2223,7 +2231,7 @@ function parseActionInput(raw: unknown): {
 }
 
 const VALID_SOURCE_KINDS: ReadonlyArray<SourceKind> = [
-  "claude-code", "codex", "hermes", "hermes-agent", "muse", "antigravity", "aider", "cursor",
+  "claude-code", "codex", "hermes", "hermes-agent", "muse", "antigravity", "nxt", "aider", "cursor",
   "windsurf", "opencode", "pi", "jsonl-generic", "webhook",
 ];
 

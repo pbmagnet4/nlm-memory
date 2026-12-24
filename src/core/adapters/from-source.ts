@@ -18,6 +18,7 @@ import { HermesAdapter } from "./hermes.js";
 import { HermesAgentAdapter } from "./hermes-agent.js";
 import { JsonlGenericAdapter, type JsonlGenericConfig } from "./jsonl-generic.js";
 import { MuseAdapter } from "./muse.js";
+import { NxtAdapter } from "./nxt.js";
 import { OpenCodeAdapter } from "./opencode.js";
 import { PiAdapter } from "./pi.js";
 import { WindsurfAdapter } from "./windsurf.js";
@@ -59,6 +60,10 @@ export function adapterFromSource(source: SourceRow): TranscriptAdapter | null {
       return source.pathOrUrl
         ? new MuseAdapter({ sessionsPath: source.pathOrUrl })
         : new MuseAdapter();
+    case "nxt":
+      return source.pathOrUrl
+        ? new NxtAdapter({ statePath: source.pathOrUrl })
+        : new NxtAdapter();
     case "opencode":
       return source.pathOrUrl
         ? new OpenCodeAdapter({ dbPath: source.pathOrUrl })

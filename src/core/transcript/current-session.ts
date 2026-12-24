@@ -49,12 +49,15 @@ const RUNTIME_ALIASES: Readonly<Record<string, ReadonlyArray<string>>> = {
   "hermes": ["hermes-agent", "hermes"],
   "hermes-agent": ["hermes-agent"],
   "muse": ["muse"],
+  "nxt": ["nxt"],
   "opencode": ["opencode"],
   "open-code": ["opencode"],
   "pi": ["pi"],
 };
 
-/** Each runtime's own session-ID env vars, in detection order. */
+/** Each runtime's own session-ID env vars, in detection order. Nxt is last: a
+ *  runtime started from inside an Nxt chat inherits NXT_SESSION_ID, and the
+ *  inner one is the current session. */
 const SESSION_ENV: ReadonlyArray<readonly [string, ReadonlyArray<string>, ReadonlyArray<string>]> = [
   ["codex", ["CODEX_SESSION_ID", "CODEX_THREAD_ID"], ["codex"]],
   ["claude-code", ["CLAUDE_CODE_SESSION_ID", "CLAUDE_SESSION_ID"], ["claude-code"]],
@@ -62,6 +65,7 @@ const SESSION_ENV: ReadonlyArray<readonly [string, ReadonlyArray<string>, Readon
   ["pi", ["PI_SESSION_ID"], ["pi"]],
   ["opencode", ["OPENCODE_SESSION_ID"], ["opencode"]],
   ["antigravity", ["ANTIGRAVITY_SESSION_ID"], ["antigravity"]],
+  ["nxt", ["NXT_SESSION_ID"], ["nxt"]],
 ];
 
 /** Adapter names for `--runtime`; `auto` reads the runtime from its session env
@@ -82,16 +86,15 @@ export function runtimeAdapterNames(runtime: string, env: Env): ReadonlyArray<st
   return names;
 }
 
-/** NXT_SESSION_ID, else the first session-ID env var belonging to one of `adapterNames`. */
+/** The first session-ID env var belonging to one of `adapterNames`, else NXT_SESSION_ID. */
 export function sessionIdFromEnvironment(adapterNames: ReadonlyArray<string> | undefined, env: Env): string | undefined {
-  if (env["NXT_SESSION_ID"]) return env["NXT_SESSION_ID"];
   const allowed = adapterNames ? new Set(adapterNames) : null;
   for (const [adapterName, vars] of SESSION_ENV) {
     if (allowed && !allowed.has(adapterName)) continue;
     const id = vars.map((v) => env[v]).find(Boolean);
     if (id) return id;
   }
-  return undefined;
+  return env["NXT_SESSION_ID"] || undefined;
 }
 
 function endedAtMs(chunk: SessionChunk): number {

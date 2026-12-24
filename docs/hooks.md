@@ -116,6 +116,7 @@ A second canary (`src/core/digest/hook-injection.ts`) covers a subtler failure c
 Beyond Claude Code, NLM ships hook adapters for:
 
 - **Hermes Agent** — pre-turn, post-turn, and lifecycle hooks via `nlm connect hermes-agent`. Endpoints: `/api/hook/hermes-agent/pre-turn`, `/post-turn`, `/session-lifecycle`.
+- **Nxt** — its host calls `/api/hook/nxt/pre-turn` before a native turn while Memory is on in NxtOS. Answers only when `NLM_HOOK_PROMPT_RECALL` is on.
 - **Codex CLI** — installed as a marketplace plugin via `nlm connect codex`; the plugin bundles `prompt-recall-hook.mjs` and `stop-hook.mjs` from `plugin/scripts/`.
 - **pi.dev** — TypeScript extension module loaded via pi's `packages[]` array (`nlm/index.js`). Fires on every `input` event and returns `{ action: "transform", text }` to prepend the pointer block to the user's text — pi's injection mechanism differs from Claude Code's stdout path. Defaults to **shadow mode**; set `NLM_HOOK_MODE=live` in `~/.nlm/.env` to enable injection.
 

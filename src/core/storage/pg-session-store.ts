@@ -421,6 +421,59 @@ export class PgSessionStore implements SessionStore {
     }
   }
 
+  /** Every stored session of one runtime with the transcript it was read from. */
+  async sessionSources(tenantId: string, runtime: string): Promise<ReadonlyArray<{ id: string; path: string }>> {
+    const tc = tenantClausePg(tenantId, 2);
+    const result = await this.pool.query<{ id: string; path: string }>(
+      `SELECT id, transcript_path AS path FROM sessions WHERE runtime = $1 AND transcript_path IS NOT NULL AND ${tc.sql}`,
+      [runtime, tc.param],
+    );
+    return result.rows;
+  }
+
+  /** Erase a session and everything learned from it. Mirrors SqliteSessionStore.deleteSession. */
+  async deleteSession(tenantId: string, id: string): Promise<boolean> {
+    const tc = tenantClausePg(tenantId, 2);
+    const client = await this.pool.connect();
+    try {
+      await client.query("BEGIN");
+      const found = await client.query(`SELECT 1 FROM sessions WHERE id = $1 AND ${tc.sql} FOR UPDATE`, [id, tc.param]);
+      if (found.rowCount === 0) {
+        await client.query("ROLLBACK");
+        return false;
+      }
+      const entities = await client.query<{ name: string }>(
+        `SELECT entity_canonical AS name FROM session_entities WHERE session_id = $1 AND ${tc.sql}`, [id, tc.param],
+      );
+      await client.query("UPDATE entity_variants SET source_session_id = NULL WHERE source_session_id = $1", [id]);
+      await client.query("UPDATE entities SET first_seen_session = NULL WHERE first_seen_session = $1", [id]);
+      await client.query("UPDATE entities SET last_seen_session = NULL WHERE last_seen_session = $1", [id]);
+      // Every vector table cascades from its owner on this backend.
+      for (const table of ["code_exemplars", "writing_samples", "signals", "sessions"] as const) {
+        const owner = table === "sessions" ? "id" : "session_id";
+        await client.query(`DELETE FROM ${table} WHERE ${owner} = $1 AND ${tc.sql}`, [id, tc.param]);
+      }
+      const names = entities.rows.map((r) => r.name);
+      await client.query(
+        `UPDATE entities SET session_count = (SELECT COUNT(*) FROM session_entities s WHERE s.tenant_id = entities.tenant_id AND s.entity_canonical = entities.canonical) WHERE canonical = ANY($1) AND ${tc.sql}`,
+        [names, tc.param],
+      );
+      await client.query(
+        `DELETE FROM entities WHERE canonical = ANY($1) AND ${tc.sql} AND status = 'candidate' AND session_count = 0
+           AND NOT EXISTS (SELECT 1 FROM workstream_entities w WHERE w.tenant_id = entities.tenant_id AND w.entity_canonical = entities.canonical)`,
+        [names, tc.param],
+      );
+      await client.query("DELETE FROM adapter_state WHERE session_id = $1", [id]);
+      await client.query("COMMIT");
+      return true;
+    } catch (err) {
+      await client.query("ROLLBACK");
+      throw err;
+    } finally {
+      client.release();
+    }
+  }
+
   async getSessionScopeById(tenantId: string, id: string): Promise<string | null> {
     const tc = tenantClausePg(tenantId, 2);
     const r = await this.pool.query<{ scope: string | null }>(
