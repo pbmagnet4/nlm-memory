@@ -36,7 +36,7 @@ import { defaultDbPath as defaultHermesAgentDbPath } from "../adapters/hermes-ag
 import { defaultDbPath as defaultOpenCodeDbPath } from "../adapters/opencode.js";
 import { defaultUserDir as defaultWindsurfUserDir } from "../adapters/windsurf.js";
 
-export type SourceKind = "claude-code" | "codex" | "hermes" | "hermes-agent" | "muse" | "antigravity" | "aider" | "cursor" | "windsurf" | "opencode" | "pi" | "jsonl-generic" | "webhook";
+export type SourceKind = "claude-code" | "codex" | "hermes" | "hermes-agent" | "muse" | "antigravity" | "nxt" | "aider" | "cursor" | "windsurf" | "opencode" | "pi" | "jsonl-generic" | "webhook";
 
 export interface SourceRow {
   readonly id: number;

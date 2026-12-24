@@ -12,6 +12,7 @@ Capture, MCP access and automatic hooks are separate capabilities. A registered 
 | Windsurf | `nlm connect windsurf` | IDE databases | Source registration; `--with-rules` adds a global rule nudge. Configure an MCP client separately. |
 | OpenCode | `nlm connect opencode` | Runtime database | Source registration; `--with-rules` adds a global rule nudge. Configure an MCP client separately. |
 | Muse | `nlm connect muse` | Runtime session files | Source registration; restart the daemon to scan it. |
+| Nxt | `nlm connect nxt` | Runtime session files, native chats only | Source registration; restart the daemon to scan it. A chat deleted in Nxt is erased from NLM on the next scan. `nlm disconnect nxt` stops scanning and keeps what was saved. |
 | pi.dev | `nlm connect pi` | Runtime session files | Input extension for context delivery. [Extension reference](../nlm/README.md). |
 | Aider | Configure its capture source | Chat-history file | Capture only; no native NLM MCP/hook connection. |
 

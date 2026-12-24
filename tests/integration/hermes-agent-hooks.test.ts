@@ -84,6 +84,23 @@ describe("hermes-agent hook endpoints", () => {
     expect(body["context"]).toContain("sess_a");
   });
 
+  it("the Nxt pre-turn follows the operator's ambient recall switch", async () => {
+    const ask = async () => (await (await app.request("/api/hook/nxt/pre-turn", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ session_id: "nxt_chat", user_message: "recall hook" }),
+    })).json() as { context: string | null }).context;
+    delete process.env["NLM_HOOK_PROMPT_RECALL"];
+    expect(await ask()).toBeNull();
+    process.env["NLM_HOOK_PROMPT_RECALL"] = "on";
+    try {
+      expect(await ask()).toContain("sess_a");
+      expect(await ask()).toBeNull(); // already shown in this chat
+    } finally {
+      delete process.env["NLM_HOOK_PROMPT_RECALL"];
+    }
+  });
+
   it("pre-turn returns null context for a generative prompt", async () => {
     const res = await app.request("/api/hook/hermes-agent/pre-turn", {
       method: "POST",

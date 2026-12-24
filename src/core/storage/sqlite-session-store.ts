@@ -1537,6 +1537,63 @@ export class SqliteSessionStore implements SessionStore {
     txn();
   }
 
+  /** Every stored session of one runtime with the transcript it was read from. */
+  async sessionSources(tenantId: string, runtime: string): Promise<ReadonlyArray<{ id: string; path: string }>> {
+    const tc = tenantClause(tenantId);
+    return this.db.prepare<unknown[], { id: string; path: string }>(
+      `SELECT id, transcript_path AS path FROM sessions WHERE runtime = ? AND transcript_path IS NOT NULL AND ${tc.sql}`,
+    ).all(runtime, tc.param);
+  }
+
+  /**
+   * Erase a session and everything learned from it. The vector tables have no
+   * foreign keys and entities point back without a cascade, so both are cleared
+   * by hand. A fact this session had superseded becomes current again.
+   */
+  async deleteSession(tenantId: string, id: string): Promise<boolean> {
+    if (this.writeWorker) return this.writeWorker.call<boolean>("sessions", "deleteSession", [tenantId, id]);
+    const db = this.db;
+    const tc = tenantClause(tenantId);
+    return db.transaction((): boolean => {
+      if (!db.prepare(`SELECT 1 FROM sessions WHERE id = ? AND ${tc.sql}`).get(id, tc.param)) return false;
+      db.prepare("DELETE FROM session_embedding_chunks WHERE chunk_id IN (SELECT chunk_id FROM session_chunk_map WHERE session_id = ?)").run(id);
+      for (const [vectors, key, rows, owner] of [
+        ["fact_embeddings", "fact_id", "facts", "source_session_id"],
+        ["code_exemplars_vec", "exemplar_id", "code_exemplars", "session_id"],
+        ["writing_samples_vec", "sample_id", "writing_samples", "session_id"],
+      ] as const) {
+        const ids = db.prepare<unknown[], { id: string | number }>(
+          `SELECT id FROM ${rows} WHERE ${owner} = ? AND ${tc.sql}`,
+        ).all(id, tc.param);
+        const dropVector = db.prepare(`DELETE FROM ${vectors} WHERE ${key} = ?`);
+        for (const row of ids) dropVector.run(row.id);
+        db.prepare(`DELETE FROM ${rows} WHERE ${owner} = ? AND ${tc.sql}`).run(id, tc.param);
+      }
+      db.prepare(`DELETE FROM signals WHERE session_id = ? AND ${tc.sql}`).run(id, tc.param);
+      db.prepare("UPDATE entity_variants SET source_session_id = NULL WHERE source_session_id = ?").run(id);
+      db.prepare("UPDATE entities SET first_seen_session = NULL WHERE first_seen_session = ?").run(id);
+      db.prepare("UPDATE entities SET last_seen_session = NULL WHERE last_seen_session = ?").run(id);
+      const entities = db.prepare<unknown[], { name: string }>(
+        `SELECT entity_canonical AS name FROM session_entities WHERE session_id = ? AND ${tc.sql}`,
+      ).all(id, tc.param);
+      db.prepare(`DELETE FROM sessions WHERE id = ? AND ${tc.sql}`).run(id, tc.param);
+      const recount = db.prepare(
+        `UPDATE entities SET session_count = (SELECT COUNT(*) FROM session_entities s WHERE s.tenant_id = entities.tenant_id AND s.entity_canonical = entities.canonical) WHERE canonical = ? AND ${tc.sql}`,
+      );
+      // A name only this session mentioned, and nobody curated, goes with it.
+      const dropUnused = db.prepare(
+        `DELETE FROM entities WHERE canonical = ? AND ${tc.sql} AND status = 'candidate' AND session_count = 0
+           AND NOT EXISTS (SELECT 1 FROM workstream_entities w WHERE w.tenant_id = entities.tenant_id AND w.entity_canonical = entities.canonical)`,
+      );
+      for (const { name } of entities) {
+        recount.run(name, tc.param);
+        dropUnused.run(name, tc.param);
+      }
+      db.prepare("DELETE FROM adapter_state WHERE session_id = ?").run(id);
+      return true;
+    })();
+  }
+
   async getSessionScopeById(tenantId: string, id: string): Promise<string | null> {
     const tc = tenantClause(tenantId);
     const row = this.db.prepare<[string, string], { scope: string | null }>(

@@ -81,6 +81,14 @@ export interface TranscriptAdapter {
   resolveSession?(sessionId: string): Promise<string | null>;
 
   /**
+   * True when the runtime's user deleted this session, so its memory goes too.
+   * Only for runtimes that own their session files; the others prune old
+   * transcripts themselves and their memory must outlive that. Must be false
+   * when the file is merely unreachable.
+   */
+  sourceDeleted?(source: string): Promise<boolean>;
+
+  /**
    * For adapters whose discovered sources are not files (rows in a runtime's
    * own database). scanOnce uses it in place of statSync: `mtimeMs` drives
    * the idle gate, `size` is a change marker compared against adapter_state.

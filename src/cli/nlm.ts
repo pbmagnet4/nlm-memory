@@ -96,6 +96,7 @@ import { connectCursor, disconnectCursor } from "../install/cursor.js";
 import { connectLocalSource, type LocalSourceSpec } from "../install/local-source.js";
 import { defaultDbPath as openCodeDefaultDbPath } from "../core/adapters/opencode.js";
 import { defaultSessionsPath as museDefaultSessionsPath } from "../core/adapters/muse.js";
+import { defaultNxtStatePath } from "../core/adapters/nxt.js";
 import {
   describeRemove,
   describeUpsert,
@@ -3198,6 +3199,22 @@ connect
     }, Boolean(opts.dryRun));
   });
 
+const NXT_SOURCE_NAME = "Nxt";
+
+connect
+  .command("nxt")
+  .description("Register Nxt as an nlm source (reads its native chats directly — no files installed)")
+  .option("--state-path <path>", "override path to the Nxt state directory")
+  .option("--dry-run", "print what would happen without changing files")
+  .action(async (opts) => {
+    await connectLocalSourceCommand({
+      kind: "nxt",
+      name: NXT_SOURCE_NAME,
+      runtimeLabel: "nxt/1.0",
+      path: (opts.statePath as string | undefined) ?? defaultNxtStatePath(),
+    }, Boolean(opts.dryRun));
+  });
+
 async function connectLocalSourceCommand(spec: LocalSourceSpec, dryRun: boolean): Promise<void> {
   const storage = SqliteStorage.create({ dbPath: dbPath(), migrationsDir: MIGRATIONS_DIR });
   await storage.init();
@@ -3418,6 +3435,31 @@ disconnect
     }
     const rules = uninstallOpencodeRules();
     console.error(`nlm: ${describeRemove("OpenCode", rules)}`);
+  });
+
+disconnect
+  .command("nxt")
+  .description("Stop reading Nxt chats (memories already saved are kept)")
+  .option("--dry-run", "print what would happen without changing files")
+  .action(async (opts) => {
+    const storage = SqliteStorage.create({ dbPath: dbPath(), migrationsDir: MIGRATIONS_DIR });
+    await storage.init();
+    try {
+      const existing = await storage.sources.getByName(DEFAULT_TEAM_ID, NXT_SOURCE_NAME);
+      if (!existing?.enabled) {
+        console.error("nlm: Nxt is not connected.");
+        return;
+      }
+      if (opts.dryRun) {
+        console.error("nlm disconnect nxt (dry run): disable the Nxt source in registry");
+        return;
+      }
+      await storage.sources.update(DEFAULT_TEAM_ID, existing.id, { enabled: false });
+      console.error("nlm: Nxt source disabled.");
+      console.error("  restart the daemon to stop scanning it");
+    } finally {
+      await storage.close();
+    }
   });
 
 disconnect
