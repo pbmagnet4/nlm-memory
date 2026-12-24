@@ -30,12 +30,13 @@ import { join } from "node:path";
 import type Database from "better-sqlite3";
 import { tenantClause, tenantClausePg } from "@core/tenancy/tenant-clause.js";
 import { defaultHistoryFile as defaultAiderHistoryFile } from "../adapters/aider.js";
+import { defaultAntigravityPath } from "../adapters/antigravity.js";
 import { defaultDbPath as defaultCursorDbPath } from "../adapters/cursor.js";
 import { defaultDbPath as defaultHermesAgentDbPath } from "../adapters/hermes-agent.js";
 import { defaultDbPath as defaultOpenCodeDbPath } from "../adapters/opencode.js";
 import { defaultUserDir as defaultWindsurfUserDir } from "../adapters/windsurf.js";
 
-export type SourceKind = "claude-code" | "codex" | "hermes" | "hermes-agent" | "muse" | "aider" | "cursor" | "windsurf" | "opencode" | "pi" | "jsonl-generic" | "webhook";
+export type SourceKind = "claude-code" | "codex" | "hermes" | "hermes-agent" | "muse" | "antigravity" | "aider" | "cursor" | "windsurf" | "opencode" | "pi" | "jsonl-generic" | "webhook";
 
 export interface SourceRow {
   readonly id: number;
@@ -346,6 +347,13 @@ export class SourceRegistry implements SourceRegistryPort {
         pathOrUrl: piPath,
         runtimeLabel: "pi/1.0",
         enabled: existsSync(piPath),
+      },
+      {
+        kind: "antigravity",
+        name: "Antigravity",
+        pathOrUrl: defaultAntigravityPath(),
+        runtimeLabel: "antigravity/1.0",
+        enabled: existsSync(defaultAntigravityPath()),
       },
     ];
     for (const p of presets) await this.insert(tenantId, p);
