@@ -195,4 +195,32 @@ describe("ClassifierBox provider label in errors", () => {
     await expect(box.classify("[user] hi")).rejects.toThrow(/LLM unreachable: openai/);
     vi.unstubAllEnvs();
   });
+
+  it("forwards responseFormat to the openai provider when specified", async () => {
+    const bodies: Array<Record<string, unknown>> = [];
+    const fetchImpl = (async (_url: string, init?: RequestInit) => {
+      bodies.push(JSON.parse(String(init?.body)));
+      return new Response(
+        JSON.stringify({
+          choices: [{
+            message: {
+              content: JSON.stringify({
+                label: "test", summary: "s", entities: [], decisions: [], open: [], confidence: 0.9, facts: [],
+              }),
+            },
+          }],
+        }),
+        { status: 200 },
+      );
+    }) as unknown as typeof fetch;
+    const box = new ClassifierBox({
+      provider: "openai",
+      ...base,
+      responseFormat: "json_schema",
+      fetchImpl,
+    });
+    await box.classify("[user] hi");
+    expect(bodies[0]).toHaveProperty("response_format");
+    expect((bodies[0]!.response_format as { type: string }).type).toBe("json_schema");
+  });
 });

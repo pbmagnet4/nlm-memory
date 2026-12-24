@@ -57,6 +57,27 @@ describe("DeepSeekClient — OpenAI-compatible request shaping", () => {
     expect(calls[0]!.body).not.toHaveProperty("response_format");
   });
 
+  it("sends response_format json_schema with CLASSIFIER_JSON_SCHEMA when responseFormat is 'json_schema'", async () => {
+    const { calls, fetchImpl } = recordingFetch();
+    const client = new DeepSeekClient({
+      apiKey: "local",
+      baseUrl: "http://localhost:4000/v1",
+      classifyModel: "litellm-nlm",
+      responseFormat: "json_schema",
+      fetchImpl,
+    });
+    await client.classify("some transcript");
+    expect(calls).toHaveLength(1);
+    const rf = calls[0]!.body.response_format as {
+      type: string;
+      json_schema: { name: string; strict: boolean; schema: { required?: string[] } };
+    };
+    expect(rf.type).toBe("json_schema");
+    expect(rf.json_schema.name).toBe("classifier_output");
+    expect(rf.json_schema.strict).toBe(true);
+    expect(rf.json_schema.schema.required).toContain("decisions");
+  });
+
   it("sends response_format json_object by default (DeepSeek behavior preserved)", async () => {
     const { calls, fetchImpl } = recordingFetch();
     const client = new DeepSeekClient({ apiKey: "k", classifyModel: "deepseek-v4-flash", fetchImpl });
